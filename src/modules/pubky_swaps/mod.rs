@@ -18,5 +18,5 @@ pub use client::{
     send_wake_capability,
 };
 pub use errors::PubkySwapError;
-pub(crate) use store::init;
+pub(crate) use store::{init, wipe_all};
 pub use types::*;
