@@ -12216,15 +12216,25 @@ public struct PubkySwapRouteStatus {
     public var providerPubky: String
     public var deliveredSat: UInt64
     public var destinationAddress: String
+    /**
+     * The hash of the swap's hold invoice, so the app can find its payment, also for a swap
+     * `pubky_swaps_restore` rebuilt. Stop advancing once that payment failed.
+     */
+    public var paymentHashHex: String
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(swapId: String, state: PubkySwapRouteState, providerPubky: String, deliveredSat: UInt64, destinationAddress: String) {
+    public init(swapId: String, state: PubkySwapRouteState, providerPubky: String, deliveredSat: UInt64, destinationAddress: String, 
+        /**
+         * The hash of the swap's hold invoice, so the app can find its payment, also for a swap
+         * `pubky_swaps_restore` rebuilt. Stop advancing once that payment failed.
+         */paymentHashHex: String = "") {
         self.swapId = swapId
         self.state = state
         self.providerPubky = providerPubky
         self.deliveredSat = deliveredSat
         self.destinationAddress = destinationAddress
+        self.paymentHashHex = paymentHashHex
     }
 }
 
@@ -12250,6 +12260,9 @@ extension PubkySwapRouteStatus: Equatable, Hashable {
         if lhs.destinationAddress != rhs.destinationAddress {
             return false
         }
+        if lhs.paymentHashHex != rhs.paymentHashHex {
+            return false
+        }
         return true
     }
 
@@ -12259,6 +12272,7 @@ extension PubkySwapRouteStatus: Equatable, Hashable {
         hasher.combine(providerPubky)
         hasher.combine(deliveredSat)
         hasher.combine(destinationAddress)
+        hasher.combine(paymentHashHex)
     }
 }
 
@@ -12277,7 +12291,8 @@ public struct FfiConverterTypePubkySwapRouteStatus: FfiConverterRustBuffer {
                 state: FfiConverterTypePubkySwapRouteState.read(from: &buf), 
                 providerPubky: FfiConverterString.read(from: &buf), 
                 deliveredSat: FfiConverterUInt64.read(from: &buf), 
-                destinationAddress: FfiConverterString.read(from: &buf)
+                destinationAddress: FfiConverterString.read(from: &buf), 
+                paymentHashHex: FfiConverterString.read(from: &buf)
         )
     }
 
@@ -12287,6 +12302,7 @@ public struct FfiConverterTypePubkySwapRouteStatus: FfiConverterRustBuffer {
         FfiConverterString.write(value.providerPubky, into: &buf)
         FfiConverterUInt64.write(value.deliveredSat, into: &buf)
         FfiConverterString.write(value.destinationAddress, into: &buf)
+        FfiConverterString.write(value.paymentHashHex, into: &buf)
     }
 }
 
