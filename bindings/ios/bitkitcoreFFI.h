@@ -1500,6 +1500,16 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_approve_auth_with_companion_claim(RustB
 uint64_t uniffi_bitkitcore_fn_func_pubky_approve_grant_auth(RustBuffer auth_url, RustBuffer expected_capabilities, RustBuffer client_id, RustBuffer secret_key_hex
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_AWAIT_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_AWAIT_GRANT_AUTH
+uint64_t uniffi_bitkitcore_fn_func_pubky_await_grant_auth(RustBuffer request_id, uint64_t timeout_secs
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CANCEL_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CANCEL_GRANT_AUTH
+uint64_t uniffi_bitkitcore_fn_func_pubky_cancel_grant_auth(RustBuffer request_id
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CONFIGURE_CLIENT
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CONFIGURE_CLIENT
 uint64_t uniffi_bitkitcore_fn_func_pubky_configure_client(RustBuffer config
@@ -1573,6 +1583,11 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_sign_in(RustBuffer secret_key_hex
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SIGN_UP
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SIGN_UP
 uint64_t uniffi_bitkitcore_fn_func_pubky_sign_up(RustBuffer secret_key_hex, RustBuffer homeserver_public_key_z32, RustBuffer signup_code
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_START_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_START_GRANT_AUTH
+uint64_t uniffi_bitkitcore_fn_func_pubky_start_grant_auth(RustBuffer capabilities, RustBuffer client_id, RustBuffer client_secret_key, RustBuffer auth_secret
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SWAPS_ADVANCE
@@ -3189,6 +3204,18 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_approve_grant_auth(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_AWAIT_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_AWAIT_GRANT_AUTH
+uint16_t uniffi_bitkitcore_checksum_func_pubky_await_grant_auth(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CANCEL_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CANCEL_GRANT_AUTH
+uint16_t uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
 uint16_t uniffi_bitkitcore_checksum_func_pubky_configure_client(void
@@ -3276,6 +3303,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_sign_in(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SIGN_UP
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SIGN_UP
 uint16_t uniffi_bitkitcore_checksum_func_pubky_sign_up(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_START_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_START_GRANT_AUTH
+uint16_t uniffi_bitkitcore_checksum_func_pubky_start_grant_auth(void
     
 );
 #endif
