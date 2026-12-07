@@ -266,6 +266,17 @@ mod tests {
             activity.cross_chain
         );
 
+        let mut refunded = activity.clone();
+        refunded.cross_chain.as_mut().unwrap().status = CrossChainTransferStatus::Refunded;
+        db.upsert_lightning_activities(&[refunded.clone()]).unwrap();
+        let mut refund_needed = stale.clone();
+        refund_needed.cross_chain.as_mut().unwrap().status = CrossChainTransferStatus::RefundNeeded;
+        db.upsert_lightning_activities(&[refund_needed]).unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &activity.id).cross_chain,
+            refunded.cross_chain
+        );
+
         cleanup(&db_path);
     }
 
@@ -285,6 +296,16 @@ mod tests {
             .unwrap();
 
         assert_eq!(lightning_by_id(&db, &activity.id).cross_chain, None);
+        db.upsert_lightning_activities(&[activity.clone()]).unwrap();
+        let stored: String = db
+            .conn
+            .query_row(
+                "SELECT cross_chain FROM lightning_activity WHERE id = ?1",
+                [&activity.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored, json.to_string());
         let listed = db
             .get_activities(
                 None,
