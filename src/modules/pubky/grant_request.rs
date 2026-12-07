@@ -30,6 +30,7 @@ static REQUESTS: Lazy<TokioMutex<HashMap<String, Request>>> =
 struct Request {
     /// What the caller got back, returned again when the same request starts again.
     info: PubkyGrantAuthRequest,
+    capabilities: pubky::Capabilities,
     cancel: Arc<Notify>,
     /// `None` once an await took the flow.
     pending: Option<PendingFlow>,
@@ -128,10 +129,7 @@ pub async fn pubky_start_grant_auth(
     {
         let same = open.info.client_key == client_key
             && open.info.client_id == cid.to_string()
-            && open
-                .pending
-                .as_ref()
-                .is_none_or(|pending| same_permissions(&pending.capabilities, &caps));
+            && same_permissions(&open.capabilities, &caps);
         if !same {
             return Err(PubkyError::invalid(
                 "another open Pubky auth request uses this auth_secret",
@@ -172,6 +170,7 @@ pub async fn pubky_start_grant_auth(
         request_id,
         Request {
             info: request.clone(),
+            capabilities: caps.clone(),
             cancel: Arc::new(Notify::new()),
             pending: Some(PendingFlow {
                 flow,
@@ -270,7 +269,10 @@ pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
     url.scheme() == relay.scheme()
         && url.host_str() == relay.host_str()
         && url.port_or_known_default() == relay.port_or_known_default()
-        && url.path().starts_with(relay.path().trim_end_matches('/'))
+        && url
+            .path()
+            .strip_prefix(relay.path().trim_end_matches('/'))
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// End a started request, including one an await is waiting on (that await

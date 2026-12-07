@@ -284,6 +284,16 @@ async fn grant_auth_refuses_encryption_key_capabilities() {
         result,
         Err(PubkyError::InvalidCapabilities { .. })
     ));
+    let result = pubky_grant_sign_in(
+        ABANDON_SECRET.into(),
+        "bitkit.to".into(),
+        "/priv/example/:e".into(),
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(PubkyError::InvalidCapabilities { .. })
+    ));
 }
 
 #[tokio::test]
@@ -424,4 +434,6 @@ fn relay_urls_match_origin_and_inbox_path() {
     assert!(!is_under_relay(&homeserver, &relay));
     let other_path = url::Url::parse("http://localhost:15412/link/abc").unwrap();
     assert!(!is_under_relay(&other_path, &relay));
+    let sibling = url::Url::parse("http://localhost:15412/inbox2/abc").unwrap();
+    assert!(!is_under_relay(&sibling, &relay));
 }
