@@ -96,6 +96,7 @@ pub(crate) fn cheaper_route(
     match (service, swap) {
         (Some(leg), Some(quote))
             if leg.debit.asset != "btc"
+                || leg.delivered.asset != "btc"
                 || quote.total_fee_sat <= leg.debit.atomic.saturating_sub(leg.delivered.atomic) =>
         {
             Some(PaykitRoute::Swap { quote })
