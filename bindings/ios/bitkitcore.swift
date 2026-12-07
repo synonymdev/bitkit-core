@@ -11819,6 +11819,166 @@ public func FfiConverterTypePubkyClientConfig_lower(_ value: PubkyClientConfig) 
 
 
 /**
+ * A started grant auth request.
+ *
+ * Store `client_secret_key` and `auth_secret` (both secret) to start the same
+ * request again after a restart, so an approval sent meanwhile still arrives.
+ */
+public struct PubkyGrantAuthRequest {
+    /**
+     * Handle for [`pubky_await_grant_auth`] and [`pubky_cancel_grant_auth`].
+     */
+    public var requestId: String
+    /**
+     * The `pubkyauth://` URL to hand to the signer.
+     */
+    public var authUrl: String
+    /**
+     * The client id (`cid`) the URL carries.
+     */
+    public var clientId: String
+    /**
+     * The 32-byte client public key (`cpk`) the grant is bound to.
+     */
+    public var clientKey: Data
+    /**
+     * The client secret key behind `client_key`, hex.
+     */
+    public var clientSecretKey: String
+    /**
+     * The request's 32-byte relay secret.
+     */
+    public var authSecret: Data
+    /**
+     * Capabilities exactly as the URL carries them.
+     */
+    public var capabilities: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Handle for [`pubky_await_grant_auth`] and [`pubky_cancel_grant_auth`].
+         */requestId: String, 
+        /**
+         * The `pubkyauth://` URL to hand to the signer.
+         */authUrl: String, 
+        /**
+         * The client id (`cid`) the URL carries.
+         */clientId: String, 
+        /**
+         * The 32-byte client public key (`cpk`) the grant is bound to.
+         */clientKey: Data, 
+        /**
+         * The client secret key behind `client_key`, hex.
+         */clientSecretKey: String, 
+        /**
+         * The request's 32-byte relay secret.
+         */authSecret: Data, 
+        /**
+         * Capabilities exactly as the URL carries them.
+         */capabilities: String) {
+        self.requestId = requestId
+        self.authUrl = authUrl
+        self.clientId = clientId
+        self.clientKey = clientKey
+        self.clientSecretKey = clientSecretKey
+        self.authSecret = authSecret
+        self.capabilities = capabilities
+    }
+}
+
+#if compiler(>=6)
+extension PubkyGrantAuthRequest: Sendable {}
+#endif
+
+
+extension PubkyGrantAuthRequest: Equatable, Hashable {
+    public static func ==(lhs: PubkyGrantAuthRequest, rhs: PubkyGrantAuthRequest) -> Bool {
+        if lhs.requestId != rhs.requestId {
+            return false
+        }
+        if lhs.authUrl != rhs.authUrl {
+            return false
+        }
+        if lhs.clientId != rhs.clientId {
+            return false
+        }
+        if lhs.clientKey != rhs.clientKey {
+            return false
+        }
+        if lhs.clientSecretKey != rhs.clientSecretKey {
+            return false
+        }
+        if lhs.authSecret != rhs.authSecret {
+            return false
+        }
+        if lhs.capabilities != rhs.capabilities {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(requestId)
+        hasher.combine(authUrl)
+        hasher.combine(clientId)
+        hasher.combine(clientKey)
+        hasher.combine(clientSecretKey)
+        hasher.combine(authSecret)
+        hasher.combine(capabilities)
+    }
+}
+
+extension PubkyGrantAuthRequest: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkyGrantAuthRequest: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkyGrantAuthRequest {
+        return
+            try PubkyGrantAuthRequest(
+                requestId: FfiConverterString.read(from: &buf), 
+                authUrl: FfiConverterString.read(from: &buf), 
+                clientId: FfiConverterString.read(from: &buf), 
+                clientKey: FfiConverterData.read(from: &buf), 
+                clientSecretKey: FfiConverterString.read(from: &buf), 
+                authSecret: FfiConverterData.read(from: &buf), 
+                capabilities: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkyGrantAuthRequest, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.requestId, into: &buf)
+        FfiConverterString.write(value.authUrl, into: &buf)
+        FfiConverterString.write(value.clientId, into: &buf)
+        FfiConverterData.write(value.clientKey, into: &buf)
+        FfiConverterString.write(value.clientSecretKey, into: &buf)
+        FfiConverterData.write(value.authSecret, into: &buf)
+        FfiConverterString.write(value.capabilities, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkyGrantAuthRequest_lift(_ buf: RustBuffer) throws -> PubkyGrantAuthRequest {
+    return try FfiConverterTypePubkyGrantAuthRequest.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkyGrantAuthRequest_lower(_ value: PubkyGrantAuthRequest) -> RustBuffer {
+    return FfiConverterTypePubkyGrantAuthRequest.lower(value)
+}
+
+
+/**
  * A Pubky grant session created or restored by bitkit-core.
  */
 public struct PubkyGrantSession {
@@ -33629,6 +33789,42 @@ public func pubkyApproveGrantAuth(authUrl: String, expectedCapabilities: String,
         )
 }
 /**
+ * Wait up to `timeout_secs` (1 to 600) for the approval of a started grant
+ * auth request and return its grant session.
+ */
+public func pubkyAwaitGrantAuth(requestId: String, timeoutSecs: UInt64)async throws  -> PubkyGrantSession  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_await_grant_auth(FfiConverterString.lower(requestId),FfiConverterUInt64.lower(timeoutSecs)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePubkyGrantSession_lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
+ * Drop a started grant auth request. Returns whether it was still pending.
+ */
+public func pubkyCancelGrantAuth(requestId: String)async  -> Bool  {
+    return
+        try!  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_cancel_grant_auth(FfiConverterString.lower(requestId)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_i8,
+            completeFunc: ffi_bitkitcore_rust_future_complete_i8,
+            freeFunc: ffi_bitkitcore_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: nil
+            
+        )
+}
+/**
  * Replace the shared Pubky client (timeout, local testnet host, auth relay).
  * Call it once at startup, before other Pubky calls.
  */
@@ -33836,6 +34032,25 @@ public func pubkySignUp(secretKeyHex: String, homeserverPublicKeyZ32: String, si
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
+ * Start a grant auth request for a signer (Pubky Ring or the app) to approve,
+ * returning its URL, client key and secret. Pass an earlier request's
+ * `client_secret_key` and `auth_secret` to start it again after a restart.
+ */
+public func pubkyStartGrantAuth(capabilities: String, clientId: String, clientSecretKey: String?, authSecret: Data?)async throws  -> PubkyGrantAuthRequest  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_start_grant_auth(FfiConverterString.lower(capabilities),FfiConverterString.lower(clientId),FfiConverterOptionString.lower(clientSecretKey),FfiConverterOptionData.lower(authSecret)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePubkyGrantAuthRequest_lift,
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
@@ -35653,6 +35868,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_approve_grant_auth() != 58497) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_pubky_await_grant_auth() != 55313) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth() != 26056) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_pubky_configure_client() != 31574) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -35696,6 +35917,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_sign_up() != 61692) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_start_grant_auth() != 22783) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_advance() != 27871) {
