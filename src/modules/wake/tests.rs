@@ -406,7 +406,7 @@ fn legacy_registration_vector_checks_the_test_signer() {
 fn pushes_vector() {
     let v = load(PUSHES);
     let cases = v["cases"].as_array().unwrap();
-    assert_eq!(cases.len(), 10);
+    assert_eq!(cases.len(), 12);
     for case in cases {
         let name = s(case, "name");
         let body_text = s(case, "body");
@@ -1112,6 +1112,31 @@ fn prepare_rejects_what_the_gateway_would() {
         .message
         .contains("\nplatform:fcm\nenvironment:production\n"));
     assert!(prepared.message.contains(&format!("\nidentities:{pk}\n")));
+    for fid in ["cKz0-9_aBcDeFgHiJkLmNo", "dAAAAAAAAAA"] {
+        let mut by_fid = Args::from_vector();
+        by_fid.platform = WakePlatform::Fcm;
+        by_fid.environment = WakeEnvironment::Production;
+        by_fid.push_token = fid.to_string();
+        let prepared = by_fid.prepare().unwrap();
+        assert!(prepared.message.contains(&format!("\npush_token:{fid}\n")));
+        let mut on_apns = Args::from_vector();
+        on_apns.push_token = fid.to_string();
+        assert!(on_apns.prepare().is_err(), "{fid}");
+    }
+    // FIDs are 11 to 64 b64url characters; a registration token is 100 or more.
+    for (push_token, accepted) in [
+        ("f".repeat(64), true),
+        ("f".repeat(10), false),
+        ("f".repeat(65), false),
+        ("cKz0-9_aBcDeFgHiJkLm:o".to_string(), false),
+        ("cKz0-9_aBcDeFgHiJkLm=o".to_string(), false),
+    ] {
+        let mut by_fid = Args::from_vector();
+        by_fid.platform = WakePlatform::Fcm;
+        by_fid.environment = WakeEnvironment::Production;
+        by_fid.push_token = push_token.clone();
+        assert_eq!(by_fid.prepare().is_ok(), accepted, "{push_token}");
+    }
     let mut no_topics = Args::from_vector();
     no_topics.topics.clear();
     assert!(no_topics.prepare().is_ok());
