@@ -11,7 +11,7 @@ fn resolve_pubky_uri() {
     let result = resolve_pubky_url(uri).unwrap();
     assert_eq!(
         result,
-        format!("https://_pubky.{pk}/pub/pubky.app/files/0034RC8872KNG")
+        format!("https://_pubky.{pk}/storage/{pk}/pub/pubky.app/files/0034RC8872KNG")
     );
 }
 
@@ -22,7 +22,7 @@ fn resolve_pubky_prefixed_form() {
     let result = resolve_pubky_url(uri).unwrap();
     assert_eq!(
         result,
-        format!("https://_pubky.{pk}/pub/pubky.app/profile.json")
+        format!("https://_pubky.{pk}/storage/{pk}/pub/pubky.app/profile.json")
     );
 }
 

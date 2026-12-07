@@ -45,7 +45,15 @@ aes-gcm = "0.10.3"
 minicbor = { version = "2", features = ["alloc"] }
 ur = "0.5.2"
 log = "0.4"
-pubky = "0.6.0"
+# Pinned to the version Paykit v0.1 ran: it reads the grant sessions v0.1 stored.
+pubky = "=0.16.2"
+# Only for the response type pubky 0.16 returns.
+reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
+blake3 = "1"
+base32 = "0.5"
+crypto_secretbox = "0.1"
+percent-encoding = "2"
+sha2 = "0.10"
 pubky-app-specs = "0.4"
 # Pubky Swaps client: wire types, contract checks and HTLC spends from pubky-swap,
 # requests over its iroh `pubky-swap/direct/1` protocol, lockups read over Electrum.
@@ -72,6 +80,9 @@ trezor-connect-rs = { version = "10.0.1", default-features = false, features = [
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.19"
 android_logger = "0.14"
+# Pubky's TLS verifier needs an Android context (see src/modules/pubky/android.rs).
+rustls-platform-verifier = "0.7.1"
+jni22 = { package = "jni", version = "0.22" }
 
 # Jade hardware wallet protocol. Bluetooth is driven by the native application
 # through JadeTransportCallback, so the crate's own serial transport is only

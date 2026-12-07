@@ -1,0 +1,147 @@
+//! Tests for the identity code ported from Paykit v0.1.
+
+use sha2::{Digest, Sha256};
+
+use super::companion_claim::{derive_channel_id, encode_signed_claim};
+use super::grant::{covers, parse_capabilities};
+use super::keys::keypair_from_hex;
+use super::profile_json::{merge_pubky_profile_json, parse_pubky_profile_json, SocialVersion};
+use super::*;
+
+// Produced by Paykit v0.1's own derivation (paykit-rs e933f9cb) for these
+// mnemonics. A change here changes every user's Pubky identity.
+const ABANDON_MNEMONIC: &str =
+    "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+const ABANDON_SECRET: &str = "5eb00bbddcf069084889a8ab9155568165f5c453ccb85e70811aaed6f6da5fc1";
+const ABANDON_PUBLIC: &str = "aihfhgdfshrj8nz9ofo7khayc1mgcqa4wrrdjahs5tmgo4pna3iy";
+const LEGAL_MNEMONIC: &str =
+    "legal winner thank year wave sausage worth useful legal winner thank yellow";
+const LEGAL_SECRET: &str = "878386efb78845b3355bd15ea4d39ef97d179cb712b77d5c12b6be415fffeffe";
+const LEGAL_PUBLIC: &str = "a53kaica1hg81a3znuj6szbw469h84jpwsg8gifuxgmpujfx8k3y";
+
+#[test]
+fn mnemonic_derivation_matches_paykit_v01() {
+    for (mnemonic, secret, public) in [
+        (ABANDON_MNEMONIC, ABANDON_SECRET, ABANDON_PUBLIC),
+        (LEGAL_MNEMONIC, LEGAL_SECRET, LEGAL_PUBLIC),
+    ] {
+        let derived = pubky_secret_key_from_mnemonic(mnemonic.into()).unwrap();
+        assert_eq!(derived, secret);
+        assert_eq!(pubky_public_key_from_secret(derived).unwrap(), public);
+    }
+    assert_eq!(
+        normalize_pubky_public_key(ABANDON_PUBLIC.into()).unwrap(),
+        format!("pubky{ABANDON_PUBLIC}")
+    );
+}
+
+#[test]
+fn mnemonic_derivation_rejects_invalid_phrase() {
+    let wrong_checksum = ABANDON_MNEMONIC.replace("about", "abandon");
+    assert!(pubky_secret_key_from_mnemonic(wrong_checksum).is_err());
+}
+
+#[test]
+fn public_key_forms_round_trip() {
+    let app_key = format!("pubky{ABANDON_PUBLIC}");
+    assert_eq!(
+        raw_pubky_public_key(app_key.clone()).unwrap(),
+        ABANDON_PUBLIC
+    );
+    assert_eq!(
+        redacted_pubky_public_key(ABANDON_PUBLIC.into()).unwrap(),
+        "pubkyaihfhg...pna3iy"
+    );
+    let bytes = pubky_public_key_to_bytes(app_key).unwrap();
+    assert_eq!(bytes.len(), 32);
+    assert_eq!(pubky_public_key_from_bytes(bytes).unwrap(), ABANDON_PUBLIC);
+    assert!(pubky_public_key_from_bytes(vec![0; 31]).is_err());
+    assert!(normalize_pubky_public_key("pubkynotakey".into()).is_err());
+}
+
+#[test]
+fn directory_capability_covers_paths_under_it() {
+    let held = parse_capabilities("/pub/pubky.app/:rw").unwrap();
+    assert!(covers(
+        &held,
+        &parse_capabilities("/pub/pubky.app/profile.json:r").unwrap()
+    ));
+    assert!(!covers(
+        &held,
+        &parse_capabilities("/pub/social/v1/profile.json:r").unwrap()
+    ));
+    let read_only = parse_capabilities("/pub/pubky.app/:r").unwrap();
+    assert!(!covers(
+        &read_only,
+        &parse_capabilities("/pub/pubky.app/profile.json:rw").unwrap()
+    ));
+}
+
+#[test]
+fn profile_merge_keeps_other_apps_keys() {
+    let stored = br#"{"name":"Satoshi","bio":"old","status":"away","x-other":1}"#;
+    let update = PubkyProfileUpdate {
+        bio: Some(String::new()),
+        image: Some("pubky://aihfhgdfshrj8nz9ofo7khayc1mgcqa4wrrdjahs5tmgo4pna3iy/pub/pubky.app/files/0034A".into()),
+        ..Default::default()
+    };
+    let merged = merge_pubky_profile_json(Some(stored), &update, SocialVersion::V0).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&merged).unwrap();
+    assert_eq!(json["name"], "Satoshi");
+    assert_eq!(json["status"], "away");
+    assert_eq!(json["x-other"], 1);
+    assert!(json.get("bio").is_none());
+    let profile = parse_pubky_profile_json(&merged).unwrap();
+    assert!(profile.image.is_some());
+}
+
+#[test]
+fn profile_merge_rejects_invalid_names() {
+    for name in ["ab", "[DELETED]"] {
+        let update = PubkyProfileUpdate {
+            name: Some(name.into()),
+            ..Default::default()
+        };
+        assert!(merge_pubky_profile_json(None, &update, SocialVersion::V0).is_err());
+    }
+    // A new profile needs a name.
+    assert!(
+        merge_pubky_profile_json(None, &PubkyProfileUpdate::default(), SocialVersion::V0).is_err()
+    );
+}
+
+#[test]
+fn migration_flag_picks_social_version() {
+    assert_eq!(SocialVersion::from_migration_flag(None), SocialVersion::V0);
+    assert_eq!(
+        SocialVersion::from_migration_flag(Some(br#"{"transform_rev":2}"#)),
+        SocialVersion::V0
+    );
+    assert_eq!(
+        SocialVersion::from_migration_flag(Some(br#"{"transform_rev":3}"#)),
+        SocialVersion::V1
+    );
+}
+
+#[test]
+fn companion_claim_is_signed_over_its_domain() {
+    let keypair = keypair_from_hex(ABANDON_SECRET).unwrap();
+    let secret = [7u8; 32];
+    let claim = PubkyAuthCompanionClaim {
+        query_parameter: "bitkit".into(),
+        claim_type: "bitkit".into(),
+        unsigned_payload: b"payload".to_vec(),
+    };
+    let signed = encode_signed_claim(&claim, &secret, &keypair);
+
+    let mut signable = b"bitkit|bitkit|".to_vec();
+    signable.extend_from_slice(&Sha256::digest(secret));
+    signable.extend_from_slice(b"payload");
+    let mut expected = b"payload".to_vec();
+    expected.extend_from_slice(&keypair.sign(&signable).to_bytes());
+    assert_eq!(signed, expected);
+
+    let channel = derive_channel_id("bitkit", &secret);
+    assert_eq!(channel, derive_channel_id("bitkit", &secret));
+    assert_ne!(channel, derive_channel_id("other", &secret));
+}

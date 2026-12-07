@@ -1,16 +1,31 @@
+mod android;
 mod auth;
+mod client;
+mod companion_claim;
 mod errors;
+mod grant;
+#[cfg(test)]
+mod identity_tests;
 mod keys;
+mod lock;
 mod profile;
+mod profile_json;
 mod resolve;
 mod session;
 #[cfg(test)]
 mod tests;
 
 pub use auth::*;
-pub use errors::*;
+pub use client::{default_pubky_client_config, pubky_configure_client, PubkyClientConfig};
+pub use companion_claim::*;
+pub use errors::PubkyError;
+pub use grant::{
+    pubky_approve_grant_auth, pubky_grant_sign_in, pubky_grant_sign_up, pubky_import_grant_session,
+    pubky_revoke_grant_session, PubkyGrantSession,
+};
 pub use keys::*;
 pub(crate) use profile::fetch_public_file_if_any;
 pub use profile::*;
+pub use profile_json::PubkyProfileUpdate;
 pub use resolve::*;
 pub use session::*;
