@@ -13,7 +13,9 @@ use pubky::{
 };
 use zeroize::Zeroizing;
 
-use super::client::{auth_relay_url, forget_session, get_pubky, remember_session};
+use super::client::{
+    auth_relay_url, forget_session, get_pubky, remember_session, restore_fresh_session,
+};
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
 
@@ -106,13 +108,12 @@ pub async fn pubky_import_grant_session(
     let session_secret = Zeroizing::new(session_secret);
     let client_id = parse_client_id(&client_id)?;
     let required = parse_capabilities(&capabilities)?;
-    let session = get_pubky()?
-        .restore_session(&session_secret)
-        .await
-        .map_err(|e| retryable_or_identity("restore Pubky grant session", e))?;
-    // The restore replaced the grant's bearer, so a cached session for this
-    // secret is dead even when the checks below refuse the import.
-    remember_session(&session_secret, session.clone()).await;
+    // The restore replaces the grant's bearer, so it updates the cache even
+    // when the checks below refuse the import.
+    let session = restore_fresh_session(&session_secret, |e| {
+        retryable_or_identity("restore Pubky grant session", e)
+    })
+    .await?;
     validate_grant_client(&session, &client_id).await?;
     let held = session_capabilities(&session);
     if !covers(&held, &required) {

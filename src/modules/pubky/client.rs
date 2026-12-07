@@ -177,6 +177,24 @@ pub(crate) async fn session_for_secret(session_secret: &str) -> Result<PubkySess
     Ok(session)
 }
 
+/// Restore `session_secret` afresh and keep the result as its live session.
+///
+/// A restore replaces the grant's bearer on the homeserver, so the restore and
+/// the cache update run under one lock: two concurrent restores of the same
+/// secret can never leave the older, dead session cached.
+pub(crate) async fn restore_fresh_session(
+    session_secret: &str,
+    map_err: impl FnOnce(pubky::Error) -> PubkyError,
+) -> Result<PubkySession, PubkyError> {
+    let mut sessions = SESSIONS.lock().await;
+    let session = get_pubky()?
+        .restore_session(session_secret)
+        .await
+        .map_err(map_err)?;
+    sessions.insert(secret_key(session_secret), session.clone());
+    Ok(session)
+}
+
 /// Keep `session` as the live session for `session_secret`.
 pub(crate) async fn remember_session(session_secret: &str, session: PubkySession) {
     SESSIONS
