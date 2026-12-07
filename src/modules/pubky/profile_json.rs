@@ -56,6 +56,15 @@ impl SocialVersion {
         }
     }
 
+    /// Largest profile document the layout's readers accept: pubky.app's social
+    /// v1 reader takes 64 KiB, and Bitkit reads pubky.app (v0) up to 256 KiB.
+    pub(super) fn max_profile_bytes(self) -> usize {
+        match self {
+            Self::V0 => 256 * 1024,
+            Self::V1 => 64 * 1024,
+        }
+    }
+
     pub(super) fn follows_path_prefix(self) -> &'static str {
         match self {
             Self::V0 => PUBKY_FOLLOWS_PATH_PREFIX,

@@ -14,7 +14,7 @@ use pubky::{
 use zeroize::Zeroizing;
 
 use super::client::{
-    auth_relay_url, forget_session, get_pubky, remember_session, restore_fresh_session,
+    auth_relay_url, forget_session, get_pubky, live_session_for_import, remember_session,
 };
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
@@ -68,7 +68,7 @@ pub async fn pubky_grant_sign_up(
     let homeserver = parse_public_key(&homeserver_public_key)?;
     let client_id = parse_client_id(&client_id)?;
     // Before the signup, which may spend a single-use code.
-    let _ = parse_capabilities(&capabilities)?;
+    let _ = parse_grant_capabilities(&capabilities)?;
     let pubky = get_pubky()?;
     let signer = pubky.signer(keypair.clone());
     ensure_sign_up_keeps_homeserver(&signer, &homeserver).await?;
@@ -97,8 +97,9 @@ pub async fn pubky_grant_sign_in(
 ///
 /// The grant must belong to `client_id` and cover every capability in
 /// `capabilities`. When `secret_key_hex` is given, it must be the key of the
-/// session's identity. Restoring replaces the grant's previous bearer; every
-/// later bitkit-core call with this secret reuses the restored session.
+/// session's identity. A live session bitkit-core already holds for this
+/// secret is kept; otherwise the grant is restored, which replaces its previous
+/// bearer. Every later bitkit-core call with this secret reuses the session.
 pub async fn pubky_import_grant_session(
     session_secret: String,
     client_id: String,
@@ -108,9 +109,9 @@ pub async fn pubky_import_grant_session(
     let session_secret = Zeroizing::new(session_secret);
     let client_id = parse_client_id(&client_id)?;
     let required = parse_capabilities(&capabilities)?;
-    // The restore replaces the grant's bearer, so it updates the cache even
-    // when the checks below refuse the import.
-    let session = restore_fresh_session(&session_secret, |e| {
+    // A restore replaces the grant's bearer, so it updates the cache even when
+    // the checks below refuse the import.
+    let session = live_session_for_import(&session_secret, |e| {
         retryable_or_identity("restore Pubky grant session", e)
     })
     .await?;
@@ -282,7 +283,7 @@ pub(super) async fn check_auth_approval(
         .ok_or_else(|| PubkyError::invalid("only Pubky grant auth URLs are supported"))?;
     let actual_caps = parse_capabilities(&details.capabilities)?;
     let expected_caps = parse_capabilities(expected_capabilities)?;
-    if actual_caps != expected_caps {
+    if !same_permissions(&actual_caps, &expected_caps) {
         return Err(PubkyError::refused(format!(
             "Pubky auth URL requested capabilities `{actual_caps}`, expected `{expected_caps}`"
         )));
@@ -477,6 +478,18 @@ fn lookup_error(context: &str, err: pubky::Error, retryable: bool) -> PubkyError
     }
 }
 
+/// Capabilities a bare grant (`af` absent) can carry: encryption-key
+/// permissions (`:e`) need a signed approval, which these flows do not use.
+pub(super) fn parse_grant_capabilities(value: &str) -> Result<Capabilities, PubkyError> {
+    let capabilities = parse_capabilities(value)?;
+    if capabilities.iter().any(Capability::grants_encryption_keys) {
+        return Err(PubkyError::InvalidCapabilities {
+            reason: "Pubky grants here cannot carry encryption-key permissions".into(),
+        });
+    }
+    Ok(capabilities)
+}
+
 pub(super) fn parse_capabilities(value: &str) -> Result<Capabilities, PubkyError> {
     let mut capabilities = Vec::new();
     for entry in value.split(',').map(str::trim) {
@@ -498,19 +511,24 @@ pub(super) fn parse_client_id(value: &str) -> Result<ClientId, PubkyError> {
     ClientId::new(value).map_err(|e| PubkyError::invalid(format!("invalid Pubky client ID: {e}")))
 }
 
-/// Whether `held` covers every capability in `required`: a held directory
-/// scope covers what lies under it, with at least the required actions.
+/// Whether `held` covers every capability in `required`: each required action
+/// on a scope is held on that scope or on a directory above it.
 pub(super) fn covers(held: &Capabilities, required: &Capabilities) -> bool {
     required.as_slice().iter().all(|required| {
-        held.as_slice().iter().any(|held| {
-            let (parent, child) = (held.scope().as_str(), required.scope().as_str());
-            (parent == child || (parent.ends_with('/') && child.starts_with(parent)))
-                && required
-                    .actions()
-                    .iter()
-                    .all(|action| held.actions().contains(action))
+        let child = required.scope().as_str();
+        required.actions().iter().all(|action| {
+            held.as_slice().iter().any(|held| {
+                let parent = held.scope().as_str();
+                (parent == child || (parent.ends_with('/') && child.starts_with(parent)))
+                    && held.actions().contains(action)
+            })
         })
     })
+}
+
+/// Whether two capability sets grant the same permissions, in any order.
+pub(super) fn same_permissions(a: &Capabilities, b: &Capabilities) -> bool {
+    covers(a, b) && covers(b, a)
 }
 
 pub(super) fn session_capabilities(session: &PubkySession) -> Capabilities {
@@ -542,16 +560,25 @@ fn validate_local_key(session: &PubkySession, secret_key_hex: &str) -> Result<()
     Ok(())
 }
 
+/// Whether the grant can no longer be restored: the homeserver reports it
+/// revoked or expired, or pubky refuses a stored grant past its expiry before
+/// asking the homeserver (pubky 0.16.2 `GrantCredential::restore_material`).
 fn is_inactive_grant(err: &pubky::Error) -> bool {
-    matches!(
-        err,
-        pubky::Error::Request(pubky::errors::RequestError::Server { status, message })
-            if status.as_u16() == 401
+    match err {
+        pubky::Error::Request(pubky::errors::RequestError::Server { status, message }) => {
+            status.as_u16() == 401
                 && matches!(
                     message.trim(),
-                    "Grant has been revoked" | "Grant has expired" | "Invalid grant: grant has expired"
+                    "Grant has been revoked"
+                        | "Grant has expired"
+                        | "Invalid grant: grant has expired"
                 )
-    )
+        }
+        pubky::Error::Authentication(pubky::errors::AuthError::Validation(message)) => {
+            message == "stored grant credential has expired"
+        }
+        _ => false,
+    }
 }
 
 /// Whether the homeserver refused the signup code as missing, malformed,

@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 
 use super::companion_claim::{derive_channel_id, encode_signed_claim};
-use super::grant::{covers, parse_capabilities};
+use super::grant::{covers, parse_capabilities, same_permissions};
 use super::keys::keypair_from_hex;
 use super::profile_json::{merge_pubky_profile_json, parse_pubky_profile_json, SocialVersion};
 use super::*;
@@ -75,6 +75,21 @@ fn directory_capability_covers_paths_under_it() {
         &read_only,
         &parse_capabilities("/pub/pubky.app/profile.json:rw").unwrap()
     ));
+    // Each action may come from a different scope above the path.
+    let split = parse_capabilities("/pub/:r,/pub/pubky.app/:w").unwrap();
+    assert!(covers(
+        &split,
+        &parse_capabilities("/pub/pubky.app/:rw").unwrap()
+    ));
+}
+
+#[test]
+fn capability_sets_compare_by_permissions_not_order() {
+    let a = parse_capabilities("/pub/pubky.app/:rw,/pub/paykit.app/:r").unwrap();
+    let b = parse_capabilities("/pub/paykit.app/:r,/pub/pubky.app/:rw").unwrap();
+    assert!(same_permissions(&a, &b));
+    let more = parse_capabilities("/pub/pubky.app/:rw,/pub/paykit.app/:rw").unwrap();
+    assert!(!same_permissions(&a, &more));
 }
 
 #[test]
@@ -213,6 +228,17 @@ async fn grant_auth_request_restarts_as_the_same_request() {
     let details = parse_pubky_auth_url(first.auth_url.clone()).unwrap();
     assert_eq!(details.capabilities, caps);
     assert_eq!(details.client_id.as_deref(), Some("bitkit.to"));
+
+    // Still open: the same request comes back, so only one flow polls the relay.
+    let open = pubky_start_grant_auth(
+        caps.clone(),
+        "bitkit.to".into(),
+        Some(first.client_secret_key.clone()),
+        Some(first.auth_secret.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(open.request_id, first.request_id);
     assert!(pubky_cancel_grant_auth(first.request_id.clone()).await);
 
     let again = pubky_start_grant_auth(
@@ -237,14 +263,47 @@ async fn grant_auth_request_restarts_as_the_same_request() {
 }
 
 #[tokio::test]
+async fn grant_auth_refuses_encryption_key_capabilities() {
+    let result =
+        pubky_start_grant_auth("/priv/example/:e".into(), "bitkit.to".into(), None, None).await;
+    assert!(matches!(
+        result,
+        Err(PubkyError::InvalidCapabilities { .. })
+    ));
+}
+
+#[tokio::test]
 async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
+    // A relay that accepts the poll and never answers keeps the await waiting
+    // until the cancel, with no network.
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}/inbox/", relay.local_addr().unwrap());
+    let held = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((stream, _)) = relay.accept().await {
+            open.push(stream);
+        }
+    });
+    pubky_configure_client(PubkyClientConfig {
+        auth_relay_url: Some(relay_url),
+        ..PubkyClientConfig::default()
+    })
+    .await
+    .unwrap();
+
     assert!(pubky_await_grant_auth("unknown".into(), 5).await.is_err());
     assert!(!pubky_cancel_grant_auth("unknown".into()).await);
     let caps = "/pub/paykit.app/:rw".to_string();
+    let client_secret_key = hex::encode([7u8; 32]);
+    let short = pubky_start_grant_auth(
+        caps.clone(),
+        "bitkit.to".into(),
+        Some(client_secret_key),
+        Some(vec![1; 31]),
+    )
+    .await;
     assert!(
-        pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, Some(vec![1; 31]))
-            .await
-            .is_err()
+        matches!(short, Err(PubkyError::InvalidInput { reason }) if reason.contains("32 bytes"))
     );
 
     let request = pubky_start_grant_auth(caps, "bitkit.to".into(), None, None)
@@ -264,4 +323,9 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
         .unwrap();
     assert!(matches!(result, Err(PubkyError::Refused { .. })));
     assert!(!pubky_cancel_grant_auth(request.request_id).await);
+
+    held.abort();
+    pubky_configure_client(PubkyClientConfig::default())
+        .await
+        .unwrap();
 }

@@ -3,7 +3,7 @@
 
 use pubky::{PubkySession, PublicKey};
 
-use super::client::{get_pubky, session_for_secret};
+use super::client::{get_pubky, with_session};
 use super::errors::PubkyError;
 use super::keys::keypair_from_hex;
 
@@ -65,34 +65,36 @@ pub async fn pubky_session_put(
     path: String,
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
-    let session = session_for_secret(&session_secret).await?;
-
-    session
-        .storage()
-        .put(path.as_str(), content)
-        .await
-        .map_err(|e| PubkyError::WriteFailed {
-            reason: e.to_string(),
-        })?;
-
-    Ok(())
+    let (path, content) = (&path, &content);
+    with_session(&session_secret, |session| async move {
+        session
+            .storage()
+            .put(path.as_str(), content.clone())
+            .await
+            .map(|_| ())
+            .map_err(|e| PubkyError::WriteFailed {
+                reason: e.to_string(),
+            })
+    })
+    .await
 }
 
 /// Delete a resource at path on the user's homeserver.
 ///
 /// Accepts cookie and grant session secrets.
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
-    let session = session_for_secret(&session_secret).await?;
-
-    session
-        .storage()
-        .delete(path.as_str())
-        .await
-        .map_err(|e| PubkyError::WriteFailed {
-            reason: format!("delete failed: {e}"),
-        })?;
-
-    Ok(())
+    let path = &path;
+    with_session(&session_secret, |session| async move {
+        session
+            .storage()
+            .delete(path.as_str())
+            .await
+            .map(|_| ())
+            .map_err(|e| PubkyError::WriteFailed {
+                reason: format!("delete failed: {e}"),
+            })
+    })
+    .await
 }
 
 /// Sign in with a secret key and write content in one shot (e.g., redirect.json on old identity).
@@ -130,19 +132,20 @@ pub async fn pubky_session_list(
     session_secret: String,
     dir_path: String,
 ) -> Result<Vec<String>, PubkyError> {
-    let session = session_for_secret(&session_secret).await?;
-
-    let entries = session
-        .storage()
-        .list(dir_path.as_str())
-        .map_err(|e| PubkyError::FetchFailed {
-            reason: e.to_string(),
-        })?
-        .send()
-        .await
-        .map_err(|e| PubkyError::FetchFailed {
-            reason: e.to_string(),
-        })?;
-
-    Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
+    let dir_path = &dir_path;
+    with_session(&session_secret, |session| async move {
+        let entries = session
+            .storage()
+            .list(dir_path.as_str())
+            .map_err(|e| PubkyError::FetchFailed {
+                reason: e.to_string(),
+            })?
+            .send()
+            .await
+            .map_err(|e| PubkyError::FetchFailed {
+                reason: e.to_string(),
+            })?;
+        Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
+    })
+    .await
 }
