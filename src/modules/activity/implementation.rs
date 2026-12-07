@@ -1,7 +1,7 @@
 use crate::activity::{
     Activity, ActivityError, ActivityFilter, ActivityTags, ClosedChannelDetails,
-    CrossChainTransfer, LightningActivity, OnchainActivity, PaymentState, PaymentType,
-    PreActivityMetadata, SortDirection, TransactionDetails, TxInput, TxOutput,
+    CrossChainTransfer, CrossChainTransferStatus, LightningActivity, OnchainActivity, PaymentState,
+    PaymentType, PreActivityMetadata, SortDirection, TransactionDetails, TxInput, TxOutput,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json;
@@ -433,22 +433,86 @@ impl ActivityDB {
             })
     }
 
-    /// Reads the cross-chain column at `index`, JSON or NULL.
+    /// Reads the cross-chain column at `index`, JSON or NULL. A value this version cannot parse, such as a status a
+    /// later version added, reads as `None`, so one row can't fail the whole read.
     fn parse_cross_chain(
         row: &rusqlite::Row,
         index: usize,
     ) -> rusqlite::Result<Option<CrossChainTransfer>> {
         let json: Option<String> = row.get(index)?;
-        json.map(|json| {
-            serde_json::from_str(&json).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    index,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
+        Ok(json.and_then(|json| Self::decode_cross_chain(&json)))
+    }
+
+    fn decode_cross_chain(json: &str) -> Option<CrossChainTransfer> {
+        serde_json::from_str(json)
+            .map_err(|e| {
+                log::warn!(
+                    "Ignoring a cross-chain transfer this version cannot read: {}",
+                    e
                 )
             })
-        })
-        .transpose()
+            .ok()
+    }
+
+    /// The cross-chain record stored for an activity, read inside the write's transaction.
+    fn stored_cross_chain(
+        conn: &Connection,
+        wallet_id: &str,
+        id: &str,
+    ) -> Result<Option<CrossChainTransfer>, ActivityError> {
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT cross_chain FROM lightning_activity WHERE wallet_id = ?1 AND id = ?2",
+                (wallet_id, id),
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to read cross-chain transfer: {}", e),
+            })?
+            .flatten();
+        Ok(json.and_then(|json| Self::decode_cross_chain(&json)))
+    }
+
+    /// Merges an incoming cross-chain record into the stored one, so a stale copy can't undo a delivery: the stored
+    /// delivered amount and transaction stay when the incoming ones are unset, and a stored status never moves back
+    /// to `Pending`.
+    fn merge_cross_chain(
+        stored: Option<CrossChainTransfer>,
+        incoming: Option<CrossChainTransfer>,
+    ) -> Option<CrossChainTransfer> {
+        match (stored, incoming) {
+            (Some(stored), Some(mut incoming)) => {
+                if incoming.delivered_amount.is_none() {
+                    incoming.delivered_amount = stored.delivered_amount;
+                }
+                if incoming.tx_hash.is_none() {
+                    incoming.tx_hash = stored.tx_hash;
+                }
+                if incoming.status == CrossChainTransferStatus::Pending {
+                    incoming.status = stored.status;
+                }
+                Some(incoming)
+            }
+            (stored, incoming) => incoming.or(stored),
+        }
+    }
+
+    /// What a write stores for the cross-chain column: the incoming record merged into the stored one, or `None`
+    /// to leave the stored record as it is.
+    fn cross_chain_for_write(
+        conn: &Connection,
+        wallet_id: &str,
+        id: &str,
+        activity: &LightningActivity,
+    ) -> Result<Option<CrossChainTransfer>, ActivityError> {
+        match &activity.cross_chain {
+            Some(_) => Ok(Self::merge_cross_chain(
+                Self::stored_cross_chain(conn, wallet_id, id)?,
+                activity.cross_chain.clone(),
+            )),
+            None => Ok(None),
+        }
     }
 
     fn run_activity_table_column_migrations(&self) -> Result<(), ActivityError> {
@@ -1359,6 +1423,8 @@ impl ActivityDB {
                         error_details: format!("Failed to upsert activities: {}", e),
                     })?;
 
+                let cross_chain =
+                    Self::cross_chain_for_write(&tx, &wallet_id, &activity.id, activity)?;
                 stmt_ln
                     .execute((
                         &wallet_id,
@@ -1369,7 +1435,7 @@ impl ActivityDB {
                         activity.fee,
                         &activity.message,
                         &activity.preimage,
-                        Self::cross_chain_to_json(&activity.cross_chain)?,
+                        Self::cross_chain_to_json(&cross_chain)?,
                     ))
                     .map_err(|e| ActivityError::InsertError {
                         error_details: format!("Failed to upsert lightning_activity: {}", e),
@@ -2017,6 +2083,7 @@ impl ActivityDB {
             });
         }
 
+        let cross_chain = Self::cross_chain_for_write(&tx, &wallet_id, activity_id, activity)?;
         let lightning_sql = "
             UPDATE lightning_activity SET
                 invoice = ?1,
@@ -2039,7 +2106,7 @@ impl ActivityDB {
                 &activity.preimage,
                 &wallet_id,
                 activity_id,
-                Self::cross_chain_to_json(&activity.cross_chain)?,
+                Self::cross_chain_to_json(&cross_chain)?,
             ),
         )
         .map_err(|e| ActivityError::DataError {
