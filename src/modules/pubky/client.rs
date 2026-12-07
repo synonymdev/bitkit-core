@@ -186,12 +186,16 @@ pub(crate) async fn restore_fresh_session(
     session_secret: &str,
     map_err: impl FnOnce(pubky::Error) -> PubkyError,
 ) -> Result<PubkySession, PubkyError> {
+    let key = secret_key(session_secret);
     let mut sessions = SESSIONS.lock().await;
+    // Even a failed restore may have replaced the bearer, so the cached session
+    // is dead either way; the next call restores again.
+    sessions.remove(&key);
     let session = get_pubky()?
         .restore_session(session_secret)
         .await
         .map_err(map_err)?;
-    sessions.insert(secret_key(session_secret), session.clone());
+    sessions.insert(key, session.clone());
     Ok(session)
 }
 
