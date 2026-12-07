@@ -4,13 +4,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::Lazy;
 use pubky::deep_links::GrantApprovalFormat;
 use pubky::{AuthFlowKind, Keypair, PubkyGrantAuthFlow};
 use rand::RngCore;
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::{Mutex as TokioMutex, Notify};
 use zeroize::Zeroizing;
 
 use super::client::{auth_relay_url, get_pubky};
@@ -23,13 +24,25 @@ use super::keys::keypair_from_hex;
 
 const MAX_AWAIT_SECS: u64 = 600;
 
-static FLOWS: Lazy<TokioMutex<HashMap<String, PendingFlow>>> =
+static REQUESTS: Lazy<TokioMutex<HashMap<String, Request>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
+
+struct Request {
+    auth_url: String,
+    cancel: Arc<Notify>,
+    /// `None` once an await took the flow.
+    pending: Option<PendingFlow>,
+}
 
 struct PendingFlow {
     flow: PubkyGrantAuthFlow,
     client_id: pubky::ClientId,
     capabilities: pubky::Capabilities,
+}
+
+/// Drop `request`, stopping its relay poll or the await that holds it.
+fn end(request: Request) {
+    request.cancel.notify_one();
 }
 
 /// A started grant auth request.
@@ -114,21 +127,39 @@ pub async fn pubky_start_grant_auth(
     let mut id = [0u8; 16];
     rand::thread_rng().fill_bytes(&mut id);
     let request_id = hex::encode(id);
+    let auth_url = flow.authorization_url().to_string();
     let request = PubkyGrantAuthRequest {
         request_id: request_id.clone(),
-        auth_url: flow.authorization_url().to_string(),
+        auth_url: auth_url.clone(),
         client_id: cid.to_string(),
         client_key: keypair.public_key().as_bytes().to_vec(),
         client_secret_key: hex::encode(keypair.secret_key()),
         auth_secret: secret.to_vec(),
         capabilities: caps.to_string(),
     };
-    FLOWS.lock().await.insert(
+    let mut requests = REQUESTS.lock().await;
+    // A restarted request replaces its earlier copy, so only one polls the
+    // relay and takes the approval.
+    let earlier: Vec<String> = requests
+        .iter()
+        .filter(|(_, r)| r.auth_url == auth_url)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for id in earlier {
+        if let Some(r) = requests.remove(&id) {
+            end(r);
+        }
+    }
+    requests.insert(
         request_id,
-        PendingFlow {
-            flow,
-            client_id: cid,
-            capabilities: caps,
+        Request {
+            auth_url,
+            cancel: Arc::new(Notify::new()),
+            pending: Some(PendingFlow {
+                flow,
+                client_id: cid,
+                capabilities: caps,
+            }),
         },
     );
     Ok(request)
@@ -148,18 +179,29 @@ pub async fn pubky_await_grant_auth(
             "timeout_secs must be 1 to {MAX_AWAIT_SECS}"
         )));
     }
-    let pending = FLOWS
-        .lock()
-        .await
-        .remove(&request_id)
-        .ok_or_else(|| PubkyError::invalid("no started Pubky auth request with this id"))?;
-    let session = tokio::time::timeout(
-        Duration::from_secs(timeout_secs),
-        pending.flow.await_approval(),
-    )
-    .await
-    .map_err(|_| PubkyError::transport("Pubky auth request was not approved in time"))?
-    .map_err(|e| retryable_or_identity("complete Pubky auth flow", e))?;
+    let (pending, cancel) = {
+        let mut requests = REQUESTS.lock().await;
+        let request = requests
+            .get_mut(&request_id)
+            .ok_or_else(|| PubkyError::invalid("no started Pubky auth request with this id"))?;
+        let pending = request
+            .pending
+            .take()
+            .ok_or_else(|| PubkyError::invalid("this Pubky auth request is already awaited"))?;
+        (pending, request.cancel.clone())
+    };
+    let result = tokio::select! {
+        result = tokio::time::timeout(
+            Duration::from_secs(timeout_secs),
+            pending.flow.await_approval(),
+        ) => Some(result),
+        () = cancel.notified() => None,
+    };
+    REQUESTS.lock().await.remove(&request_id);
+    let session = result
+        .ok_or_else(|| PubkyError::refused("Pubky auth request was cancelled"))?
+        .map_err(|_| PubkyError::transport("Pubky auth request was not approved in time"))?
+        .map_err(|e| retryable_or_identity("complete Pubky auth flow", e))?;
     // SECURITY: the signer chose what to grant; take only exactly what was asked.
     let held = session_capabilities(&session);
     if held != pending.capabilities {
@@ -172,7 +214,14 @@ pub async fn pubky_await_grant_auth(
     grant_result(session, &pending.client_id, held).await
 }
 
-/// Drop a started request. Returns whether it was still pending.
+/// End a started request, including one an await is waiting on (that await
+/// returns [`PubkyError::Refused`]). Returns whether it was still open.
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
-    FLOWS.lock().await.remove(&request_id).is_some()
+    match REQUESTS.lock().await.remove(&request_id) {
+        Some(request) => {
+            end(request);
+            true
+        }
+        None => false,
+    }
 }

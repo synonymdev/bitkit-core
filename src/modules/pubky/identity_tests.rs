@@ -235,3 +235,33 @@ async fn grant_auth_request_restarts_as_the_same_request() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
+    assert!(pubky_await_grant_auth("unknown".into(), 5).await.is_err());
+    assert!(!pubky_cancel_grant_auth("unknown".into()).await);
+    let caps = "/pub/paykit.app/:rw".to_string();
+    assert!(
+        pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, Some(vec![1; 31]))
+            .await
+            .is_err()
+    );
+
+    let request = pubky_start_grant_auth(caps, "bitkit.to".into(), None, None)
+        .await
+        .unwrap();
+    for timeout in [0, 601] {
+        assert!(pubky_await_grant_auth(request.request_id.clone(), timeout)
+            .await
+            .is_err());
+    }
+    let waiting = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(pubky_cancel_grant_auth(request.request_id.clone()).await);
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
+        .await
+        .expect("cancel ends the await")
+        .unwrap();
+    assert!(matches!(result, Err(PubkyError::Refused { .. })));
+    assert!(!pubky_cancel_grant_auth(request.request_id).await);
+}
