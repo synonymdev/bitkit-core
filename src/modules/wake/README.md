@@ -44,7 +44,9 @@ the device secret and the install id.
 Keep the encryption secret key and the device secret where the notification
 extension can read them (the shared keychain on iOS). Register again whenever
 the push token, the key or the topics change; a newer registration from the
-same install replaces the older one.
+same install replaces the older one. On Android the push token is the Firebase
+Installation ID that `FirebaseMessagingService.onRegistered` delivers after
+`FirebaseMessaging.register()`; FCM registration tokens are still accepted.
 
 ```swift
 import BitkitCore
