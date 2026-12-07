@@ -52,17 +52,11 @@ android {
     }
 }
 
-// rustls-platform-verifier verifies TLS through its own Android classes, which
-// its maintainers publish in a Maven repository on GitHub. Bundle them with the
-// bindings, at the version Cargo.lock pins, so that apps need no extra
-// repository and Pubky calls work on Android.
-repositories {
-    maven {
-        url = uri("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
-        content { includeGroup("org.rustls") }
-    }
-}
-
+// rustls-platform-verifier verifies TLS through its own Android classes. Bundle
+// them with the bindings so that Pubky calls work on Android with no extra
+// repository. The vendored jar is upstream's 0.2.0 build with the missing-CRL
+// fix Paykit v0.1 shipped (see vendor/rustls-platform-verifier/README.md), so
+// it only matches the crate version Cargo.lock pins.
 val rustlsPlatformVerifierVersion: String = rootProject.file("../../Cargo.lock").readLines().let { lines ->
     val nameLines = lines.withIndex()
         .filter { it.value.trim() == "name = \"rustls-platform-verifier-android\"" }
@@ -79,54 +73,32 @@ val rustlsPlatformVerifierVersion: String = rootProject.file("../../Cargo.lock")
         ?: throw GradleException("rustls-platform-verifier-android version missing in Cargo.lock")
 }
 
-// SHA-256 of each verifier AAR this build may bundle. The Maven repository is a
-// Git branch, so a version bump adds its checksum here after checking it.
-val rustlsPlatformVerifierSha256 = mapOf(
-    "0.2.0" to "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b"
-)
-
-val rustlsPlatformVerifierAar: Configuration by configurations.creating {
-    isTransitive = false
-}
-
 val rustlsPlatformVerifierClassesJar =
-    layout.buildDirectory.file("rustls-platform-verifier/rustls-platform-verifier.jar")
+    file("vendor/rustls-platform-verifier/rustls-platform-verifier.jar")
 
-val extractRustlsPlatformVerifierClasses by tasks.registering {
-    val aarFiles = rustlsPlatformVerifierAar
-    val outputFile = rustlsPlatformVerifierClassesJar
-
-    inputs.files(aarFiles)
-    outputs.file(outputFile)
+val checkRustlsPlatformVerifierClasses by tasks.registering {
+    val jar = rustlsPlatformVerifierClassesJar
+    val version = rustlsPlatformVerifierVersion
+    inputs.file(jar)
 
     doLast {
-        val aarPath = aarFiles.singleFile
-        val expected = rustlsPlatformVerifierSha256[rustlsPlatformVerifierVersion]
-            ?: throw GradleException(
-                "no pinned SHA-256 for rustls-platform-verifier $rustlsPlatformVerifierVersion"
+        if (version != "0.2.0") {
+            throw GradleException(
+                "the vendored rustls-platform-verifier classes are for 0.2.0, Cargo.lock has $version"
             )
+        }
+        val expected = "de2b0e4254c8099257914d788bae1224718e20455e0f8fcb499ab48dd6a75cc6"
         val actual = MessageDigest.getInstance("SHA-256")
-            .digest(aarPath.readBytes())
+            .digest(jar.readBytes())
             .joinToString("") { "%02x".format(it) }
         if (actual != expected) {
-            throw GradleException("rustls-platform-verifier AAR SHA-256 $actual, expected $expected")
-        }
-        val target = outputFile.get().asFile
-        target.parentFile.mkdirs()
-        ZipFile(aarPath).use { aar ->
-            val classesJar = aar.getEntry("classes.jar")
-                ?: throw GradleException("classes.jar missing from $aarPath")
-            aar.getInputStream(classesJar).use { input ->
-                target.outputStream().use { output ->
-                    input.copyTo(output)
-                }
-            }
+            throw GradleException("rustls-platform-verifier jar SHA-256 $actual, expected $expected")
         }
     }
 }
 
 tasks.named("preBuild") {
-    dependsOn(extractRustlsPlatformVerifierClasses)
+    dependsOn(checkRustlsPlatformVerifierClasses)
 }
 
 dependencies {
@@ -137,8 +109,7 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("org.jetbrains.kotlinx:atomicfu:0.23.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.0")
-    implementation(files(rustlsPlatformVerifierClassesJar).builtBy(extractRustlsPlatformVerifierClasses))
-    rustlsPlatformVerifierAar("org.rustls:rustls-platform-verifier:$rustlsPlatformVerifierVersion@aar")
+    implementation(files(rustlsPlatformVerifierClassesJar))
     api("org.slf4j:slf4j-api:1.7.36")
 }
 
