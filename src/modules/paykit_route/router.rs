@@ -31,8 +31,9 @@ fn check_amount(amount: &PaykitAmount, what: &str) -> Result<(), PaykitRouteErro
     }
 }
 
-/// Fails on an amount that isn't positive, an asset with the wrong decimals, two balances for one
-/// asset and rail, or legs debiting different assets, which can't be compared without a rate.
+/// Fails on an amount or leg debit that isn't positive, an asset with the wrong decimals, two
+/// balances for one asset and rail, or legs debiting different assets, which can't be compared
+/// without a rate.
 fn validate(request: &PaykitRouteRequest) -> Result<(), PaykitRouteError> {
     check_amount(&request.amount, "amount")?;
     if request.amount.atomic == 0 {
@@ -53,6 +54,9 @@ fn validate(request: &PaykitRouteRequest) -> Result<(), PaykitRouteError> {
     for leg in &request.service_legs {
         check_amount(&leg.delivered, "a leg's delivered amount")?;
         check_amount(&leg.debit, "a leg's debit")?;
+        if leg.debit.atomic == 0 {
+            return Err(invalid("a leg's debit must be positive".into()));
+        }
     }
     if let Some(first) = request.service_legs.first() {
         if request
@@ -498,6 +502,11 @@ mod tests {
         assert!(refused(&|r| r.amount.decimals = 6));
         assert!(refused(&|r| r.amount.asset = "usdc".into()));
         assert!(refused(&|r| r.balances.push(r.balances[0].clone())));
+        assert!(refused(&|r| {
+            let mut free = leg("usdt-arbitrum-address", 0, 0, 0);
+            free.delivered = usdt(1);
+            r.service_legs = vec![free];
+        }));
         assert!(refused(&|r| {
             let mut usdt_debit = leg("btc-regtest-p2wpkh", 20_000, 0, 0);
             usdt_debit.debit = usdt(30_000_000);

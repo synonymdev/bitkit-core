@@ -295,7 +295,9 @@ async fn best_swap_route(
     let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
     let destination = parse_address(&onchain.value, network)?.script_pubkey();
     let claim_fee_sat = claim_fee(&destination, request.fee_rate_sat_vb)?;
-    let lock_sat = amount + claim_fee_sat;
+    let lock_sat = amount
+        .checked_add(claim_fee_sat)
+        .ok_or_else(|| PubkySwapError::invalid("amount too large"))?;
 
     let secret = keys::identity_secret(mnemonic, bip39_passphrase)?;
     let identity = identity_pubky(&secret);
@@ -1584,6 +1586,24 @@ mod tests {
         let route =
             route_paykit_payment(request, bitcoin::Network::Bitcoin, MNEMONIC.into(), None).await;
         assert!(matches!(route, Ok(PaykitRoute::Service { leg: picked }) if picked == leg));
+    }
+
+    #[tokio::test]
+    async fn never_asks_swap_providers_for_a_usdt_amount() {
+        let mut request = request(vec![]);
+        request.amount = PaykitAmount {
+            asset: "usdt".into(),
+            decimals: 6,
+            atomic: 5_000_000,
+        };
+        request.providers = vec!["pubky-provider".into()];
+        let PaykitRoute::None { reason } = route(request).await else {
+            panic!("expected no route");
+        };
+        assert_eq!(
+            reason,
+            "No balance can reach an endpoint this contact accepts."
+        );
     }
 
     #[tokio::test]

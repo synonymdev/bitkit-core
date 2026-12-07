@@ -56,6 +56,11 @@ fn identify(
     network: bitcoin::Network,
 ) -> Result<Identifier<'_>, PaykitEndpointSkip> {
     if let Some(i) = LIGHTNING_PREFERENCE.iter().position(|id| *id == method_id) {
+        // BOLT11 has no Testnet4 currency, so a network without an on-chain rail routes no
+        // Lightning either.
+        if network_label(network).is_none() {
+            return Err(PaykitEndpointSkip::OtherNetwork);
+        }
         return Ok(Identifier {
             asset: "btc",
             rail: LIGHTNING_RAIL,
@@ -174,13 +179,17 @@ mod tests {
     }
 
     #[test]
-    fn routes_usdt_on_every_network_and_nothing_on_chain_on_testnet4() {
+    fn routes_usdt_on_every_network_and_no_bitcoin_on_testnet4() {
         let endpoints = [
             endpoint("usdt-arbitrum-address", "0xabc"),
             endpoint("btc-testnet-p2tr", "tb1p"),
+            endpoint("btc-lightning-bolt11", "lntb1"),
         ];
         let filter = filter_endpoints(&endpoints, bitcoin::Network::Testnet4);
         assert_eq!(filter.routable, endpoints[..1]);
-        assert_eq!(filter.skipped[0].reason, PaykitEndpointSkip::OtherNetwork);
+        assert!(filter
+            .skipped
+            .iter()
+            .all(|s| s.reason == PaykitEndpointSkip::OtherNetwork));
     }
 }
