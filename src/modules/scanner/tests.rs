@@ -29,12 +29,18 @@ mod tests {
 
     #[tokio::test]
     async fn test_gift_link_is_not_decoded() {
-        let result = Scanner::decode("bitkit://gift-ABC123XYZ-50000".to_string()).await;
-        assert!(
-            result.is_err(),
-            "Gift links are no longer supported: {:?}",
-            result.ok()
-        );
+        for link in [
+            "bitkit://gift-ABC123XYZ-50000",
+            "bitkit://gift-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+            "bitkit://GIFT-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+            "bitkit:// gift-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+        ] {
+            let result = Scanner::decode(link.to_string()).await;
+            assert!(
+                matches!(result, Err(DecodingError::UnsupportedType)),
+                "{link} decoded as {result:?}"
+            );
+        }
     }
 
     #[tokio::test]
