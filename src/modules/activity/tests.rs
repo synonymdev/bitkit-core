@@ -213,18 +213,55 @@ mod tests {
             delivered.cross_chain
         );
 
+        let mut refunded = delivered.clone();
+        let mut transfer = delivered.cross_chain.clone().unwrap();
+        transfer.status = CrossChainTransferStatus::Refunded;
+        refunded.cross_chain = Some(transfer);
+        db.update_lightning_activity_by_id(&activity.id, &refunded)
+            .unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &activity.id).cross_chain,
+            refunded.cross_chain
+        );
+
+        let mut via_activity = refunded.clone();
+        let mut transfer = refunded.cross_chain.clone().unwrap();
+        transfer.status = CrossChainTransferStatus::Failed;
+        via_activity.cross_chain = Some(transfer);
+        db.upsert_activity(&Activity::Lightning(via_activity.clone()))
+            .unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &activity.id).cross_chain,
+            via_activity.cross_chain
+        );
+
         cleanup(&db_path);
     }
 
     #[test]
     fn test_lightning_migration_adds_cross_chain_column() {
-        let (db, db_path) = setup();
+        let (mut db, db_path) = setup();
+        let mut existing = create_test_lightning_activity();
+        existing.id = "existing".to_string();
+        db.insert_lightning_activity(&existing).unwrap();
         db.conn
             .execute("ALTER TABLE lightning_activity DROP COLUMN cross_chain", [])
             .unwrap();
         drop(db);
 
         let mut db = ActivityDB::new(&db_path).unwrap();
+        let stored = lightning_by_id(&db, &existing.id);
+        assert_eq!(stored.cross_chain, None);
+        assert_eq!(stored.preimage, existing.preimage);
+        let mut updated = stored.clone();
+        updated.cross_chain = Some(create_test_cross_chain_transfer());
+        db.update_lightning_activity_by_id(&existing.id, &updated)
+            .unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &existing.id).cross_chain,
+            updated.cross_chain
+        );
+
         let mut activity = create_test_lightning_activity();
         activity.cross_chain = Some(create_test_cross_chain_transfer());
         db.insert_lightning_activity(&activity).unwrap();
