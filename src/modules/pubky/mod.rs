@@ -22,7 +22,7 @@ pub use companion_claim::*;
 pub use errors::PubkyError;
 pub use grant::{
     pubky_approve_grant_auth, pubky_grant_sign_in, pubky_grant_sign_up, pubky_import_grant_session,
-    pubky_revoke_grant_session, PubkyGrantSession,
+    pubky_republish_identity, pubky_revoke_grant_session, PubkyGrantSession,
 };
 pub use grant_request::{
     pubky_await_grant_auth, pubky_cancel_grant_auth, pubky_start_grant_auth, PubkyGrantAuthRequest,

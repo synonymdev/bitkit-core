@@ -373,10 +373,11 @@ async fn ensure_sign_up_keeps_homeserver(
     signer: &PubkySigner,
     requested: &PublicKey,
 ) -> Result<(), PubkyError> {
-    let mut published = published_homeserver(signer, true).await?;
-    if published.is_none() && refresh_identity_record(&signer.public_key(), true).await? {
-        published = published_homeserver(signer, true).await?;
-    }
+    // A cached record may predate a move to another homeserver made from
+    // another device, so ask the network first; the lookup then answers from
+    // the newest record found.
+    refresh_identity_record(&signer.public_key(), true).await?;
+    let published = published_homeserver(signer, true).await?;
     match published {
         Some(published) if published != *requested => Err(PubkyError::refused(format!(
             "Pubky signup homeserver `{}` did not match published homeserver `{}`; sign in instead",
@@ -447,6 +448,53 @@ async fn refresh_identity_record(
     }
 }
 
+/// Rebroadcast the newest signed identity record of `public_key` found on the
+/// network or in the PKARR caches, without changing or signing it.
+///
+/// Returns `true` once a publishing backend accepted it, or `false` when no
+/// record was found; a missing record is never rebuilt. Needs no secret key or
+/// session. A newer record the network reports as invalid is not overwritten.
+pub async fn pubky_republish_identity(public_key: String) -> Result<bool, PubkyError> {
+    let public_key = parse_public_key(&public_key)?;
+    let client = get_pubky()?.client().clone();
+    let pkarr = client.pkarr();
+    // Read the caches before network resolution can refresh them.
+    let cached = pkarr.resolve(&public_key, ResolvePolicy::CacheOnly).await;
+    let network = pkarr.resolve(&public_key, ResolvePolicy::NetworkOnly).await;
+    let packet = match newest_identity_packet(network, cached) {
+        Ok(packet) => packet,
+        Err(ResolveError::NotFound) => return Ok(false),
+        Err(e) => {
+            return Err(retryable_or_identity(
+                "resolve Pubky identity record",
+                e.into(),
+            ))
+        }
+    };
+    pkarr
+        .publish(&packet)
+        .await
+        .map_err(|e| retryable_or_identity("republish Pubky identity record", e.into()))?;
+    Ok(true)
+}
+
+fn newest_identity_packet(
+    network: Result<pubky::pkarr::SignedPacket, ResolveError>,
+    cached: Result<pubky::pkarr::SignedPacket, ResolveError>,
+) -> Result<pubky::pkarr::SignedPacket, ResolveError> {
+    match (network, cached) {
+        (Ok(network), Ok(cached)) if cached.more_recent_than(&network) => Ok(cached),
+        (Err(ResolveError::InvalidSignedPacket { seq }), Ok(cached))
+            if cached.timestamp().as_u64() as i64 >= seq =>
+        {
+            Ok(cached)
+        }
+        (Err(err @ ResolveError::InvalidSignedPacket { .. }), _) => Err(err),
+        (Ok(packet), _) | (_, Ok(packet)) => Ok(packet),
+        (Err(ResolveError::NotFound), Err(err)) | (Err(err), _) => Err(err),
+    }
+}
+
 /// Fail when the PKARR caches still hold a homeserver record for `identity`.
 /// Returns whether they hold a record for it that names no homeserver.
 async fn ensure_homeserver_record_absent(identity: &PublicKey) -> Result<bool, PubkyError> {
@@ -458,7 +506,7 @@ async fn ensure_homeserver_record_absent(identity: &PublicKey) -> Result<bool, P
     {
         Ok(record) if record.resource_records("_pubky").next().is_some() => Err(
             PubkyError::identity(
-                "Pubky homeserver record no longer resolves; republish it before approving a signup request",
+                "Pubky homeserver record no longer resolves; republish it (pubky_republish_identity) before approving a signup request",
             ),
         ),
         Ok(_) => Ok(true),
