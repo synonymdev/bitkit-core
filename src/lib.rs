@@ -51,8 +51,8 @@ pub use crate::modules::jade::{
 };
 pub use crate::modules::pubky::{
     PubkyAuthCompanionClaim, PubkyAuthDetails, PubkyAuthKind, PubkyClientConfig,
-    PubkyCompanionClaimError, PubkyError, PubkyGrantSession, PubkyProfile, PubkyProfileLink,
-    PubkyProfileSnapshot, PubkyProfileUpdate,
+    PubkyCompanionClaimError, PubkyError, PubkyGrantAuthRequest, PubkyGrantSession, PubkyProfile,
+    PubkyProfileLink, PubkyProfileSnapshot, PubkyProfileUpdate,
 };
 use crate::modules::pubky_swaps::{
     self as pubky_swaps, PubkySwapError, PubkySwapRestoreReport, PubkySwapRoutePayment,
@@ -2530,6 +2530,51 @@ pub async fn pubky_approve_grant_auth(
         pubky_runtime_error,
     )
     .await
+}
+
+/// Start a grant auth request for a signer (Pubky Ring or the app) to approve,
+/// returning its URL, client key and secret. Pass an earlier request's
+/// `client_secret_key` and `auth_secret` to start it again after a restart.
+#[uniffi::export]
+pub async fn pubky_start_grant_auth(
+    capabilities: String,
+    client_id: String,
+    client_secret_key: Option<String>,
+    auth_secret: Option<Vec<u8>>,
+) -> Result<PubkyGrantAuthRequest, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_start_grant_auth(
+            capabilities,
+            client_id,
+            client_secret_key,
+            auth_secret,
+        ),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Wait up to `timeout_secs` (1 to 600) for the approval of a started grant
+/// auth request and return its grant session.
+#[uniffi::export]
+pub async fn pubky_await_grant_auth(
+    request_id: String,
+    timeout_secs: u64,
+) -> Result<PubkyGrantSession, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_await_grant_auth(request_id, timeout_secs),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Drop a started grant auth request. Returns whether it was still pending.
+#[uniffi::export]
+pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
+    ensure_runtime()
+        .spawn(crate::modules::pubky::pubky_cancel_grant_auth(request_id))
+        .await
+        .unwrap_or(false)
 }
 
 /// Deliver a signed app-defined claim, then approve a Pubky grant auth URL.

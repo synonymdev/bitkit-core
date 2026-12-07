@@ -201,3 +201,37 @@ async fn grant_auth_url_carries_client_id_and_canonical_caps() {
     let doubled = format!("{url}&caps=/pub/other.app/:rw");
     assert!(parse_pubky_auth_url(doubled).is_err());
 }
+
+#[tokio::test]
+async fn grant_auth_request_restarts_as_the_same_request() {
+    let caps = "/pub/paykit.app/:rw".to_string();
+    let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
+        .await
+        .unwrap();
+    assert_eq!(first.client_key.len(), 32);
+    assert_eq!(first.auth_secret.len(), 32);
+    let details = parse_pubky_auth_url(first.auth_url.clone()).unwrap();
+    assert_eq!(details.capabilities, caps);
+    assert_eq!(details.client_id.as_deref(), Some("bitkit.to"));
+    assert!(pubky_cancel_grant_auth(first.request_id.clone()).await);
+
+    let again = pubky_start_grant_auth(
+        caps.clone(),
+        "bitkit.to".into(),
+        Some(first.client_secret_key.clone()),
+        Some(first.auth_secret.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.auth_url, first.auth_url);
+    assert_eq!(again.client_key, first.client_key);
+    assert_ne!(again.request_id, first.request_id);
+    assert!(pubky_cancel_grant_auth(again.request_id).await);
+
+    // Half a stored request is refused rather than silently replaced.
+    assert!(
+        pubky_start_grant_auth(caps, "bitkit.to".into(), None, Some(first.auth_secret))
+            .await
+            .is_err()
+    );
+}
