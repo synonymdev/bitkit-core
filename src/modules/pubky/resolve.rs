@@ -80,22 +80,75 @@ pub async fn list_pubky_directory_page(
 ) -> Result<Vec<String>, PubkyError> {
     const CONTEXT: &str = "list Pubky directory";
     let (directory, cursor) = directory_request(&uri, cursor.as_deref(), limit)?;
-    let storage = get_pubky()?.public_storage();
-    let mut request = storage
-        .list(directory.clone())
-        .map_err(|e| PubkyError::transport(describe(CONTEXT, &e)))?
-        .shallow(true)
-        .limit(limit);
-    if let Some(cursor) = cursor.as_ref() {
-        // The homeserver expects a decoded storage cursor inside the query value.
-        request = request.cursor(decode_pubky_uri(&cursor.to_pubky_url(), CONTEXT)?.as_ref());
-    }
-    let entries = match request.send().await {
-        Ok(entries) => entries,
-        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
-        Err(e) => return Err(PubkyError::transport(describe(CONTEXT, &e))),
-    };
+    let cursor_value = cursor
+        .as_ref()
+        .map(|cursor| decode_pubky_uri(&cursor.to_pubky_url(), CONTEXT).map(Cow::into_owned))
+        .transpose()?;
+    let entries = list_page(&directory, cursor_value.as_deref(), limit, CONTEXT).await?;
     directory_page(&directory, cursor.as_ref(), limit, entries)
+}
+
+/// Longest directory entry line read from a homeserver, in bytes.
+const MAX_LIST_LINE_BYTES: usize = 4096;
+
+/// One shallow page of a public directory listing, or an empty page for a
+/// missing directory.
+///
+/// pubky's own list call reads the whole response before counting entries, so
+/// this reads at most `limit` entries' worth of bytes. `cursor` is the decoded
+/// storage cursor the homeserver expects.
+pub(super) async fn list_page(
+    directory: &PubkyResource,
+    cursor: Option<&str>,
+    limit: u16,
+    context: &str,
+) -> Result<Vec<PubkyResource>, PubkyError> {
+    let mut url = pubky::resolve_pubky(directory.to_pubky_url())
+        .map_err(|e| PubkyError::invalid(format!("{context}: {e}")))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_key_only("shallow");
+        query.append_pair("limit", &limit.to_string());
+        if let Some(cursor) = cursor {
+            query.append_pair("cursor", cursor);
+        }
+    }
+    let request = get_pubky()?
+        .client()
+        .request_async(pubky::Method::GET, url)
+        .await
+        .map_err(|e| PubkyError::transport(describe(context, &e)))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| PubkyError::transport(format!("{context}: {}", e.without_url())))?;
+    let max_bytes = usize::from(limit) * MAX_LIST_LINE_BYTES;
+    let Some(body) = read_response(response, max_bytes, context).await? else {
+        return Ok(Vec::new());
+    };
+    let body = String::from_utf8(body)
+        .map_err(|_| PubkyError::invalid(format!("{context}: listing is not UTF-8")))?;
+    let mut entries = Vec::new();
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        if entries.len() == usize::from(limit) {
+            return Err(PubkyError::invalid(format!(
+                "{context}: response exceeds the requested entry limit"
+            )));
+        }
+        let entry = if line.starts_with("http://") || line.starts_with("https://") {
+            url::Url::parse(line)
+                .ok()
+                .and_then(|url| PubkyResource::from_transport_url(&url).ok())
+        } else {
+            line.parse().ok()
+        };
+        entries.push(
+            entry.ok_or_else(|| {
+                PubkyError::invalid(format!("{context}: invalid directory entry"))
+            })?,
+        );
+    }
+    Ok(entries)
 }
 
 /// Read a successful response body of at most `max_bytes`, or `None` for 404/410.

@@ -141,13 +141,13 @@ pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, Pub
 
 use pubky::{PubkySession, PublicKey};
 
-use super::client::session_for_secret;
+use super::client::with_session;
 use super::errors::{describe, is_not_found as is_missing};
 use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
 use super::lock::{lock_error, missing_scope, with_write_lock};
 use super::profile_json::*;
-use super::resolve::read_response;
+use super::resolve::{list_page, read_response};
 
 const MAX_PUBKY_PROFILE_BYTES: usize = 256 * 1024;
 // The flag lists every migrated object path; pubky.app reads it up to 64 MiB.
@@ -221,9 +221,20 @@ pub async fn publish_pubky_profile(
     update: PubkyProfileUpdate,
     expected_revision: Option<String>,
 ) -> Result<PubkyProfileSnapshot, PubkyError> {
-    let session = session_for_secret(&session_secret).await?;
+    with_session(&session_secret, |session| {
+        publish_profile_with(session, &update, expected_revision.as_deref())
+    })
+    .await
+}
+
+async fn publish_profile_with(
+    session: PubkySession,
+    update: &PubkyProfileUpdate,
+    expected_revision: Option<&str>,
+) -> Result<PubkyProfileSnapshot, PubkyError> {
     let owner = session.info().public_key().clone();
-    let version = match own_social_version(&session).await? {
+    let layout = own_social_version(&session).await?;
+    let version = match layout {
         SocialVersion::V0
             if expected_revision.is_none() && !has_pubky_app_data(&session).await? =>
         {
@@ -233,17 +244,28 @@ pub async fn publish_pubky_profile(
     };
     let path = version.profile_path();
     let current = match fetch_public_with_revision(&owner, path).await? {
-        Some((raw, revision)) if Some(&revision) == expected_revision.as_ref() => Some(raw),
+        Some((raw, revision)) if Some(revision.as_str()) == expected_revision => Some(raw),
         None if expected_revision.is_none() => None,
         _ => return Err(profile_changed()),
     };
-    let bytes = merge_pubky_profile_json(current.as_deref(), &update, version)?;
+    let bytes = merge_pubky_profile_json(current.as_deref(), update, version)?;
+    if bytes.len() > version.max_profile_bytes() {
+        return Err(PubkyError::invalid(format!(
+            "Pubky profile would be {} bytes, over the {} its layout reads",
+            bytes.len(),
+            version.max_profile_bytes()
+        )));
+    }
     let revision = content_revision(&bytes);
     let profile = parse_pubky_profile_json(&bytes)?;
     // The lock re-checks the revision, so the merge used exactly the stored bytes.
-    let expected = expected_revision.as_deref();
+    let expected = expected_revision;
     let session_ref = &session;
     with_write_lock(&session, path, |lock| async move {
+        // pubky.app may have migrated the identity since the layout was read.
+        if own_social_version(session_ref).await? != layout {
+            return Err(profile_changed());
+        }
         let stored = read_own(session_ref, path, MAX_PUBKY_PROFILE_BYTES).await?;
         if stored.as_deref().map(content_revision).as_deref() != expected {
             return Err(profile_changed());
@@ -275,12 +297,25 @@ pub async fn delete_pubky_profile(
     session_secret: String,
     expected_revision: String,
 ) -> Result<(), PubkyError> {
-    let session = session_for_secret(&session_secret).await?;
+    with_session(&session_secret, |session| {
+        delete_profile_with(session, &expected_revision)
+    })
+    .await
+}
+
+async fn delete_profile_with(
+    session: PubkySession,
+    expected_revision: &str,
+) -> Result<(), PubkyError> {
     let version = own_social_version(&session).await?;
-    let (session, expected_revision) = (&session, &expected_revision);
+    let session = &session;
     with_write_lock(session, PUBKY_PROFILE_PATH, |v0_lock| async move {
         let v0_lock = &v0_lock;
         with_write_lock(session, SOCIAL_V1_PROFILE_PATH, |v1_lock| async move {
+            // pubky.app may have migrated the identity since the layout was read.
+            if own_social_version(session).await? != version {
+                return Err(profile_changed());
+            }
             let (profile_lock, copy_lock) = match version {
                 SocialVersion::V1 => (&v1_lock, Some(v0_lock)),
                 SocialVersion::V0 => (v0_lock, None),
@@ -288,7 +323,7 @@ pub async fn delete_pubky_profile(
             let current =
                 read_own(session, version.profile_path(), MAX_PUBKY_PROFILE_BYTES).await?;
             if let Some(raw) = &current {
-                if content_revision(raw) != *expected_revision {
+                if content_revision(raw) != expected_revision {
                     return Err(profile_changed());
                 }
             }
@@ -331,11 +366,25 @@ pub async fn upload_pubky_app_avatar(
             "Pubky app avatar must be 1 to {MAX_PUBKY_APP_AVATAR_BYTES} bytes"
         )));
     }
-    let session = session_for_secret(&session_secret).await?;
+    with_session(&session_secret, |session| {
+        upload_avatar_with(session, &bytes, content_type)
+    })
+    .await
+}
+
+async fn upload_avatar_with(
+    session: PubkySession,
+    bytes: &[u8],
+    content_type: &'static str,
+) -> Result<String, PubkyError> {
     let owner = session.info().public_key().clone();
     let storage = session.storage();
     let version = own_social_version(&session).await?;
-    if version == SocialVersion::V0 && !has_pubky_app_data(&session).await? {
+    let has_profile = storage
+        .exists(version.profile_path())
+        .await
+        .map_err(|e| put_error("check the Pubky profile", e))?;
+    if !has_profile {
         return Err(PubkyError::invalid(
             "publish the Pubky app profile before its avatar",
         ));
@@ -343,19 +392,19 @@ pub async fn upload_pubky_app_avatar(
     if version == SocialVersion::V1 {
         let path = format!(
             "{SOCIAL_V1_FILE_PATH_PREFIX}{}",
-            social_v1_file_name(&bytes, content_type)
+            social_v1_file_name(bytes, content_type)
         );
         storage
-            .put(path.as_str(), bytes)
+            .put(path.as_str(), bytes.to_vec())
             .await
             .map_err(|e| put_error("upload Pubky social v1 avatar", e))?;
         return Ok(resource_uri(&owner, &path));
     }
 
     let size = bytes.len();
-    let blob_path = format!("{PUBKY_APP_BLOB_PATH_PREFIX}{}", pubky_app_blob_id(&bytes));
+    let blob_path = format!("{PUBKY_APP_BLOB_PATH_PREFIX}{}", pubky_app_blob_id(bytes));
     storage
-        .put(blob_path.as_str(), bytes)
+        .put(blob_path.as_str(), bytes.to_vec())
         .await
         .map_err(|e| put_error("upload Pubky app avatar blob", e))?;
     let created_at = chrono::Utc::now().timestamp_micros();
@@ -406,41 +455,29 @@ pub async fn fetch_pubky_follows(
         }
         None => SocialVersion::V0,
     };
-    let addr = resource_uri(&owner, version.follows_path_prefix());
-    let storage = get_pubky()?.public_storage();
+    let directory: pubky::PubkyResource = resource_uri(&owner, version.follows_path_prefix())
+        .parse()
+        .map_err(|e| PubkyError::invalid(format!("{CONTEXT}: {e}")))?;
     let mut entries: Vec<pubky::PubkyResource> = Vec::new();
     let mut cursor: Option<String> = None;
-    for page_number in 1.. {
-        if page_number > LIST_MAX_PAGES {
+    let mut pages = 0;
+    loop {
+        let page = list_page(&directory, cursor.as_deref(), LIST_PAGE_LIMIT, CONTEXT).await?;
+        // Homeservers may return short pages, so only an empty one ends the list.
+        let Some(last) = page.last() else {
+            break;
+        };
+        pages += 1;
+        if pages > LIST_MAX_PAGES {
             return Err(PubkyError::invalid(format!(
                 "{CONTEXT}: listing exceeded {LIST_MAX_PAGES} pages"
             )));
         }
-        let mut builder = storage
-            .list(&addr)
-            .map_err(|e| PubkyError::transport(describe(CONTEXT, &e)))?
-            .shallow(true)
-            .limit(LIST_PAGE_LIMIT);
-        if let Some(cursor) = cursor.as_deref() {
-            builder = builder.cursor(cursor);
-        }
-        let page = match builder.send().await {
-            Ok(page) => page,
-            Err(e) if is_missing(&e) => break,
-            Err(e) => return Err(PubkyError::transport(describe(CONTEXT, &e))),
-        };
-        let page_len = page.len();
-        if page_len == 0 {
-            break;
-        }
-        if entries.len() + page_len > max_entries {
+        if entries.len() + page.len() > max_entries {
             return Err(PubkyError::invalid(format!(
                 "{CONTEXT}: more than {max_entries} entries"
             )));
         }
-        let Some(last) = page.last() else {
-            break;
-        };
         let next = format!("{}{}", last.owner.z32(), last.path.as_str());
         if cursor
             .as_deref()
@@ -452,9 +489,6 @@ pub async fn fetch_pubky_follows(
         }
         cursor = Some(next);
         entries.extend(page);
-        if page_len < LIST_PAGE_LIMIT as usize {
-            break;
-        }
     }
     Ok(follow_keys(entries))
 }
@@ -468,14 +502,23 @@ async fn readable_own_social_version(
     let Some(session_secret) = session_secret else {
         return Ok(None);
     };
-    let session = session_for_secret(session_secret).await?;
+    with_session(session_secret, |session| async move {
+        readable_social_version_with(owner, &session).await
+    })
+    .await
+}
+
+async fn readable_social_version_with(
+    owner: &PublicKey,
+    session: &PubkySession,
+) -> Result<Option<SocialVersion>, PubkyError> {
     let flag_capability = parse_capabilities(SOCIAL_V1_MIGRATION_FLAG_CAPABILITY)?;
     if session.info().public_key() != owner
-        || !covers(&session_capabilities(&session), &flag_capability)
+        || !covers(&session_capabilities(session), &flag_capability)
     {
         return Ok(None);
     }
-    read_social_version(&session).await.map(Some)
+    read_social_version(session).await.map(Some)
 }
 
 /// The layout this identity writes its profile and avatar in. The session must

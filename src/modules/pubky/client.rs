@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -50,7 +51,7 @@ static CLIENT: Lazy<RwLock<Option<Arc<ClientState>>>> = Lazy::new(|| RwLock::new
 ///
 /// Restoring a grant mints a fresh bearer and replaces the previous one, so
 /// every call that uses the same secret shares one live session.
-static SESSIONS: Lazy<TokioMutex<HashMap<[u8; 32], PubkySession>>> =
+static SESSIONS: Lazy<TokioMutex<HashMap<[u8; 32], Arc<PubkySession>>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
 
 /// Return the default Pubky client settings.
@@ -155,13 +156,19 @@ fn secret_key(secret: &str) -> [u8; 32] {
 /// The live session for `session_secret`, restored on first use.
 ///
 /// Accepts grant secrets and legacy cookie secrets.
-pub(crate) async fn session_for_secret(session_secret: &str) -> Result<PubkySession, PubkyError> {
+async fn cached_session(session_secret: &str) -> Result<Arc<PubkySession>, PubkyError> {
     let key = secret_key(session_secret);
     let mut sessions = SESSIONS.lock().await;
     if let Some(session) = sessions.get(&key) {
         return Ok(session.clone());
     }
-    let session = get_pubky()?
+    let session = Arc::new(restore(session_secret).await?);
+    sessions.insert(key, session.clone());
+    Ok(session)
+}
+
+async fn restore(session_secret: &str) -> Result<PubkySession, PubkyError> {
+    get_pubky()?
         .restore_session(session_secret)
         .await
         .map_err(|e| {
@@ -172,22 +179,86 @@ pub(crate) async fn session_for_secret(session_secret: &str) -> Result<PubkySess
                     reason: describe("restore Pubky session", &e),
                 }
             }
-        })?;
+        })
+}
+
+/// Run `op` with the live session for `session_secret`.
+///
+/// The homeserver keeps one bearer per grant, so a restore of the same secret
+/// elsewhere (another process, or an import here) leaves the cached session
+/// dead. When `op` fails and the homeserver no longer knows the session, the
+/// session is restored once and `op` runs again; its second result is final.
+pub(crate) async fn with_session<T, F, Fut>(session_secret: &str, op: F) -> Result<T, PubkyError>
+where
+    F: Fn(PubkySession) -> Fut,
+    Fut: Future<Output = Result<T, PubkyError>>,
+{
+    let session = cached_session(session_secret).await?;
+    let err = match op((*session).clone()).await {
+        Ok(value) => return Ok(value),
+        Err(err) => err,
+    };
+    if !may_be_dead_session(&err) || !matches!(session.revalidate().await, Ok(None)) {
+        return Err(err);
+    }
+    let fresh = replace_dead_session(session_secret, &session).await?;
+    op((*fresh).clone()).await
+}
+
+/// Errors a homeserver's 401 for a replaced bearer is reported as.
+fn may_be_dead_session(err: &PubkyError) -> bool {
+    matches!(
+        err,
+        PubkyError::Identity { .. }
+            | PubkyError::AuthFailed { .. }
+            | PubkyError::WriteFailed { .. }
+            | PubkyError::FetchFailed { .. }
+    )
+}
+
+/// The live session for `session_secret` once `dead` is known to be dead:
+/// the session another call restored meanwhile, or a fresh restore.
+async fn replace_dead_session(
+    session_secret: &str,
+    dead: &Arc<PubkySession>,
+) -> Result<Arc<PubkySession>, PubkyError> {
+    let key = secret_key(session_secret);
+    let mut sessions = SESSIONS.lock().await;
+    if let Some(session) = sessions.get(&key) {
+        if !Arc::ptr_eq(session, dead) {
+            return Ok(session.clone());
+        }
+    }
+    sessions.remove(&key);
+    let session = Arc::new(restore(session_secret).await?);
     sessions.insert(key, session.clone());
     Ok(session)
 }
 
-/// Restore `session_secret` afresh and keep the result as its live session.
+/// The live session for `session_secret`, restored when none is cached or the
+/// homeserver no longer knows the cached one.
 ///
-/// A restore replaces the grant's bearer on the homeserver, so the restore and
-/// the cache update run under one lock: two concurrent restores of the same
-/// secret can never leave the older, dead session cached.
-pub(crate) async fn restore_fresh_session(
+/// Every restore replaces the grant's bearer, so a live cached session is kept:
+/// calls already holding it keep working.
+pub(crate) async fn live_session_for_import(
     session_secret: &str,
     map_err: impl FnOnce(pubky::Error) -> PubkyError,
 ) -> Result<PubkySession, PubkyError> {
     let key = secret_key(session_secret);
     let mut sessions = SESSIONS.lock().await;
+    if let Some(session) = sessions.get(&key).cloned() {
+        match session.revalidate().await {
+            Ok(Some(_)) => return Ok((*session).clone()),
+            Ok(None) => {}
+            Err(e) if super::errors::is_retryable(&e) => {
+                return Err(PubkyError::transport(describe(
+                    "check the cached Pubky session",
+                    &e,
+                )))
+            }
+            Err(_) => {}
+        }
+    }
     // Even a failed restore may have replaced the bearer, so the cached session
     // is dead either way; the next call restores again.
     sessions.remove(&key);
@@ -195,7 +266,7 @@ pub(crate) async fn restore_fresh_session(
         .restore_session(session_secret)
         .await
         .map_err(map_err)?;
-    sessions.insert(key, session.clone());
+    sessions.insert(key, Arc::new(session.clone()));
     Ok(session)
 }
 
@@ -204,7 +275,7 @@ pub(crate) async fn remember_session(session_secret: &str, session: PubkySession
     SESSIONS
         .lock()
         .await
-        .insert(secret_key(session_secret), session);
+        .insert(secret_key(session_secret), Arc::new(session));
 }
 
 /// Forget the live session for `session_secret`.
