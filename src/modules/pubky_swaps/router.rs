@@ -86,14 +86,18 @@ pub(crate) fn rank_reverse_edges(
     usable
 }
 
-/// The route that costs the wallet less in fees. A hash-locked swap wins a tie: the wallet
-/// trusts no one to complete it.
+/// The route that costs the wallet less in fees. A hash-locked swap wins a tie, and against a
+/// leg debiting another asset than bitcoin, which no rate compares: the wallet trusts no one to
+/// complete it.
 pub(crate) fn cheaper_route(
     service: Option<ServiceRouteLeg>,
     swap: Option<PubkySwapRouteQuote>,
 ) -> Option<PaykitRoute> {
     match (service, swap) {
-        (Some(leg), Some(quote)) if quote.total_fee_sat <= leg.debit_sat - leg.delivered_sat => {
+        (Some(leg), Some(quote))
+            if leg.debit.asset != "btc"
+                || quote.total_fee_sat <= leg.debit.atomic.saturating_sub(leg.delivered.atomic) =>
+        {
             Some(PaykitRoute::Swap { quote })
         }
         (Some(leg), _) => Some(PaykitRoute::Service { leg }),
@@ -105,7 +109,7 @@ pub(crate) fn cheaper_route(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::modules::paykit_route::PaykitEndpoint;
+    use crate::modules::paykit_route::{PaykitAmount, PaykitEndpoint};
 
     fn edge(provider: &str, direction: &str, base: u64, min: u64, max: u64) -> SwapRouteEdge {
         SwapRouteEdge {
@@ -172,8 +176,8 @@ mod tests {
         ServiceRouteLeg {
             service: service.into(),
             endpoint: endpoint(method_id),
-            delivered_sat: delivered,
-            debit_sat: debit,
+            delivered: PaykitAmount::sats(delivered),
+            debit: PaykitAmount::sats(debit),
             atomicity: "trusted".into(),
             valid_until_unix: until,
         }
@@ -205,8 +209,19 @@ mod tests {
         assert!(matches!(pick(500), Some(PaykitRoute::Swap { .. })));
         assert!(matches!(pick(501), Some(PaykitRoute::Service { .. })));
         assert!(matches!(
-            cheaper_route(Some(service), None),
+            cheaper_route(Some(service.clone()), None),
             Some(PaykitRoute::Service { .. })
+        ));
+        // No rate compares a leg debiting USDT with a swap's sats fee, so the swap wins.
+        let mut usdt_debit = service;
+        usdt_debit.debit = PaykitAmount {
+            asset: "usdt".into(),
+            decimals: 6,
+            atomic: 1,
+        };
+        assert!(matches!(
+            cheaper_route(Some(usdt_debit), Some(swap_quote(10_000))),
+            Some(PaykitRoute::Swap { .. })
         ));
         assert!(cheaper_route(None, None).is_none());
     }
