@@ -11822,7 +11822,8 @@ public func FfiConverterTypePubkyClientConfig_lower(_ value: PubkyClientConfig) 
  * A started grant auth request.
  *
  * Store `client_secret_key` and `auth_secret` (both secret) to start the same
- * request again after a restart, so an approval sent meanwhile still arrives.
+ * request again after a restart, so an approval the signer sent meanwhile
+ * still arrives, as long as no earlier await received it.
  */
 public struct PubkyGrantAuthRequest {
     /**
@@ -33937,6 +33938,24 @@ public func pubkyPutWithSecretKey(secretKeyHex: String, path: String, content: D
         )
 }
 /**
+ * Rebroadcast the newest signed identity record of a public key, unchanged.
+ * Returns `false` when no record was found.
+ */
+public func pubkyRepublishIdentity(publicKey: String)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_republish_identity(FfiConverterString.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_i8,
+            completeFunc: ffi_bitkitcore_rust_future_complete_i8,
+            freeFunc: ffi_bitkitcore_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
  * Revoke the grant behind a session secret, as sign-out.
  */
 public func pubkyRevokeGrantSession(sessionSecret: String, clientId: String)async throws   {
@@ -35896,6 +35915,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_put_with_secret_key() != 36562) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_republish_identity() != 13556) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_revoke_grant_session() != 33892) {

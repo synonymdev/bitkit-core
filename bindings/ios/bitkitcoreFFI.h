@@ -1550,6 +1550,11 @@ RustBuffer uniffi_bitkitcore_fn_func_pubky_public_key_to_bytes(RustBuffer value,
 uint64_t uniffi_bitkitcore_fn_func_pubky_put_with_secret_key(RustBuffer secret_key_hex, RustBuffer path, RustBuffer content
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REPUBLISH_IDENTITY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REPUBLISH_IDENTITY
+uint64_t uniffi_bitkitcore_fn_func_pubky_republish_identity(RustBuffer public_key
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REVOKE_GRANT_SESSION
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REVOKE_GRANT_SESSION
 uint64_t uniffi_bitkitcore_fn_func_pubky_revoke_grant_session(RustBuffer session_secret, RustBuffer client_id
@@ -3261,6 +3266,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_public_key_to_bytes(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 uint16_t uniffi_bitkitcore_checksum_func_pubky_put_with_secret_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_REPUBLISH_IDENTITY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_REPUBLISH_IDENTITY
+uint16_t uniffi_bitkitcore_checksum_func_pubky_republish_identity(void
     
 );
 #endif
