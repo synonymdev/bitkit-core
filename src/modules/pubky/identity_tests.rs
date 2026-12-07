@@ -145,3 +145,59 @@ fn companion_claim_is_signed_over_its_domain() {
     assert_eq!(channel, derive_channel_id("bitkit", &secret));
     assert_ne!(channel, derive_channel_id("other", &secret));
 }
+
+fn server_error(status: u16, message: &str) -> pubky::Error {
+    pubky::Error::Request(pubky::errors::RequestError::Server {
+        status: pubky::StatusCode::from_u16(status).unwrap(),
+        message: message.into(),
+    })
+}
+
+#[test]
+fn only_refused_signup_codes_count_as_rejections() {
+    use super::grant::is_signup_code_rejection;
+    assert!(is_signup_code_rejection(&server_error(
+        400,
+        "Token required"
+    )));
+    assert!(is_signup_code_rejection(&server_error(
+        401,
+        "Token already used"
+    )));
+    // Same statuses for clock skew or a failed proof: a new code cannot fix them.
+    assert!(!is_signup_code_rejection(&server_error(
+        401,
+        "Invalid signature"
+    )));
+    assert!(!is_signup_code_rejection(&server_error(
+        400,
+        "Timestamp out of range"
+    )));
+    assert!(!is_signup_code_rejection(&server_error(
+        500,
+        "Token required"
+    )));
+}
+
+#[tokio::test]
+async fn grant_auth_url_carries_client_id_and_canonical_caps() {
+    let caps = pubky::Capabilities::try_from("/pub/example.app/:rw").unwrap();
+    let flow = pubky::PubkyGrantAuthFlow::builder(
+        &caps,
+        pubky::AuthFlowKind::signin(),
+        pubky::ClientId::new("example.app").unwrap(),
+    )
+    .approval_format(pubky::deep_links::GrantApprovalFormat::BareGrant)
+    .start()
+    .unwrap();
+    let url = flow.authorization_url().to_string();
+
+    let details = parse_pubky_auth_url(url.clone()).unwrap();
+    assert!(matches!(details.kind, PubkyAuthKind::Signin));
+    assert_eq!(details.capabilities, "/pub/example.app/:rw");
+    assert_eq!(details.client_id.as_deref(), Some("example.app"));
+
+    // A parameter named twice could mean different things to the requester.
+    let doubled = format!("{url}&caps=/pub/other.app/:rw");
+    assert!(parse_pubky_auth_url(doubled).is_err());
+}

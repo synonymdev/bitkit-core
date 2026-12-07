@@ -124,7 +124,7 @@ pub(crate) async fn read_response(
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|e| PubkyError::transport(format!("{context}: {e}")))?
+        .map_err(|e| PubkyError::transport(format!("{context}: {}", e.without_url())))?
     {
         if bytes.len().saturating_add(chunk.len()) > max_bytes {
             return Err(too_large());

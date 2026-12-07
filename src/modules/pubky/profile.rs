@@ -368,7 +368,7 @@ pub async fn upload_pubky_app_avatar(
         content_type,
         size,
         created_at,
-    );
+    )?;
     storage
         .put(file_path.as_str(), file)
         .await
@@ -438,7 +438,9 @@ pub async fn fetch_pubky_follows(
                 "{CONTEXT}: more than {max_entries} entries"
             )));
         }
-        let last = page.last().expect("non-empty page");
+        let Some(last) = page.last() else {
+            break;
+        };
         let next = format!("{}{}", last.owner.z32(), last.path.as_str());
         if cursor
             .as_deref()

@@ -18,6 +18,9 @@ use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
 
 const GRANT_REVOCATION_MAX_ATTEMPTS: usize = 4;
+/// How long a self-approved sign-in waits for its approval on the relay.
+/// pubky 0.16 polls the relay without end, so a stalled relay would hang.
+const SELF_APPROVAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A Pubky grant session created or restored by bitkit-core.
 #[derive(uniffi::Record, Clone)]
@@ -62,6 +65,8 @@ pub async fn pubky_grant_sign_up(
     let keypair = keypair_from_hex(&secret_key_hex)?;
     let homeserver = parse_public_key(&homeserver_public_key)?;
     let client_id = parse_client_id(&client_id)?;
+    // Before the signup, which may spend a single-use code.
+    let _ = parse_capabilities(&capabilities)?;
     let pubky = get_pubky()?;
     let signer = pubky.signer(keypair.clone());
     ensure_sign_up_keeps_homeserver(&signer, &homeserver).await?;
@@ -212,9 +217,11 @@ async fn sign_in(
     let authorization_url = Zeroizing::new(flow.authorization_url().to_string());
     let signup = check_auth_approval(&authorization_url, capabilities, client_id, signer).await?;
     approve_checked_auth(signer, &authorization_url, signup).await?;
-    let session = flow
-        .await_approval()
+    let session = tokio::time::timeout(SELF_APPROVAL_TIMEOUT, flow.await_approval())
         .await
+        .map_err(|_| {
+            PubkyError::transport("Pubky auth relay did not deliver the approval in time")
+        })?
         .map_err(|e| retryable_or_identity("complete Pubky auth flow", e))?;
     let held = session_capabilities(&session);
     if held != caps {
@@ -351,7 +358,7 @@ pub(super) async fn approve_checked_auth(
     signer
         .approve_auth(auth_url)
         .await
-        .map_err(|e| PubkyError::identity(describe("approve Pubky auth flow", &e)))
+        .map_err(|e| retryable_or_identity("approve Pubky auth flow", e))
 }
 
 /// Fail unless signing up on `requested` keeps the identity's published homeserver.
