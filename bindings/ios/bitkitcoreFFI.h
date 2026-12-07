@@ -930,6 +930,12 @@ RustBuffer uniffi_bitkitcore_fn_func_decode_compact_seed_qr(RustBuffer entropy, 
 RustBuffer uniffi_bitkitcore_fn_func_decode_standard_seed_qr(RustBuffer payload, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DEFAULT_PUBKY_CLIENT_CONFIG
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DEFAULT_PUBKY_CLIENT_CONFIG
+RustBuffer uniffi_bitkitcore_fn_func_default_pubky_client_config(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_ACTIVITIES_BY_WALLET_ID
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_ACTIVITIES_BY_WALLET_ID
 uint32_t uniffi_bitkitcore_fn_func_delete_activities_by_wallet_id(RustBuffer wallet_id, RustCallStatus *_Nonnull out_status
@@ -943,6 +949,11 @@ int8_t uniffi_bitkitcore_fn_func_delete_activity_by_id(RustBuffer wallet_id, Rus
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_PRE_ACTIVITY_METADATA
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_PRE_ACTIVITY_METADATA
 void uniffi_bitkitcore_fn_func_delete_pre_activity_metadata(RustBuffer wallet_id, RustBuffer payment_id, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_PUBKY_PROFILE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_PUBKY_PROFILE
+uint64_t uniffi_bitkitcore_fn_func_delete_pubky_profile(RustBuffer session_secret, RustBuffer expected_revision
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_DELETE_TRANSACTION_DETAILS
@@ -1005,14 +1016,29 @@ uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_contacts(RustBuffer public_key
 uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file(RustBuffer uri
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_BOUNDED
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_BOUNDED
+uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file_bounded(RustBuffer uri, uint64_t max_bytes
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_STRING
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_STRING
 uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file_string(RustBuffer uri
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FOLLOWS
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FOLLOWS
+uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_follows(RustBuffer public_key, uint32_t max_entries, RustBuffer session_secret
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_PROFILE
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_PROFILE
 uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_profile(RustBuffer public_key
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_PROFILE_WITH_REVISION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_PROFILE_WITH_REVISION
+uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_profile_with_revision(RustBuffer public_key, RustBuffer session_secret
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FINALIZE_PSBT
@@ -1322,6 +1348,11 @@ uint64_t uniffi_bitkitcore_fn_func_jade_unlock(RustBuffer network
 uint64_t uniffi_bitkitcore_fn_func_jade_verify_address(RustBuffer network, RustBuffer variant, RustBuffer derivation_path, RustBuffer expected_address
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_LIST_PUBKY_DIRECTORY_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_LIST_PUBKY_DIRECTORY_PAGE
+uint64_t uniffi_bitkitcore_fn_func_list_pubky_directory_page(RustBuffer uri, RustBuffer cursor, uint16_t limit
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_LNURL_AUTH
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_LNURL_AUTH
 uint64_t uniffi_bitkitcore_fn_func_lnurl_auth(RustBuffer domain, RustBuffer k1, RustBuffer callback, RustBuffer bip32_mnemonic, RustBuffer network, RustBuffer bip39_passphrase
@@ -1360,6 +1391,11 @@ RustBuffer uniffi_bitkitcore_fn_func_mnemonic_to_entropy(RustBuffer mnemonic_phr
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_MNEMONIC_TO_SEED
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_MNEMONIC_TO_SEED
 RustBuffer uniffi_bitkitcore_fn_func_mnemonic_to_seed(RustBuffer mnemonic_phrase, RustBuffer passphrase, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_NORMALIZE_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_NORMALIZE_PUBKY_PUBLIC_KEY
+RustBuffer uniffi_bitkitcore_fn_func_normalize_pubky_public_key(RustBuffer value, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_ONCHAIN_BROADCAST_RAW_TX
@@ -1448,14 +1484,70 @@ uint64_t uniffi_bitkitcore_fn_func_prepare_legacy_rn_native_segwit_recovery_swee
 uint64_t uniffi_bitkitcore_fn_func_prepare_sweep_transaction(RustBuffer mnemonic_phrase, RustBuffer network, RustBuffer bip39_passphrase, RustBuffer electrum_url, RustBuffer destination_address, RustBuffer fee_rate_sats_per_vbyte
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APP_PROFILE_SESSION_CAPABILITIES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APP_PROFILE_SESSION_CAPABILITIES
+RustBuffer uniffi_bitkitcore_fn_func_pubky_app_profile_session_capabilities(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APPROVE_AUTH_WITH_COMPANION_CLAIM
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APPROVE_AUTH_WITH_COMPANION_CLAIM
+uint64_t uniffi_bitkitcore_fn_func_pubky_approve_auth_with_companion_claim(RustBuffer auth_url, RustBuffer expected_capabilities, RustBuffer client_id, RustBuffer secret_key_hex, RustBuffer claim
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APPROVE_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_APPROVE_GRANT_AUTH
+uint64_t uniffi_bitkitcore_fn_func_pubky_approve_grant_auth(RustBuffer auth_url, RustBuffer expected_capabilities, RustBuffer client_id, RustBuffer secret_key_hex
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CONFIGURE_CLIENT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_CONFIGURE_CLIENT
+uint64_t uniffi_bitkitcore_fn_func_pubky_configure_client(RustBuffer config
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
+uint64_t uniffi_bitkitcore_fn_func_pubky_grant_sign_in(RustBuffer secret_key_hex, RustBuffer client_id, RustBuffer capabilities
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_UP
+uint64_t uniffi_bitkitcore_fn_func_pubky_grant_sign_up(RustBuffer secret_key_hex, RustBuffer homeserver_public_key, RustBuffer signup_code, RustBuffer client_id, RustBuffer capabilities
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_IMPORT_GRANT_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_IMPORT_GRANT_SESSION
+uint64_t uniffi_bitkitcore_fn_func_pubky_import_grant_session(RustBuffer session_secret, RustBuffer client_id, RustBuffer capabilities, RustBuffer secret_key_hex
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_FROM_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_FROM_BYTES
+RustBuffer uniffi_bitkitcore_fn_func_pubky_public_key_from_bytes(RustBuffer bytes, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_FROM_SECRET
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_FROM_SECRET
 RustBuffer uniffi_bitkitcore_fn_func_pubky_public_key_from_secret(RustBuffer secret_key_hex, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_TO_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_TO_BYTES
+RustBuffer uniffi_bitkitcore_fn_func_pubky_public_key_to_bytes(RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 uint64_t uniffi_bitkitcore_fn_func_pubky_put_with_secret_key(RustBuffer secret_key_hex, RustBuffer path, RustBuffer content
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REVOKE_GRANT_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_REVOKE_GRANT_SESSION
+uint64_t uniffi_bitkitcore_fn_func_pubky_revoke_grant_session(RustBuffer session_secret, RustBuffer client_id
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SECRET_KEY_FROM_MNEMONIC
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SECRET_KEY_FROM_MNEMONIC
+RustBuffer uniffi_bitkitcore_fn_func_pubky_secret_key_from_mnemonic(RustBuffer mnemonic_phrase, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_DELETE
@@ -1513,9 +1605,24 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_swaps_route_paykit_payment(RustBuffer r
 uint64_t uniffi_bitkitcore_fn_func_pubky_swaps_send_wake_capability(RustBuffer swap_id, RustBuffer gateway_url, RustBuffer token, uint64_t expires_at, RustBuffer mnemonic, RustBuffer bip39_passphrase
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBLISH_PUBKY_PROFILE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBLISH_PUBKY_PROFILE
+uint64_t uniffi_bitkitcore_fn_func_publish_pubky_profile(RustBuffer session_secret, RustBuffer update, RustBuffer expected_revision
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RAW_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RAW_PUBKY_PUBLIC_KEY
+RustBuffer uniffi_bitkitcore_fn_func_raw_pubky_public_key(RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RECORD_RBF_BOOST
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RECORD_RBF_BOOST
 void uniffi_bitkitcore_fn_func_record_rbf_boost(RustBuffer wallet_id, RustBuffer original_activity_id, RustBuffer replacement_tx_id, uint64_t fee_rate, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_REDACTED_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_REDACTED_PUBKY_PUBLIC_KEY
+RustBuffer uniffi_bitkitcore_fn_func_redacted_pubky_public_key(RustBuffer value, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_REFRESH_ACTIVE_CJIT_ENTRIES
@@ -1743,6 +1850,11 @@ void uniffi_bitkitcore_fn_func_update_activity(RustBuffer activity_id, RustBuffe
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_UPDATE_BLOCKTANK_URL
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_UPDATE_BLOCKTANK_URL
 uint64_t uniffi_bitkitcore_fn_func_update_blocktank_url(RustBuffer new_url
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_UPLOAD_PUBKY_APP_AVATAR
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_UPLOAD_PUBKY_APP_AVATAR
+uint64_t uniffi_bitkitcore_fn_func_upload_pubky_app_avatar(RustBuffer session_secret, RustBuffer bytes, RustBuffer content_type
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_UPSERT_ACTIVITIES
@@ -2417,6 +2529,12 @@ uint16_t uniffi_bitkitcore_checksum_func_decode_standard_seed_qr(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DEFAULT_PUBKY_CLIENT_CONFIG
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DEFAULT_PUBKY_CLIENT_CONFIG
+uint16_t uniffi_bitkitcore_checksum_func_default_pubky_client_config(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_ACTIVITIES_BY_WALLET_ID
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_ACTIVITIES_BY_WALLET_ID
 uint16_t uniffi_bitkitcore_checksum_func_delete_activities_by_wallet_id(void
@@ -2432,6 +2550,12 @@ uint16_t uniffi_bitkitcore_checksum_func_delete_activity_by_id(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_PRE_ACTIVITY_METADATA
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_PRE_ACTIVITY_METADATA
 uint16_t uniffi_bitkitcore_checksum_func_delete_pre_activity_metadata(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_PUBKY_PROFILE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_DELETE_PUBKY_PROFILE
+uint16_t uniffi_bitkitcore_checksum_func_delete_pubky_profile(void
     
 );
 #endif
@@ -2507,15 +2631,33 @@ uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_file(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FILE_BOUNDED
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FILE_BOUNDED
+uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_file_bounded(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FILE_STRING
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FILE_STRING
 uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_file_string(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FOLLOWS
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_FOLLOWS
+uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_follows(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_PROFILE
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_PROFILE
 uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_profile(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_PROFILE_WITH_REVISION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_PROFILE_WITH_REVISION
+uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_profile_with_revision(void
     
 );
 #endif
@@ -2867,6 +3009,12 @@ uint16_t uniffi_bitkitcore_checksum_func_jade_verify_address(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_LIST_PUBKY_DIRECTORY_PAGE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_LIST_PUBKY_DIRECTORY_PAGE
+uint16_t uniffi_bitkitcore_checksum_func_list_pubky_directory_page(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_LNURL_AUTH
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_LNURL_AUTH
 uint16_t uniffi_bitkitcore_checksum_func_lnurl_auth(void
@@ -2912,6 +3060,12 @@ uint16_t uniffi_bitkitcore_checksum_func_mnemonic_to_entropy(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_MNEMONIC_TO_SEED
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_MNEMONIC_TO_SEED
 uint16_t uniffi_bitkitcore_checksum_func_mnemonic_to_seed(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_NORMALIZE_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_NORMALIZE_PUBKY_PUBLIC_KEY
+uint16_t uniffi_bitkitcore_checksum_func_normalize_pubky_public_key(void
     
 );
 #endif
@@ -3017,15 +3171,81 @@ uint16_t uniffi_bitkitcore_checksum_func_prepare_sweep_transaction(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APP_PROFILE_SESSION_CAPABILITIES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APP_PROFILE_SESSION_CAPABILITIES
+uint16_t uniffi_bitkitcore_checksum_func_pubky_app_profile_session_capabilities(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APPROVE_AUTH_WITH_COMPANION_CLAIM
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APPROVE_AUTH_WITH_COMPANION_CLAIM
+uint16_t uniffi_bitkitcore_checksum_func_pubky_approve_auth_with_companion_claim(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APPROVE_GRANT_AUTH
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_APPROVE_GRANT_AUTH
+uint16_t uniffi_bitkitcore_checksum_func_pubky_approve_grant_auth(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
+uint16_t uniffi_bitkitcore_checksum_func_pubky_configure_client(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_IN
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_IN
+uint16_t uniffi_bitkitcore_checksum_func_pubky_grant_sign_in(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_UP
+uint16_t uniffi_bitkitcore_checksum_func_pubky_grant_sign_up(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_IMPORT_GRANT_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_IMPORT_GRANT_SESSION
+uint16_t uniffi_bitkitcore_checksum_func_pubky_import_grant_session(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_FROM_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_FROM_BYTES
+uint16_t uniffi_bitkitcore_checksum_func_pubky_public_key_from_bytes(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_FROM_SECRET
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_FROM_SECRET
 uint16_t uniffi_bitkitcore_checksum_func_pubky_public_key_from_secret(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_TO_BYTES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUBLIC_KEY_TO_BYTES
+uint16_t uniffi_bitkitcore_checksum_func_pubky_public_key_to_bytes(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PUT_WITH_SECRET_KEY
 uint16_t uniffi_bitkitcore_checksum_func_pubky_put_with_secret_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_REVOKE_GRANT_SESSION
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_REVOKE_GRANT_SESSION
+uint16_t uniffi_bitkitcore_checksum_func_pubky_revoke_grant_session(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SECRET_KEY_FROM_MNEMONIC
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SECRET_KEY_FROM_MNEMONIC
+uint16_t uniffi_bitkitcore_checksum_func_pubky_secret_key_from_mnemonic(void
     
 );
 #endif
@@ -3095,9 +3315,27 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_swaps_send_wake_capability(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBLISH_PUBKY_PROFILE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBLISH_PUBKY_PROFILE
+uint16_t uniffi_bitkitcore_checksum_func_publish_pubky_profile(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RAW_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RAW_PUBKY_PUBLIC_KEY
+uint16_t uniffi_bitkitcore_checksum_func_raw_pubky_public_key(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RECORD_RBF_BOOST
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RECORD_RBF_BOOST
 uint16_t uniffi_bitkitcore_checksum_func_record_rbf_boost(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_REDACTED_PUBKY_PUBLIC_KEY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_REDACTED_PUBKY_PUBLIC_KEY
+uint16_t uniffi_bitkitcore_checksum_func_redacted_pubky_public_key(void
     
 );
 #endif
@@ -3356,6 +3594,12 @@ uint16_t uniffi_bitkitcore_checksum_func_update_activity(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_UPDATE_BLOCKTANK_URL
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_UPDATE_BLOCKTANK_URL
 uint16_t uniffi_bitkitcore_checksum_func_update_blocktank_url(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_UPLOAD_PUBKY_APP_AVATAR
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_UPLOAD_PUBKY_APP_AVATAR
+uint16_t uniffi_bitkitcore_checksum_func_upload_pubky_app_avatar(void
     
 );
 #endif
