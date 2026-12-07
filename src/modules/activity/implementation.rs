@@ -454,12 +454,13 @@ impl ActivityDB {
             .ok()
     }
 
-    /// The cross-chain record stored for an activity, read inside the write's transaction.
+    /// The cross-chain record stored for an activity, read inside the write's transaction: `Err(())` inside the
+    /// result when the stored value is one this version cannot read.
     fn stored_cross_chain(
         conn: &Connection,
         wallet_id: &str,
         id: &str,
-    ) -> Result<Option<CrossChainTransfer>, ActivityError> {
+    ) -> Result<Result<Option<CrossChainTransfer>, ()>, ActivityError> {
         let json: Option<String> = conn
             .query_row(
                 "SELECT cross_chain FROM lightning_activity WHERE wallet_id = ?1 AND id = ?2",
@@ -471,25 +472,36 @@ impl ActivityDB {
                 error_details: format!("Failed to read cross-chain transfer: {}", e),
             })?
             .flatten();
-        Ok(json.and_then(|json| Self::decode_cross_chain(&json)))
+        Ok(match json {
+            None => Ok(None),
+            Some(json) => Self::decode_cross_chain(&json).map(Some).ok_or(()),
+        })
     }
 
-    /// Merges an incoming cross-chain record into the stored one, so a stale copy can't undo a delivery: the stored
-    /// delivered amount and transaction stay when the incoming ones are unset, and a stored status never moves back
-    /// to `Pending`.
+    /// Merges an incoming cross-chain record into the stored one, so a stale copy can't undo a delivery: a stored
+    /// optional field stays when the incoming one is unset, and a stored status never moves back to `Pending`, nor
+    /// from `Refunded` back to `RefundNeeded`.
     fn merge_cross_chain(
         stored: Option<CrossChainTransfer>,
         incoming: Option<CrossChainTransfer>,
     ) -> Option<CrossChainTransfer> {
         match (stored, incoming) {
             (Some(stored), Some(mut incoming)) => {
-                if incoming.delivered_amount.is_none() {
-                    incoming.delivered_amount = stored.delivered_amount;
-                }
-                if incoming.tx_hash.is_none() {
-                    incoming.tx_hash = stored.tx_hash;
-                }
-                if incoming.status == CrossChainTransferStatus::Pending {
+                incoming.quote_id = incoming.quote_id.or(stored.quote_id);
+                incoming.source_pubkey = incoming.source_pubkey.or(stored.source_pubkey);
+                incoming.chain_id = incoming.chain_id.or(stored.chain_id);
+                incoming.asset_contract = incoming.asset_contract.or(stored.asset_contract);
+                incoming.delivered_amount = incoming.delivered_amount.or(stored.delivered_amount);
+                incoming.tx_hash = incoming.tx_hash.or(stored.tx_hash);
+                let regresses = matches!(
+                    (&incoming.status, &stored.status),
+                    (CrossChainTransferStatus::Pending, _)
+                        | (
+                            CrossChainTransferStatus::RefundNeeded,
+                            CrossChainTransferStatus::Refunded
+                        )
+                );
+                if regresses {
                     incoming.status = stored.status;
                 }
                 Some(incoming)
@@ -499,7 +511,7 @@ impl ActivityDB {
     }
 
     /// What a write stores for the cross-chain column: the incoming record merged into the stored one, or `None`
-    /// to leave the stored record as it is.
+    /// to leave the stored record as it is, as for a stored record this version cannot read.
     fn cross_chain_for_write(
         conn: &Connection,
         wallet_id: &str,
@@ -507,10 +519,10 @@ impl ActivityDB {
         activity: &LightningActivity,
     ) -> Result<Option<CrossChainTransfer>, ActivityError> {
         match &activity.cross_chain {
-            Some(_) => Ok(Self::merge_cross_chain(
-                Self::stored_cross_chain(conn, wallet_id, id)?,
-                activity.cross_chain.clone(),
-            )),
+            Some(_) => Ok(match Self::stored_cross_chain(conn, wallet_id, id)? {
+                Ok(stored) => Self::merge_cross_chain(stored, activity.cross_chain.clone()),
+                Err(()) => None,
+            }),
             None => Ok(None),
         }
     }
