@@ -453,7 +453,7 @@ pub(super) fn pubky_app_avatar_file_json(
     content_type: &str,
     size: usize,
     created_at_micros: i64,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, PubkyError> {
     serde_json::to_vec(&serde_json::json!({
         "name": AVATAR_FILE_NAME,
         "created_at": created_at_micros,
@@ -461,7 +461,7 @@ pub(super) fn pubky_app_avatar_file_json(
         "content_type": content_type,
         "size": size,
     }))
-    .expect("file record is plain JSON")
+    .map_err(|e| PubkyError::invalid(format!("encode Pubky app file record: {e}")))
 }
 
 /// Followed keys from follow entries of either layout, sorted and deduplicated.

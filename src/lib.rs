@@ -50,8 +50,9 @@ pub use crate::modules::jade::{
     JadeTransportReadResult, JadeTransportResult, JadeVersionInfo, JadeXpubResponse,
 };
 pub use crate::modules::pubky::{
-    PubkyAuthCompanionClaim, PubkyAuthDetails, PubkyClientConfig, PubkyCompanionClaimError,
-    PubkyError, PubkyGrantSession, PubkyProfile, PubkyProfileSnapshot, PubkyProfileUpdate,
+    PubkyAuthCompanionClaim, PubkyAuthDetails, PubkyAuthKind, PubkyClientConfig,
+    PubkyCompanionClaimError, PubkyError, PubkyGrantSession, PubkyProfile, PubkyProfileLink,
+    PubkyProfileSnapshot, PubkyProfileUpdate,
 };
 use crate::modules::pubky_swaps::{
     self as pubky_swaps, PubkySwapError, PubkySwapRestoreReport, PubkySwapRoutePayment,
