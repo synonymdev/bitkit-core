@@ -75,21 +75,6 @@ impl Scanner {
         if invoice_str.starts_with("bitkit://") {
             let data = invoice_str.replace("bitkit://", "");
 
-            // Check if it's a gift code format: bitkit://gift-<code>-<amount>
-            if data.starts_with("gift-") {
-                let parts: Vec<&str> = data.splitn(3, '-').collect();
-                if parts.len() == 3 && parts[0] == "gift" {
-                    let code = parts[1];
-                    let amount = parts[2]
-                        .parse::<u64>()
-                        .map_err(|_| DecodingError::InvalidFormat)?;
-                    return Ok(Scanner::Gift {
-                        code: code.to_string(),
-                        amount,
-                    });
-                }
-            }
-
             return Box::pin(Self::decode(data)).await;
         }
 

@@ -28,6 +28,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_gift_link_is_not_decoded() {
+        let result = Scanner::decode("bitkit://gift-ABC123XYZ-50000".to_string()).await;
+        assert!(
+            result.is_err(),
+            "Gift links are no longer supported: {:?}",
+            result.ok()
+        );
+    }
+
+    #[tokio::test]
     async fn test_lightning_invoice_decode() {
         let invoice = "lightning:lnbc543210n1pnjdrvfpp5s720f4z6wzvjwpdnrlpffgct375l46yu9c6cpe7gdvvdfay47cnsdqqcqzzsxqrrsssp53uty4kfw8k3wmw4ga802udavz7e64tc7dmaz2cmtkj9srfxaq3ps9p4gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpqysgqwl2tdhzm9e6mtedt7a4263yw7dqxehdwjnjk23r4g8tuppk6rs994f6scunwsev3w207tjldwkpdt32rcegzphgk05c0lctv8he7smgqyfn5xq".to_string();
         let decoded = Scanner::decode(invoice).await.unwrap();

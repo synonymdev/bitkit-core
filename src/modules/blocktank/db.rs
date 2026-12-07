@@ -24,7 +24,6 @@ impl BlocktankDB {
         let db = BlocktankDB {
             conn: Mutex::new(conn),
             client,
-            blocktank_url: url.to_string(),
         };
         db.initialize().await?;
         Ok(db)
@@ -136,9 +135,7 @@ impl BlocktankDB {
             }
         })?;
 
-        // Update both the client and URL
         self.client = new_client;
-        self.blocktank_url = new_url.to_string();
 
         Ok(())
     }
@@ -264,6 +261,7 @@ impl BlocktankDB {
         Ok(result)
     }
 
+    #[cfg(test)]
     pub async fn upsert_order(&self, order: &IBtOrder) -> Result<(), BlocktankError> {
         let conn = self.conn.lock().await;
 
@@ -619,117 +617,7 @@ impl BlocktankDB {
         Ok(orders)
     }
 
-    pub async fn get_active_orders(&self) -> Result<Vec<IBtOrder>, BlocktankError> {
-        let conn = self.conn.lock().await;
-
-        let query = String::from(
-            "SELECT id, state, state2, fee_sat, network_fee_sat, service_fee_sat,
-                lsp_balance_sat, client_balance_sat, zero_conf, zero_reserve,
-                client_node_id, channel_expiry_weeks, channel_expires_at,
-                order_expires_at, lnurl, coupon_code, source, channel_data,
-                lsp_node_data, payment_data, discount_data, updated_at, created_at
-         FROM orders
-         WHERE state2 IN ('Created', 'Paid')
-         ORDER BY created_at DESC",
-        );
-
-        let mut stmt = conn
-            .prepare(&query)
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to prepare statement: {}", e),
-            })?;
-
-        let orders = stmt
-            .query_map([], |row| {
-                let channel_json: Option<String> = row.get(17)?;
-                let lsp_node_json: String = row.get(18)?;
-                let payment_json: String = row.get(19)?;
-                let discount_json: Option<String> = row.get(20)?;
-
-                let channel = if let Some(json) = channel_json {
-                    Some(serde_json::from_str(&json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?)
-                } else {
-                    None
-                };
-
-                let lsp_node: ILspNode = serde_json::from_str(&lsp_node_json).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-
-                let payment: IBtPayment = serde_json::from_str(&payment_json).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-
-                let discount = if let Some(json) = discount_json {
-                    Some(serde_json::from_str(&json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?)
-                } else {
-                    None
-                };
-
-                Ok(IBtOrder {
-                    id: row.get(0)?,
-                    state: row.get::<_, String>(1)?.parse().unwrap(),
-                    state2: {
-                        let state2_str: String = row.get(2)?;
-                        if state2_str.is_empty() {
-                            None
-                        } else {
-                            Some(state2_str.parse().unwrap())
-                        }
-                    },
-                    fee_sat: row.get(3)?,
-                    network_fee_sat: row.get(4)?,
-                    service_fee_sat: row.get(5)?,
-                    lsp_balance_sat: row.get(6)?,
-                    client_balance_sat: row.get(7)?,
-                    zero_conf: row.get(8)?,
-                    zero_reserve: row.get(9)?,
-                    client_node_id: row.get(10)?,
-                    channel_expiry_weeks: row.get(11)?,
-                    channel_expires_at: row.get(12)?,
-                    order_expires_at: row.get(13)?,
-                    channel,
-                    lsp_node: Some(lsp_node),
-                    lnurl: row.get(14)?,
-                    payment: Some(payment),
-                    coupon_code: row.get(15)?,
-                    source: row.get(16)?,
-                    discount,
-                    updated_at: row.get(21)?,
-                    created_at: row.get(22)?,
-                })
-            })
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to execute query: {}", e),
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to process results: {}", e),
-            })?;
-
-        Ok(orders)
-    }
-
+    #[cfg(test)]
     pub async fn upsert_cjit_entry(&self, entry: &ICJitEntry) -> Result<(), BlocktankError> {
         let conn = self.conn.lock().await;
 
@@ -952,140 +840,6 @@ impl BlocktankDB {
             })?;
 
         Ok(entries)
-    }
-
-    pub async fn get_active_cjit_entries(&self) -> Result<Vec<ICJitEntry>, BlocktankError> {
-        let conn = self.conn.lock().await;
-
-        let query = String::from(
-            "SELECT id, state, fee_sat, network_fee_sat, service_fee_sat,
-                channel_size_sat, channel_expiry_weeks, channel_open_error,
-                node_id, coupon_code, source, expires_at, invoice_data,
-                channel_data, lsp_node_data, discount_data,
-                updated_at, created_at
-             FROM cjit_entries
-             WHERE state IN ('Created', 'Failed')
-             ORDER BY created_at DESC",
-        );
-
-        let mut stmt = conn
-            .prepare(&query)
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to prepare statement: {}", e),
-            })?;
-
-        let entries = stmt
-            .query_map([], |row| {
-                let invoice_json: String = row.get(12)?;
-                let channel_json: Option<String> = row.get(13)?;
-                let lsp_node_json: String = row.get(14)?;
-                let discount_json: Option<String> = row.get(15)?;
-
-                let invoice: IBtBolt11Invoice =
-                    serde_json::from_str(&invoice_json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
-
-                let channel = if let Some(json) = channel_json {
-                    Some(serde_json::from_str(&json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?)
-                } else {
-                    None
-                };
-
-                let lsp_node: ILspNode = serde_json::from_str(&lsp_node_json).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        0,
-                        rusqlite::types::Type::Text,
-                        Box::new(e),
-                    )
-                })?;
-
-                let discount = if let Some(json) = discount_json {
-                    Some(serde_json::from_str(&json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?)
-                } else {
-                    None
-                };
-
-                Ok(ICJitEntry {
-                    id: row.get(0)?,
-                    state: row
-                        .get::<_, String>(1)?
-                        .parse::<CJitStateEnum>()
-                        .map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                1,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?,
-                    fee_sat: row.get(2)?,
-                    network_fee_sat: row.get(3)?,
-                    service_fee_sat: row.get(4)?,
-                    channel_size_sat: row.get(5)?,
-                    channel_expiry_weeks: row.get(6)?,
-                    channel_open_error: row.get(7)?,
-                    node_id: row.get(8)?,
-                    coupon_code: row.get(9)?,
-                    source: row.get(10)?,
-                    expires_at: row.get(11)?,
-                    invoice,
-                    channel,
-                    lsp_node,
-                    discount,
-                    updated_at: row.get(16)?,
-                    created_at: row.get(17)?,
-                })
-            })
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to execute query: {}", e),
-            })?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to process results: {}", e),
-            })?;
-
-        Ok(entries)
-    }
-
-    /// Removes all orders from the database
-    pub async fn remove_all_orders(&self) -> Result<(), BlocktankError> {
-        let conn = self.conn.lock().await;
-
-        conn.execute("DELETE FROM orders", [])
-            .map_err(|e| BlocktankError::DatabaseError {
-                error_details: format!("Failed to delete all orders: {}", e),
-            })?;
-
-        Ok(())
-    }
-
-    /// Removes all CJIT entries from the database
-    pub async fn remove_all_cjit_entries(&self) -> Result<(), BlocktankError> {
-        let conn = self.conn.lock().await;
-
-        conn.execute("DELETE FROM cjit_entries", []).map_err(|e| {
-            BlocktankError::DatabaseError {
-                error_details: format!("Failed to delete all CJIT entries: {}", e),
-            }
-        })?;
-
-        Ok(())
     }
 
     /// Removes all data from all Blocktank tables
