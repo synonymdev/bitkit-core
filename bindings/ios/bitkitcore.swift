@@ -19537,6 +19537,10 @@ public struct WakeRegistrationRequest {
     public var installId: String
     public var platform: WakePlatform
     public var environment: WakeEnvironment
+    /**
+     * APNs device token (lowercase hex), or on FCM the Firebase
+     * Installation ID (or a registration token from older app versions).
+     */
     public var pushToken: String
     /**
      * Compressed secp256k1 public key, 66 lowercase hex characters.
@@ -19568,7 +19572,11 @@ public struct WakeRegistrationRequest {
     public init(
         /**
          * The gateway's audience, from `wake_server_info`.
-         */audience: String, app: String, installId: String, platform: WakePlatform, environment: WakeEnvironment, pushToken: String, 
+         */audience: String, app: String, installId: String, platform: WakePlatform, environment: WakeEnvironment, 
+        /**
+         * APNs device token (lowercase hex), or on FCM the Firebase
+         * Installation ID (or a registration token from older app versions).
+         */pushToken: String, 
         /**
          * Compressed secp256k1 public key, 66 lowercase hex characters.
          */encryptionPublicKey: String, 
