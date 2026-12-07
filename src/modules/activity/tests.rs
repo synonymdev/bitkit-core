@@ -239,6 +239,71 @@ mod tests {
     }
 
     #[test]
+    fn test_stale_cross_chain_snapshot_does_not_regress_delivery() {
+        let (mut db, db_path) = setup();
+        let mut activity = create_test_lightning_activity();
+        let stale = {
+            let mut stale = activity.clone();
+            stale.cross_chain = Some(create_test_cross_chain_transfer());
+            stale
+        };
+        let mut transfer = create_test_cross_chain_transfer();
+        transfer.status = CrossChainTransferStatus::Completed;
+        transfer.delivered_amount = Some("905000".to_string());
+        transfer.tx_hash = Some("0xabc".to_string());
+        activity.cross_chain = Some(transfer);
+        db.insert_lightning_activity(&activity).unwrap();
+
+        db.upsert_lightning_activities(&[stale.clone()]).unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &activity.id).cross_chain,
+            activity.cross_chain
+        );
+        db.update_lightning_activity_by_id(&activity.id, &stale)
+            .unwrap();
+        assert_eq!(
+            lightning_by_id(&db, &activity.id).cross_chain,
+            activity.cross_chain
+        );
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_unparseable_cross_chain_does_not_fail_reads() {
+        let (mut db, db_path) = setup();
+        let mut activity = create_test_lightning_activity();
+        activity.cross_chain = Some(create_test_cross_chain_transfer());
+        db.insert_lightning_activity(&activity).unwrap();
+        let mut json = serde_json::to_value(create_test_cross_chain_transfer()).unwrap();
+        json["status"] = serde_json::Value::String("expired".to_string());
+        db.conn
+            .execute(
+                "UPDATE lightning_activity SET cross_chain = ?1 WHERE id = ?2",
+                (json.to_string(), &activity.id),
+            )
+            .unwrap();
+
+        assert_eq!(lightning_by_id(&db, &activity.id).cross_chain, None);
+        let listed = db
+            .get_activities(
+                None,
+                Some(ActivityFilter::Lightning),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        assert_eq!(listed.len(), 1);
+
+        cleanup(&db_path);
+    }
+
+    #[test]
     fn test_lightning_migration_adds_cross_chain_column() {
         let (mut db, db_path) = setup();
         let mut existing = create_test_lightning_activity();
