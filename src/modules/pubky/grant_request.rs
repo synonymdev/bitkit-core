@@ -39,8 +39,8 @@ struct PendingFlow {
     flow: PubkyGrantAuthFlow,
     client_id: pubky::ClientId,
     capabilities: pubky::Capabilities,
-    /// Host of the relay the flow polls, to tell its failures from later ones.
-    relay_host: Option<String>,
+    /// Inbox URL of the relay the flow polls, to tell its failures from later ones.
+    relay: Option<url::Url>,
 }
 
 /// Drop `request`, stopping its relay poll or the await that holds it.
@@ -122,12 +122,21 @@ pub async fn pubky_start_grant_auth(
     // Starting the same request twice would poll the relay twice, and the
     // poll that loses the approval's only copy would wait in vain.
     let client_key = keypair.public_key().as_bytes().to_vec();
-    if let Some(open) = requests.values().find(|r| {
-        r.info.client_key == client_key
-            && r.info.auth_secret.as_slice() == secret.as_slice()
-            && r.info.client_id == cid.to_string()
-            && r.info.capabilities == caps.to_string()
-    }) {
+    if let Some(open) = requests
+        .values()
+        .find(|r| r.info.auth_secret.as_slice() == secret.as_slice())
+    {
+        let same = open.info.client_key == client_key
+            && open.info.client_id == cid.to_string()
+            && open
+                .pending
+                .as_ref()
+                .is_none_or(|pending| same_permissions(&pending.capabilities, &caps));
+        if !same {
+            return Err(PubkyError::invalid(
+                "another open Pubky auth request uses this auth_secret",
+            ));
+        }
         return Ok(open.info.clone());
     }
 
@@ -136,15 +145,12 @@ pub async fn pubky_start_grant_auth(
         .client(get_pubky()?.client().clone())
         .client_keypair(keypair.clone())
         .client_secret(*secret);
-    let relay_host = match relay {
+    let relay = match relay {
         Some(relay) => {
-            let host = relay.host_str().map(str::to_owned);
-            builder = builder.relay(relay);
-            host
+            builder = builder.relay(relay.clone());
+            Some(relay)
         }
-        None => url::Url::parse(pubky::DEFAULT_HTTP_RELAY_INBOX)
-            .ok()
-            .and_then(|url| url.host_str().map(str::to_owned)),
+        None => url::Url::parse(pubky::DEFAULT_HTTP_RELAY_INBOX).ok(),
     };
     let flow = builder
         .start()
@@ -171,7 +177,7 @@ pub async fn pubky_start_grant_auth(
                 flow,
                 client_id: cid,
                 capabilities: caps,
-                relay_host,
+                relay,
             }),
         },
     );
@@ -219,7 +225,7 @@ pub async fn pubky_await_grant_auth(
         .ok_or_else(|| PubkyError::refused("Pubky auth request was cancelled"))?
         .map_err(|_| PubkyError::transport("Pubky auth request was not approved in time"))?
         .map_err(|e| {
-            if is_relay_failure(&e, pending.relay_host.as_deref()) {
+            if is_relay_failure(&e, pending.relay.as_ref()) {
                 retryable_or_identity("poll the Pubky auth relay", e)
             } else {
                 PubkyError::AuthFailed {
@@ -247,14 +253,24 @@ pub async fn pubky_await_grant_auth(
 /// pubky 0.16.2 acknowledges (deletes) the relay message as soon as it polls
 /// it, before the exchange with the homeserver; only an HTTP failure on the
 /// relay itself, or the relay channel expiring, leaves the approval unread.
-fn is_relay_failure(err: &pubky::Error, relay_host: Option<&str>) -> bool {
+fn is_relay_failure(err: &pubky::Error, relay: Option<&url::Url>) -> bool {
     match err {
         pubky::Error::Request(pubky::errors::RequestError::Transport(e)) => {
-            relay_host.is_some() && e.url().and_then(|url| url.host_str()) == relay_host
+            matches!((e.url(), relay), (Some(url), Some(relay)) if is_under_relay(url, relay))
         }
         pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired) => true,
         _ => false,
     }
+}
+
+/// Whether `url` is on the relay's origin and under its inbox path. The host
+/// alone is not enough: a local testnet serves the relay and the homeserver
+/// from one host.
+pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
+    url.scheme() == relay.scheme()
+        && url.host_str() == relay.host_str()
+        && url.port_or_known_default() == relay.port_or_known_default()
+        && url.path().starts_with(relay.path().trim_end_matches('/'))
 }
 
 /// End a started request, including one an await is waiting on (that await

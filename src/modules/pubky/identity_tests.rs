@@ -244,6 +244,15 @@ async fn grant_auth_request_restarts_as_the_same_request() {
     .await
     .unwrap();
     assert_eq!(open.request_id, first.request_id);
+    // Another request on the same secret would poll the same relay inbox.
+    assert!(pubky_start_grant_auth(
+        "/pub/other.app/:rw".into(),
+        "bitkit.to".into(),
+        Some(first.client_secret_key.clone()),
+        Some(first.auth_secret.clone()),
+    )
+    .await
+    .is_err());
     assert!(pubky_cancel_grant_auth(first.request_id.clone()).await);
 
     let again = pubky_start_grant_auth(
@@ -334,4 +343,85 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     pubky_configure_client(PubkyClientConfig::default())
         .await
         .unwrap();
+}
+
+#[test]
+fn locally_expired_grant_counts_as_inactive() {
+    use super::grant::is_inactive_grant;
+    use pubky::errors::AuthError;
+    let expired = pubky::Error::Authentication(AuthError::Validation(
+        "stored grant credential has expired".into(),
+    ));
+    assert!(is_inactive_grant(&expired));
+    let other = pubky::Error::Authentication(AuthError::Validation("bad grant".into()));
+    assert!(!is_inactive_grant(&other));
+}
+
+#[test]
+fn republish_picks_the_newest_identity_record() {
+    use super::grant::newest_identity_packet;
+    use pubky::pkarr::errors::ResolveError;
+    use pubky::pkarr::{Keypair, SignedPacket, Timestamp};
+    let keypair = Keypair::random();
+    let packet = |micros: u64| {
+        SignedPacket::builder()
+            .timestamp(Timestamp::from(micros))
+            .sign(&keypair)
+            .unwrap()
+    };
+    let (older, newer) = (packet(1_000_000), packet(2_000_000));
+
+    let picked = newest_identity_packet(Ok(older.clone()), Ok(newer.clone())).unwrap();
+    assert_eq!(picked.timestamp(), newer.timestamp());
+    let picked = newest_identity_packet(Ok(newer.clone()), Ok(older.clone())).unwrap();
+    assert_eq!(picked.timestamp(), newer.timestamp());
+    let picked = newest_identity_packet(Err(ResolveError::NotFound), Ok(older.clone())).unwrap();
+    assert_eq!(picked.timestamp(), older.timestamp());
+    assert!(matches!(
+        newest_identity_packet(Err(ResolveError::NotFound), Err(ResolveError::NotFound)),
+        Err(ResolveError::NotFound)
+    ));
+    // A newer record the network reports as invalid is never overwritten.
+    assert!(newest_identity_packet(
+        Err(ResolveError::InvalidSignedPacket { seq: 3_000_000 }),
+        Ok(newer.clone())
+    )
+    .is_err());
+    let picked = newest_identity_packet(
+        Err(ResolveError::InvalidSignedPacket { seq: 1_500_000 }),
+        Ok(newer.clone()),
+    )
+    .unwrap();
+    assert_eq!(picked.timestamp(), newer.timestamp());
+}
+
+#[test]
+fn directory_listing_parses_at_most_its_limit() {
+    use super::resolve::parse_listing;
+    let owner = "o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy";
+    let body =
+        format!("pubky://{owner}/pub/a/one\n\nhttps://_pubky.{owner}/storage/{owner}/pub/a/two\n");
+    let entries = parse_listing(body.as_bytes(), 2, "list").unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[1].path.as_str(), "/pub/a/two");
+    assert!(matches!(
+        parse_listing(body.as_bytes(), 1, "list"),
+        Err(PubkyError::InvalidInput { .. })
+    ));
+    assert!(parse_listing(b"not a uri\n", 5, "list").is_err());
+    assert!(parse_listing(&[0xff, 0xfe], 5, "list").is_err());
+    assert!(parse_listing(b"", 5, "list").unwrap().is_empty());
+}
+
+#[test]
+fn relay_urls_match_origin_and_inbox_path() {
+    use super::grant_request::is_under_relay;
+    let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
+    let poll = url::Url::parse("http://localhost:15412/inbox/abc").unwrap();
+    assert!(is_under_relay(&poll, &relay));
+    // A local testnet serves the homeserver from the same host.
+    let homeserver = url::Url::parse("http://localhost:6286/session").unwrap();
+    assert!(!is_under_relay(&homeserver, &relay));
+    let other_path = url::Url::parse("http://localhost:15412/link/abc").unwrap();
+    assert!(!is_under_relay(&other_path, &relay));
 }

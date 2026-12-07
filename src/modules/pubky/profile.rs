@@ -147,7 +147,7 @@ use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
 use super::lock::{lock_error, missing_scope, with_write_lock};
 use super::profile_json::*;
-use super::resolve::{list_page, read_response};
+use super::resolve::{decode_pubky_uri, list_page, read_response};
 
 const MAX_PUBKY_PROFILE_BYTES: usize = 256 * 1024;
 // The flag lists every migrated object path; pubky.app reads it up to 64 MiB.
@@ -478,7 +478,8 @@ pub async fn fetch_pubky_follows(
                 "{CONTEXT}: more than {max_entries} entries"
             )));
         }
-        let next = format!("{}{}", last.owner.z32(), last.path.as_str());
+        // The homeserver expects a decoded storage cursor, as for directory pages.
+        let next = decode_pubky_uri(&last.to_pubky_url(), CONTEXT)?.into_owned();
         if cursor
             .as_deref()
             .is_some_and(|previous| next.as_str() <= previous)
