@@ -206,7 +206,7 @@ async fn sign_in(
     client_id: &ClientId,
     capabilities: &str,
 ) -> Result<PubkyGrantSession, PubkyError> {
-    let caps = parse_capabilities(capabilities)?;
+    let caps = parse_grant_capabilities(capabilities)?;
     let mut builder = PubkyGrantAuthFlow::builder(&caps, AuthFlowKind::signin(), client_id.clone())
         .approval_format(GrantApprovalFormat::BareGrant)
         .client(get_pubky()?.client().clone());
@@ -226,7 +226,7 @@ async fn sign_in(
         })?
         .map_err(|e| retryable_or_identity("complete Pubky auth flow", e))?;
     let held = session_capabilities(&session);
-    if held != caps {
+    if !same_permissions(&held, &caps) {
         return Err(PubkyError::identity(format!(
             "Pubky session capabilities `{held}` did not match requested `{caps}`"
         )));
@@ -478,14 +478,14 @@ pub async fn pubky_republish_identity(public_key: String) -> Result<bool, PubkyE
     Ok(true)
 }
 
-fn newest_identity_packet(
+pub(super) fn newest_identity_packet(
     network: Result<pubky::pkarr::SignedPacket, ResolveError>,
     cached: Result<pubky::pkarr::SignedPacket, ResolveError>,
 ) -> Result<pubky::pkarr::SignedPacket, ResolveError> {
     match (network, cached) {
         (Ok(network), Ok(cached)) if cached.more_recent_than(&network) => Ok(cached),
         (Err(ResolveError::InvalidSignedPacket { seq }), Ok(cached))
-            if cached.timestamp().as_u64() as i64 >= seq =>
+            if !u64::try_from(seq).is_ok_and(|seq| cached.timestamp().as_u64() < seq) =>
         {
             Ok(cached)
         }
@@ -611,7 +611,7 @@ fn validate_local_key(session: &PubkySession, secret_key_hex: &str) -> Result<()
 /// Whether the grant can no longer be restored: the homeserver reports it
 /// revoked or expired, or pubky refuses a stored grant past its expiry before
 /// asking the homeserver (pubky 0.16.2 `GrantCredential::restore_material`).
-fn is_inactive_grant(err: &pubky::Error) -> bool {
+pub(super) fn is_inactive_grant(err: &pubky::Error) -> bool {
     match err {
         pubky::Error::Request(pubky::errors::RequestError::Server { status, message }) => {
             status.as_u16() == 401

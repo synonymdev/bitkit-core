@@ -126,7 +126,17 @@ pub(super) async fn list_page(
     let Some(body) = read_response(response, max_bytes, context).await? else {
         return Ok(Vec::new());
     };
-    let body = String::from_utf8(body)
+    parse_listing(&body, limit, context)
+}
+
+/// Parse a homeserver listing body: one `pubky://` or transport URL per line,
+/// at most `limit` of them.
+pub(super) fn parse_listing(
+    body: &[u8],
+    limit: u16,
+    context: &str,
+) -> Result<Vec<PubkyResource>, PubkyError> {
+    let body = std::str::from_utf8(body)
         .map_err(|_| PubkyError::invalid(format!("{context}: listing is not UTF-8")))?;
     let mut entries = Vec::new();
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
