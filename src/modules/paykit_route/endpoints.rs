@@ -42,6 +42,21 @@ pub(crate) fn network_label(network: bitcoin::Network) -> Option<&'static str> {
     }
 }
 
+/// Whether a balance of `asset` on `rail` can pay an identifier the router knows on `network`:
+/// btc on Lightning or on the network's on-chain rail, a token on its identifier's rail. Testnet4
+/// has no on-chain rail, so any btc rail passes there; it routes no bitcoin anyway.
+pub(crate) fn balance_rail_known(asset: &str, rail: &str, network: bitcoin::Network) -> bool {
+    if asset == "btc" {
+        return rail == LIGHTNING_RAIL || network_label(network).is_none_or(|label| label == rail);
+    }
+    TOKEN_IDENTIFIERS.iter().any(|id| {
+        id.strip_prefix(asset)
+            .and_then(|r| r.strip_prefix('-'))
+            .and_then(|r| r.strip_prefix(rail))
+            .is_some_and(|r| r.starts_with('-'))
+    })
+}
+
 /// A known identifier: its asset, its rail and where Bitkit ranks it among endpoints of one asset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Identifier<'a> {
