@@ -217,8 +217,13 @@ async fn grant_auth_url_carries_client_id_and_canonical_caps() {
     assert!(parse_pubky_auth_url(doubled).is_err());
 }
 
+/// Tests that start grant requests share the process-wide Pubky client, whose
+/// relay one of them swaps for a local one.
+static CLIENT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn grant_auth_request_restarts_as_the_same_request() {
+    let _client = CLIENT_CONFIG.lock().await;
     let caps = "/pub/paykit.app/:rw".to_string();
     let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
         .await
@@ -274,6 +279,7 @@ async fn grant_auth_refuses_encryption_key_capabilities() {
 
 #[tokio::test]
 async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
+    let _client = CLIENT_CONFIG.lock().await;
     // A relay that accepts the poll and never answers keeps the await waiting
     // until the cancel, with no network.
     let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -2511,6 +2511,17 @@ pub async fn pubky_revoke_grant_session(
     .await
 }
 
+/// Rebroadcast the newest signed identity record of a public key, unchanged.
+/// Returns `false` when no record was found.
+#[uniffi::export]
+pub async fn pubky_republish_identity(public_key: String) -> Result<bool, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_republish_identity(public_key),
+        pubky_runtime_error,
+    )
+    .await
+}
+
 /// Approve a Pubky grant auth URL after checking its capabilities, client ID
 /// and signup homeserver.
 #[uniffi::export]
