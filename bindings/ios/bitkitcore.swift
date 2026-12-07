@@ -4807,6 +4807,234 @@ public func FfiConverterTypeCreateOrderOptions_lower(_ value: CreateOrderOptions
 }
 
 
+/**
+ * A Lightning activity's delivery on another chain, as its cross-chain provider reports it.
+ * Amounts are in the asset's base units (`asset_decimals`), as decimal strings.
+ */
+public struct CrossChainTransfer {
+    /**
+     * The provider, such as `orchestra`.
+     */
+    public var provider: String
+    /**
+     * The provider's id for the order.
+     */
+    public var orderId: String
+    /**
+     * The provider's id for the quote the order was made from.
+     */
+    public var quoteId: String?
+    /**
+     * The paying wallet's Spark identity public key (hex), the key in the order's source Spark
+     * address, kept so a delivery can still be proven after a wallet restore.
+     */
+    public var sourcePubkey: String?
+    /**
+     * The chain delivered on, such as `arbitrum`.
+     */
+    public var chain: String
+    public var chainId: String?
+    /**
+     * The asset delivered, such as `USDT`.
+     */
+    public var asset: String
+    public var assetDecimals: UInt32
+    public var assetContract: String?
+    public var recipient: String
+    /**
+     * What the recipient was quoted to receive.
+     */
+    public var estimatedAmount: String
+    /**
+     * What the recipient received, once delivered.
+     */
+    public var deliveredAmount: String?
+    /**
+     * The delivery transaction on the destination chain.
+     */
+    public var txHash: String?
+    public var status: CrossChainTransferStatus
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The provider, such as `orchestra`.
+         */provider: String, 
+        /**
+         * The provider's id for the order.
+         */orderId: String, 
+        /**
+         * The provider's id for the quote the order was made from.
+         */quoteId: String?, 
+        /**
+         * The paying wallet's Spark identity public key (hex), the key in the order's source Spark
+         * address, kept so a delivery can still be proven after a wallet restore.
+         */sourcePubkey: String?, 
+        /**
+         * The chain delivered on, such as `arbitrum`.
+         */chain: String, chainId: String?, 
+        /**
+         * The asset delivered, such as `USDT`.
+         */asset: String, assetDecimals: UInt32, assetContract: String?, recipient: String, 
+        /**
+         * What the recipient was quoted to receive.
+         */estimatedAmount: String, 
+        /**
+         * What the recipient received, once delivered.
+         */deliveredAmount: String?, 
+        /**
+         * The delivery transaction on the destination chain.
+         */txHash: String?, status: CrossChainTransferStatus) {
+        self.provider = provider
+        self.orderId = orderId
+        self.quoteId = quoteId
+        self.sourcePubkey = sourcePubkey
+        self.chain = chain
+        self.chainId = chainId
+        self.asset = asset
+        self.assetDecimals = assetDecimals
+        self.assetContract = assetContract
+        self.recipient = recipient
+        self.estimatedAmount = estimatedAmount
+        self.deliveredAmount = deliveredAmount
+        self.txHash = txHash
+        self.status = status
+    }
+}
+
+#if compiler(>=6)
+extension CrossChainTransfer: Sendable {}
+#endif
+
+
+extension CrossChainTransfer: Equatable, Hashable {
+    public static func ==(lhs: CrossChainTransfer, rhs: CrossChainTransfer) -> Bool {
+        if lhs.provider != rhs.provider {
+            return false
+        }
+        if lhs.orderId != rhs.orderId {
+            return false
+        }
+        if lhs.quoteId != rhs.quoteId {
+            return false
+        }
+        if lhs.sourcePubkey != rhs.sourcePubkey {
+            return false
+        }
+        if lhs.chain != rhs.chain {
+            return false
+        }
+        if lhs.chainId != rhs.chainId {
+            return false
+        }
+        if lhs.asset != rhs.asset {
+            return false
+        }
+        if lhs.assetDecimals != rhs.assetDecimals {
+            return false
+        }
+        if lhs.assetContract != rhs.assetContract {
+            return false
+        }
+        if lhs.recipient != rhs.recipient {
+            return false
+        }
+        if lhs.estimatedAmount != rhs.estimatedAmount {
+            return false
+        }
+        if lhs.deliveredAmount != rhs.deliveredAmount {
+            return false
+        }
+        if lhs.txHash != rhs.txHash {
+            return false
+        }
+        if lhs.status != rhs.status {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(provider)
+        hasher.combine(orderId)
+        hasher.combine(quoteId)
+        hasher.combine(sourcePubkey)
+        hasher.combine(chain)
+        hasher.combine(chainId)
+        hasher.combine(asset)
+        hasher.combine(assetDecimals)
+        hasher.combine(assetContract)
+        hasher.combine(recipient)
+        hasher.combine(estimatedAmount)
+        hasher.combine(deliveredAmount)
+        hasher.combine(txHash)
+        hasher.combine(status)
+    }
+}
+
+extension CrossChainTransfer: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCrossChainTransfer: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CrossChainTransfer {
+        return
+            try CrossChainTransfer(
+                provider: FfiConverterString.read(from: &buf), 
+                orderId: FfiConverterString.read(from: &buf), 
+                quoteId: FfiConverterOptionString.read(from: &buf), 
+                sourcePubkey: FfiConverterOptionString.read(from: &buf), 
+                chain: FfiConverterString.read(from: &buf), 
+                chainId: FfiConverterOptionString.read(from: &buf), 
+                asset: FfiConverterString.read(from: &buf), 
+                assetDecimals: FfiConverterUInt32.read(from: &buf), 
+                assetContract: FfiConverterOptionString.read(from: &buf), 
+                recipient: FfiConverterString.read(from: &buf), 
+                estimatedAmount: FfiConverterString.read(from: &buf), 
+                deliveredAmount: FfiConverterOptionString.read(from: &buf), 
+                txHash: FfiConverterOptionString.read(from: &buf), 
+                status: FfiConverterTypeCrossChainTransferStatus.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CrossChainTransfer, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.orderId, into: &buf)
+        FfiConverterOptionString.write(value.quoteId, into: &buf)
+        FfiConverterOptionString.write(value.sourcePubkey, into: &buf)
+        FfiConverterString.write(value.chain, into: &buf)
+        FfiConverterOptionString.write(value.chainId, into: &buf)
+        FfiConverterString.write(value.asset, into: &buf)
+        FfiConverterUInt32.write(value.assetDecimals, into: &buf)
+        FfiConverterOptionString.write(value.assetContract, into: &buf)
+        FfiConverterString.write(value.recipient, into: &buf)
+        FfiConverterString.write(value.estimatedAmount, into: &buf)
+        FfiConverterOptionString.write(value.deliveredAmount, into: &buf)
+        FfiConverterOptionString.write(value.txHash, into: &buf)
+        FfiConverterTypeCrossChainTransferStatus.write(value.status, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransfer_lift(_ buf: RustBuffer) throws -> CrossChainTransfer {
+    return try FfiConverterTypeCrossChainTransfer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransfer_lower(_ value: CrossChainTransfer) -> RustBuffer {
+    return FfiConverterTypeCrossChainTransfer.lower(value)
+}
+
+
 public struct DefaultLspBalanceParams {
     public var clientBalanceSat: UInt64
     public var maxChannelSizeSat: UInt64
@@ -9614,10 +9842,19 @@ public struct LightningActivity {
     public var createdAt: UInt64?
     public var updatedAt: UInt64?
     public var seenAt: UInt64?
+    /**
+     * Set when the payment paid an address on another chain through a cross-chain provider,
+     * such as a USDT payment from Spark through Orchestra.
+     */
+    public var crossChain: CrossChainTransfer?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(walletId: String, id: String, txType: PaymentType, status: PaymentState, value: UInt64, fee: UInt64?, invoice: String, message: String, timestamp: UInt64, preimage: String?, contact: String?, createdAt: UInt64?, updatedAt: UInt64?, seenAt: UInt64?) {
+    public init(walletId: String, id: String, txType: PaymentType, status: PaymentState, value: UInt64, fee: UInt64?, invoice: String, message: String, timestamp: UInt64, preimage: String?, contact: String?, createdAt: UInt64?, updatedAt: UInt64?, seenAt: UInt64?, 
+        /**
+         * Set when the payment paid an address on another chain through a cross-chain provider,
+         * such as a USDT payment from Spark through Orchestra.
+         */crossChain: CrossChainTransfer? = nil) {
         self.walletId = walletId
         self.id = id
         self.txType = txType
@@ -9632,6 +9869,7 @@ public struct LightningActivity {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.seenAt = seenAt
+        self.crossChain = crossChain
     }
 }
 
@@ -9684,6 +9922,9 @@ extension LightningActivity: Equatable, Hashable {
         if lhs.seenAt != rhs.seenAt {
             return false
         }
+        if lhs.crossChain != rhs.crossChain {
+            return false
+        }
         return true
     }
 
@@ -9702,6 +9943,7 @@ extension LightningActivity: Equatable, Hashable {
         hasher.combine(createdAt)
         hasher.combine(updatedAt)
         hasher.combine(seenAt)
+        hasher.combine(crossChain)
     }
 }
 
@@ -9729,7 +9971,8 @@ public struct FfiConverterTypeLightningActivity: FfiConverterRustBuffer {
                 contact: FfiConverterOptionString.read(from: &buf), 
                 createdAt: FfiConverterOptionUInt64.read(from: &buf), 
                 updatedAt: FfiConverterOptionUInt64.read(from: &buf), 
-                seenAt: FfiConverterOptionUInt64.read(from: &buf)
+                seenAt: FfiConverterOptionUInt64.read(from: &buf), 
+                crossChain: FfiConverterOptionTypeCrossChainTransfer.read(from: &buf)
         )
     }
 
@@ -9748,6 +9991,7 @@ public struct FfiConverterTypeLightningActivity: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.createdAt, into: &buf)
         FfiConverterOptionUInt64.write(value.updatedAt, into: &buf)
         FfiConverterOptionUInt64.write(value.seenAt, into: &buf)
+        FfiConverterOptionTypeCrossChainTransfer.write(value.crossChain, into: &buf)
     }
 }
 
@@ -22758,6 +23002,99 @@ extension ComposeResult: Codable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum CrossChainTransferStatus {
+    
+    case pending
+    case completed
+    case failed
+    case refundNeeded
+    case refunded
+}
+
+
+#if compiler(>=6)
+extension CrossChainTransferStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCrossChainTransferStatus: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainTransferStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CrossChainTransferStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .pending
+        
+        case 2: return .completed
+        
+        case 3: return .failed
+        
+        case 4: return .refundNeeded
+        
+        case 5: return .refunded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CrossChainTransferStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .pending:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .completed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .refundNeeded:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .refunded:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransferStatus_lift(_ buf: RustBuffer) throws -> CrossChainTransferStatus {
+    return try FfiConverterTypeCrossChainTransferStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransferStatus_lower(_ value: CrossChainTransferStatus) -> RustBuffer {
+    return FfiConverterTypeCrossChainTransferStatus.lower(value)
+}
+
+
+extension CrossChainTransferStatus: Equatable, Hashable {}
+
+extension CrossChainTransferStatus: Codable {}
+
+
+
+
+
+
 
 public enum DbError: Swift.Error {
 
@@ -28550,6 +28887,30 @@ fileprivate struct FfiConverterOptionTypeCreateOrderOptions: FfiConverterRustBuf
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeCreateOrderOptions.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCrossChainTransfer: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainTransfer?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCrossChainTransfer.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCrossChainTransfer.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
