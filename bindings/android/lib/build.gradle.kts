@@ -1,5 +1,6 @@
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.MessageDigest
 import java.util.zip.ZipFile
 
 plugins {
@@ -51,6 +52,83 @@ android {
     }
 }
 
+// rustls-platform-verifier verifies TLS through its own Android classes, which
+// its maintainers publish in a Maven repository on GitHub. Bundle them with the
+// bindings, at the version Cargo.lock pins, so that apps need no extra
+// repository and Pubky calls work on Android.
+repositories {
+    maven {
+        url = uri("https://github.com/rustls/rustls-platform-verifier/raw/maven-archive/android-release-support/maven/")
+        content { includeGroup("org.rustls") }
+    }
+}
+
+val rustlsPlatformVerifierVersion: String = rootProject.file("../../Cargo.lock").readLines().let { lines ->
+    val nameLines = lines.withIndex()
+        .filter { it.value.trim() == "name = \"rustls-platform-verifier-android\"" }
+        .map { it.index }
+    if (nameLines.size != 1) {
+        throw GradleException(
+            "expected one rustls-platform-verifier-android in Cargo.lock, found ${nameLines.size}"
+        )
+    }
+    lines.getOrNull(nameLines.single() + 1)
+        ?.takeIf { it.trimStart().startsWith("version = ") }
+        ?.substringAfter('"')
+        ?.substringBefore('"')
+        ?: throw GradleException("rustls-platform-verifier-android version missing in Cargo.lock")
+}
+
+// SHA-256 of each verifier AAR this build may bundle. The Maven repository is a
+// Git branch, so a version bump adds its checksum here after checking it.
+val rustlsPlatformVerifierSha256 = mapOf(
+    "0.2.0" to "aa021794230fbc2f0be355999e2cf67398dd563de066a2e17001ffbd0b69101b"
+)
+
+val rustlsPlatformVerifierAar: Configuration by configurations.creating {
+    isTransitive = false
+}
+
+val rustlsPlatformVerifierClassesJar =
+    layout.buildDirectory.file("rustls-platform-verifier/rustls-platform-verifier.jar")
+
+val extractRustlsPlatformVerifierClasses by tasks.registering {
+    val aarFiles = rustlsPlatformVerifierAar
+    val outputFile = rustlsPlatformVerifierClassesJar
+
+    inputs.files(aarFiles)
+    outputs.file(outputFile)
+
+    doLast {
+        val aarPath = aarFiles.singleFile
+        val expected = rustlsPlatformVerifierSha256[rustlsPlatformVerifierVersion]
+            ?: throw GradleException(
+                "no pinned SHA-256 for rustls-platform-verifier $rustlsPlatformVerifierVersion"
+            )
+        val actual = MessageDigest.getInstance("SHA-256")
+            .digest(aarPath.readBytes())
+            .joinToString("") { "%02x".format(it) }
+        if (actual != expected) {
+            throw GradleException("rustls-platform-verifier AAR SHA-256 $actual, expected $expected")
+        }
+        val target = outputFile.get().asFile
+        target.parentFile.mkdirs()
+        ZipFile(aarPath).use { aar ->
+            val classesJar = aar.getEntry("classes.jar")
+                ?: throw GradleException("classes.jar missing from $aarPath")
+            aar.getInputStream(classesJar).use { input ->
+                target.outputStream().use { output ->
+                    input.copyTo(output)
+                }
+            }
+        }
+    }
+}
+
+tasks.named("preBuild") {
+    dependsOn(extractRustlsPlatformVerifierClasses)
+}
+
 dependencies {
     implementation("net.java.dev.jna:jna:5.17.0@aar")
     implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8")
@@ -59,6 +137,8 @@ dependencies {
     implementation("androidx.core:core-ktx:1.12.0")
     implementation("org.jetbrains.kotlinx:atomicfu:0.23.1")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.6.0")
+    implementation(files(rustlsPlatformVerifierClassesJar).builtBy(extractRustlsPlatformVerifierClasses))
+    rustlsPlatformVerifierAar("org.rustls:rustls-platform-verifier:$rustlsPlatformVerifierVersion@aar")
     api("org.slf4j:slf4j-api:1.7.36")
 }
 
@@ -199,6 +279,16 @@ tasks.matching { it.name == "bundleReleaseAar" }.configureEach {
                 if (text.isBlank()) {
                     throw GradleException(
                         "Release AAR consumer keep rules are empty: '${aar.path}'"
+                    )
+                }
+                if (!text.contains("org.rustls.platformverifier")) {
+                    throw GradleException(
+                        "Release AAR keep rules miss the TLS verifier classes: '${aar.path}'"
+                    )
+                }
+                if (zip.getEntry("libs/rustls-platform-verifier.jar") == null) {
+                    throw GradleException(
+                        "Release AAR is missing the TLS verifier classes: '${aar.path}'"
                     )
                 }
             }
