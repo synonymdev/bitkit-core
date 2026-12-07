@@ -341,6 +341,25 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     }
     let waiting = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // While awaited, the same secret with other capabilities is still refused,
+    // and with the same ones the awaited request comes back.
+    let other = pubky_start_grant_auth(
+        "/pub/other.app/:rw".into(),
+        "bitkit.to".into(),
+        Some(request.client_secret_key.clone()),
+        Some(request.auth_secret.clone()),
+    )
+    .await;
+    assert!(matches!(other, Err(PubkyError::InvalidInput { .. })));
+    let same = pubky_start_grant_auth(
+        request.capabilities.clone(),
+        "bitkit.to".into(),
+        Some(request.client_secret_key.clone()),
+        Some(request.auth_secret.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(same.request_id, request.request_id);
     assert!(pubky_cancel_grant_auth(request.request_id.clone()).await);
     let result = tokio::time::timeout(std::time::Duration::from_secs(5), waiting)
         .await
