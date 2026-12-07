@@ -15,7 +15,8 @@ in its smallest unit, such as an 18-decimal token, can't be routed.
 The wallet states what it can spend as one `PaykitBalance` per asset and rail, net of the fees the
 payment costs. The rail is the middle segment of the identifiers the balance pays: `lightning`
 (Spark's balance counts here), the wallet network's on-chain rail (`bitcoin`, `testnet`, `signet`,
-`regtest`) or `arbitrum`.
+`regtest`) or `arbitrum`. A balance on a rail that can't pay its asset on the wallet's network, such
+as btc on `bitcoin` in a regtest wallet, is refused rather than read as zero.
 
 ## Endpoints
 
