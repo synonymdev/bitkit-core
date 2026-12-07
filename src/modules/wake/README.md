@@ -46,7 +46,9 @@ extension can read them (the shared keychain on iOS). Register again whenever
 the push token, the key or the topics change; a newer registration from the
 same install replaces the older one. On Android the push token is the Firebase
 Installation ID that `FirebaseMessagingService.onRegistered` delivers after
-`FirebaseMessaging.register()`; FCM registration tokens are still accepted.
+`FirebaseMessaging.register()`, which needs
+`firebase_messaging_installation_id_enabled` set to `true` in the app's
+`AndroidManifest.xml`; FCM registration tokens are still accepted.
 
 ```swift
 import BitkitCore
@@ -179,7 +181,8 @@ Error messages never contain keys, secrets or decrypted plaintext.
 of the wake repository at commit
 `782f66510c505b0331e6299e96c1233d3c263484`, except that `pushes.json` also
 carries the `fcm_v1_fid` and `fcm_fallback_fid` cases (and the description's
-last sentence) of synonymdev/wake#19. The tests assert them exactly:
+last sentence) from commit `fa5a4b14afa2a5757f24d3ba3f280038702b488c`
+(synonymdev/wake#19). The tests assert them exactly:
 the v0 server and client envelopes with their shared points and keys, the v1
 envelope, the registration preimage with both proofs, the legacy signature
 (used to check the test signer), and every push shape in `pushes.json`.
