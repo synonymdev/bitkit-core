@@ -75,6 +75,11 @@ impl Scanner {
         if invoice_str.starts_with("bitkit://") {
             let data = invoice_str.replace("bitkit://", "");
 
+            // Retired Blocktank gift codes: bitkit://gift-<code>-<amount>
+            if data.trim_start().to_ascii_lowercase().starts_with("gift-") {
+                return Err(DecodingError::UnsupportedType);
+            }
+
             return Box::pin(Self::decode(data)).await;
         }
 
