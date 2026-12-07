@@ -238,7 +238,7 @@ async fn sign_in(
     grant_result(session, client_id, held).await
 }
 
-async fn grant_result(
+pub(super) async fn grant_result(
     session: PubkySession,
     client_id: &ClientId,
     capabilities: Capabilities,
@@ -516,7 +516,7 @@ pub(super) fn session_capabilities(session: &PubkySession) -> Capabilities {
     Capabilities::from(session.info().capabilities().to_vec()).normalize()
 }
 
-async fn validate_grant_client(
+pub(super) async fn validate_grant_client(
     session: &PubkySession,
     client_id: &ClientId,
 ) -> Result<(), PubkyError> {
