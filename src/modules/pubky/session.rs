@@ -1,8 +1,20 @@
+//! Legacy cookie-session helpers. Grant sessions live in `grant.rs`.
+#![allow(deprecated)]
+
 use pubky::{PubkySession, PublicKey};
 
+use super::client::{get_pubky, session_for_secret};
 use super::errors::PubkyError;
 use super::keys::keypair_from_hex;
-use super::resolve::get_pubky;
+
+pub(super) fn export_cookie_secret(session: &PubkySession) -> Result<String, PubkyError> {
+    session
+        .as_cookie()
+        .and_then(|cookie| cookie.export_secret())
+        .ok_or_else(|| PubkyError::AuthFailed {
+            reason: "Pubky session has no exportable cookie secret".into(),
+        })
+}
 
 /// Sign up on a homeserver and return the session secret (`"<pubkey_z32>:<cookie>"`).
 pub async fn pubky_sign_up(
@@ -17,40 +29,43 @@ pub async fn pubky_sign_up(
             reason: e.to_string(),
         })?;
 
-    let pubky = get_pubky()?;
-    let signer = pubky.signer(kp);
+    let signer = get_pubky()?.signer(kp);
 
     let session = signer
-        .signup(&homeserver_pk, signup_code.as_deref())
+        .signup_cookie(&homeserver_pk, signup_code.as_deref())
         .await
         .map_err(|e| PubkyError::AuthFailed {
             reason: e.to_string(),
         })?;
 
-    Ok(session.export_secret())
+    export_cookie_secret(&session)
 }
 
 /// Re-authenticate with an existing secret key and return a new session secret.
 pub async fn pubky_sign_in(secret_key_hex: String) -> Result<String, PubkyError> {
     let kp = keypair_from_hex(&secret_key_hex)?;
 
-    let pubky = get_pubky()?;
-    let signer = pubky.signer(kp);
+    let signer = get_pubky()?.signer(kp);
 
-    let session = signer.signin().await.map_err(|e| PubkyError::AuthFailed {
-        reason: e.to_string(),
-    })?;
+    let session = signer
+        .signin_cookie()
+        .await
+        .map_err(|e| PubkyError::AuthFailed {
+            reason: e.to_string(),
+        })?;
 
-    Ok(session.export_secret())
+    export_cookie_secret(&session)
 }
 
 /// Write content to a path on the user's homeserver using their session.
+///
+/// Accepts cookie and grant session secrets.
 pub async fn pubky_session_put(
     session_secret: String,
     path: String,
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
-    let session = import_session(&session_secret).await?;
+    let session = session_for_secret(&session_secret).await?;
 
     session
         .storage()
@@ -64,8 +79,10 @@ pub async fn pubky_session_put(
 }
 
 /// Delete a resource at path on the user's homeserver.
+///
+/// Accepts cookie and grant session secrets.
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
-    let session = import_session(&session_secret).await?;
+    let session = session_for_secret(&session_secret).await?;
 
     session
         .storage()
@@ -86,12 +103,14 @@ pub async fn pubky_put_with_secret_key(
 ) -> Result<(), PubkyError> {
     let kp = keypair_from_hex(&secret_key_hex)?;
 
-    let pubky = get_pubky()?;
-    let signer = pubky.signer(kp);
+    let signer = get_pubky()?.signer(kp);
 
-    let session = signer.signin().await.map_err(|e| PubkyError::AuthFailed {
-        reason: e.to_string(),
-    })?;
+    let session = signer
+        .signin_cookie()
+        .await
+        .map_err(|e| PubkyError::AuthFailed {
+            reason: e.to_string(),
+        })?;
 
     session
         .storage()
@@ -105,11 +124,13 @@ pub async fn pubky_put_with_secret_key(
 }
 
 /// List resources in a directory on the user's homeserver. `dir_path` must end with `/`.
+///
+/// Accepts cookie and grant session secrets.
 pub async fn pubky_session_list(
     session_secret: String,
     dir_path: String,
 ) -> Result<Vec<String>, PubkyError> {
-    let session = import_session(&session_secret).await?;
+    let session = session_for_secret(&session_secret).await?;
 
     let entries = session
         .storage()
@@ -124,13 +145,4 @@ pub async fn pubky_session_list(
         })?;
 
     Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
-}
-
-/// Import a session from its secret token, validating it against the homeserver.
-async fn import_session(session_secret: &str) -> Result<PubkySession, PubkyError> {
-    PubkySession::import_secret(session_secret, None)
-        .await
-        .map_err(|e| PubkyError::AuthFailed {
-            reason: e.to_string(),
-        })
 }

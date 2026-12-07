@@ -1,0 +1,191 @@
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+
+use once_cell::sync::Lazy;
+use pubky::{Pubky, PubkyHttpClient, PubkySession};
+use tokio::sync::Mutex as TokioMutex;
+use url::Url;
+
+use super::errors::{describe, PubkyError};
+
+/// Request timeout used until [`pubky_configure_client`] sets another one.
+pub const DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS: u64 = 30;
+
+/// Pubky client settings.
+///
+/// Identity records go through HTTP PKARR relays, never the DHT directly, so
+/// mobile networks that block UDP still work.
+#[derive(uniffi::Record, Clone, Debug, PartialEq, Eq)]
+pub struct PubkyClientConfig {
+    /// Request timeout for Pubky HTTP operations in seconds. Must be above zero.
+    pub request_timeout_secs: u64,
+    /// Host running local Pubky testnet services, or `None` for the public network.
+    ///
+    /// Unless `auth_relay_url` overrides it, grant auth then uses the local
+    /// testnet relay at `http://<host>:15412/inbox/`.
+    pub local_testnet_host: Option<String>,
+    /// Grant-auth relay inbox URL, or `None` for Pubky's default relay.
+    pub auth_relay_url: Option<String>,
+}
+
+impl Default for PubkyClientConfig {
+    fn default() -> Self {
+        Self {
+            request_timeout_secs: DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS,
+            local_testnet_host: None,
+            auth_relay_url: None,
+        }
+    }
+}
+
+struct ClientState {
+    pubky: Pubky,
+    auth_relay_url: Option<Url>,
+}
+
+static CLIENT: Lazy<RwLock<Option<Arc<ClientState>>>> = Lazy::new(|| RwLock::new(None));
+
+/// Live sessions restored from exported secrets, keyed by a hash of the secret.
+///
+/// Restoring a grant mints a fresh bearer and replaces the previous one, so
+/// every call that uses the same secret shares one live session.
+static SESSIONS: Lazy<TokioMutex<HashMap<[u8; 32], PubkySession>>> =
+    Lazy::new(|| TokioMutex::new(HashMap::new()));
+
+/// Return the default Pubky client settings.
+pub fn default_pubky_client_config() -> PubkyClientConfig {
+    PubkyClientConfig::default()
+}
+
+/// Replace the shared Pubky client used by every Pubky call.
+///
+/// Call it once at startup, before other Pubky calls; it also forgets the
+/// sessions restored with the previous client.
+pub async fn pubky_configure_client(config: PubkyClientConfig) -> Result<(), PubkyError> {
+    let state = Arc::new(build_client(&config)?);
+    *CLIENT.write().map_err(|_| poisoned())? = Some(state);
+    SESSIONS.lock().await.clear();
+    Ok(())
+}
+
+fn build_client(config: &PubkyClientConfig) -> Result<ClientState, PubkyError> {
+    if config.request_timeout_secs == 0 {
+        return Err(PubkyError::invalid(
+            "Pubky request timeout must be greater than zero",
+        ));
+    }
+    let mut builder = PubkyHttpClient::builder();
+    if let Some(host) = config.local_testnet_host.as_deref() {
+        let supported = matches!(
+            url::Host::parse(host),
+            Ok(url::Host::Domain(_) | url::Host::Ipv4(_))
+        );
+        if host.is_empty() || host.trim() != host || !supported {
+            return Err(PubkyError::invalid("Pubky local testnet host is invalid"));
+        }
+        builder.testnet_with_host(host);
+    }
+    // Relays do the DHT work; waiting for a direct DHT operation as well would
+    // delay signup on networks that block UDP.
+    builder.pkarr(|pkarr| pkarr.no_dht());
+    builder.request_timeout(Duration::from_secs(config.request_timeout_secs));
+    let client = builder.build().map_err(|e| PubkyError::ResolutionFailed {
+        reason: format!("create Pubky client failed: {e}"),
+    })?;
+
+    let relay = config.auth_relay_url.clone().or_else(|| {
+        config
+            .local_testnet_host
+            .as_ref()
+            .map(|host| format!("http://{host}:15412/inbox/"))
+    });
+    let auth_relay_url = relay
+        .map(|relay| {
+            let url = Url::parse(&relay)
+                .map_err(|e| PubkyError::invalid(format!("invalid Pubky auth relay URL: {e}")))?;
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err(PubkyError::invalid(
+                    "Pubky auth relay must be an absolute HTTP(S) URL",
+                ));
+            }
+            Ok(url)
+        })
+        .transpose()?;
+
+    Ok(ClientState {
+        pubky: Pubky::with_client(client),
+        auth_relay_url,
+    })
+}
+
+fn state() -> Result<Arc<ClientState>, PubkyError> {
+    if let Some(state) = CLIENT.read().map_err(|_| poisoned())?.as_ref() {
+        return Ok(state.clone());
+    }
+    let mut guard = CLIENT.write().map_err(|_| poisoned())?;
+    if let Some(state) = guard.as_ref() {
+        return Ok(state.clone());
+    }
+    let state = Arc::new(build_client(&PubkyClientConfig::default())?);
+    *guard = Some(state.clone());
+    Ok(state)
+}
+
+fn poisoned() -> PubkyError {
+    PubkyError::ResolutionFailed {
+        reason: "Pubky client state unavailable".into(),
+    }
+}
+
+/// The shared Pubky client.
+pub(crate) fn get_pubky() -> Result<Pubky, PubkyError> {
+    Ok(state()?.pubky.clone())
+}
+
+/// The grant-auth relay set by the client config, or `None` for Pubky's default.
+pub(crate) fn auth_relay_url() -> Result<Option<Url>, PubkyError> {
+    Ok(state()?.auth_relay_url.clone())
+}
+
+fn secret_key(secret: &str) -> [u8; 32] {
+    *blake3::hash(secret.as_bytes()).as_bytes()
+}
+
+/// The live session for `session_secret`, restored on first use.
+///
+/// Accepts grant secrets and legacy cookie secrets.
+pub(crate) async fn session_for_secret(session_secret: &str) -> Result<PubkySession, PubkyError> {
+    let key = secret_key(session_secret);
+    let mut sessions = SESSIONS.lock().await;
+    if let Some(session) = sessions.get(&key) {
+        return Ok(session.clone());
+    }
+    let session = get_pubky()?
+        .restore_session(session_secret)
+        .await
+        .map_err(|e| {
+            if super::errors::is_retryable(&e) {
+                PubkyError::transport(describe("restore Pubky session", &e))
+            } else {
+                PubkyError::AuthFailed {
+                    reason: describe("restore Pubky session", &e),
+                }
+            }
+        })?;
+    sessions.insert(key, session.clone());
+    Ok(session)
+}
+
+/// Keep `session` as the live session for `session_secret`.
+pub(crate) async fn remember_session(session_secret: &str, session: PubkySession) {
+    SESSIONS
+        .lock()
+        .await
+        .insert(secret_key(session_secret), session);
+}
+
+/// Forget the live session for `session_secret`.
+pub(crate) async fn forget_session(session_secret: &str) {
+    SESSIONS.lock().await.remove(&secret_key(session_secret));
+}
