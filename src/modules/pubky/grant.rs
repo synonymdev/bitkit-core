@@ -457,9 +457,9 @@ async fn ensure_pubky_account(
             // the signup; never point it back at this homeserver.
             let pkdns = signer.pkdns();
             let published = if ensure_newest_record_names(&signer.public_key(), homeserver).await? {
-                // Keeps the homeserver the newest record names when pubky
-                // looks again, so a move seen only then is not undone.
-                pkdns.publish_homeserver_if_stale(None).await
+                // Republishes the homeserver the newest record names when
+                // pubky looks again, so a move seen only then is not undone.
+                pkdns.publish_homeserver_force(None).await
             } else {
                 // No record names a homeserver to keep.
                 pkdns.publish_homeserver_force(Some(homeserver)).await
