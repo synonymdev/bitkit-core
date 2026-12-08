@@ -23,6 +23,9 @@ use super::grant::{
 use super::keys::keypair_from_hex;
 
 const MAX_AWAIT_SECS: u64 = 600;
+/// How long a request waits for its approval in the background. pubky 0.16
+/// polls the relay without end, so an abandoned request would poll forever.
+const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(3600);
 
 static REQUESTS: Lazy<TokioMutex<HashMap<String, Request>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
@@ -88,7 +91,7 @@ impl fmt::Debug for PubkyGrantAuthRequest {
 /// Start a grant auth request for `capabilities` under `client_id`.
 ///
 /// The request waits for the signer's approval from here on, in the
-/// background, and keeps what it receives until [`pubky_await_grant_auth`]
+/// background for up to an hour, and keeps what it receives until [`pubky_await_grant_auth`]
 /// collects it or [`pubky_cancel_grant_auth`] ends it. Pass the
 /// `client_secret_key` and `auth_secret` of an earlier request to start that
 /// same request again, for example after the app restarted while the signer
@@ -213,7 +216,10 @@ async fn complete(
     capabilities: &pubky::Capabilities,
     relay: Option<&url::Url>,
 ) -> Outcome {
-    let session = flow.await_approval().await.map_err(|e| {
+    let approval = tokio::time::timeout(MAX_REQUEST_LIFETIME, flow.await_approval())
+        .await
+        .map_err(|_| PubkyError::transport("Pubky auth request was not approved within an hour"))?;
+    let session = approval.map_err(|e| {
         if is_relay_failure(&e, relay) {
             retryable_or_identity("poll the Pubky auth relay", e)
         } else {
