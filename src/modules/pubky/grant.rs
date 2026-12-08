@@ -136,8 +136,10 @@ pub async fn pubky_import_grant_session(
 /// Revoke the grant behind `session_secret` on its homeserver, as sign-out.
 ///
 /// Succeeds once the homeserver accepted the sign-out or reports the grant
-/// already revoked or expired, also for a grant this device's clock says has
-/// expired. Fails closed when revocation cannot be confirmed.
+/// already revoked or expired. A grant this device's clock says has expired is
+/// signed out with a proof of the grant, so only on a homeserver that offers
+/// that; elsewhere it fails ([`PubkyError::Identity`]), naming the device
+/// clock. Fails closed when revocation cannot be confirmed.
 pub async fn pubky_revoke_grant_session(
     session_secret: String,
     client_id: String,
@@ -175,7 +177,12 @@ pub async fn pubky_revoke_grant_session(
             .map_err(|(e, _)| retryable_or_identity("revoke Pubky grant", e))?;
         match pubky.restore_session(&session_secret).await {
             // The homeserver accepted the sign-out just above.
-            Err(e) if is_inactive_grant(&e) || is_locally_expired_grant(&e) => return Ok(()),
+            Err(e) if is_inactive_grant(&e) => return Ok(()),
+            // The clock passed the grant's expiry meanwhile: sign out again
+            // through the path that proves it to the homeserver.
+            Err(e) if is_locally_expired_grant(&e) => {
+                return revoke_expired_grant(&session_secret, &client_id).await
+            }
             Err(e) => return Err(retryable_or_identity("confirm Pubky grant revocation", e)),
             Ok(restored) => session = restored,
         }
@@ -185,22 +192,75 @@ pub async fn pubky_revoke_grant_session(
     ))
 }
 
-/// Sign out a grant this device's clock says has expired, through pubky's
-/// logout path for expired grants, which needs no bearer. The homeserver must
-/// accept the sign-out or report the grant gone.
+/// Sign out a grant this device's clock says has expired. pubky signs such a
+/// grant out with a proof of the grant, which needs no bearer, only on a
+/// homeserver that offers proof logout; elsewhere it sends an empty bearer,
+/// which the homeserver accepts without ending anything. So this signs out
+/// only once the homeserver says it offers proof logout, and otherwise fails,
+/// naming the device clock.
 async fn revoke_expired_grant(
     session_secret: &str,
     client_id: &ClientId,
 ) -> Result<(), PubkyError> {
     let credential = pubky::GrantCredential::from_shared_secret(session_secret)
         .map_err(|e| retryable_or_identity("read expired Pubky grant", e))?;
-    let session = PubkySession::from_grant_credential(get_pubky()?.client().clone(), credential);
+    // The stored secret names the grant's homeserver second, after its version.
+    let homeserver = session_secret
+        .split(':')
+        .nth(1)
+        .and_then(|z32| PublicKey::try_from_z32(z32).ok())
+        .ok_or_else(|| PubkyError::identity("stored Pubky grant names no homeserver"))?;
+    let client = get_pubky()?.client().clone();
+    if !offers_proof_logout(&client, &homeserver).await? {
+        return Err(PubkyError::identity(
+            "this device's clock says the Pubky grant has expired, and its homeserver \
+             cannot confirm a sign-out without a live session; check the device clock",
+        ));
+    }
+    let session = PubkySession::from_grant_credential(client, credential);
     validate_grant_client(&session, client_id).await?;
     match session.signout().await {
         Ok(()) => Ok(()),
         Err((e, _)) if is_inactive_grant(&e) => Ok(()),
         Err((e, _)) => Err(retryable_or_identity("revoke expired Pubky grant", e)),
     }
+}
+
+/// Whether `homeserver` offers sign-out with a proof of the grant.
+async fn offers_proof_logout(
+    client: &pubky::PubkyHttpClient,
+    homeserver: &PublicKey,
+) -> Result<bool, PubkyError> {
+    #[derive(serde::Deserialize)]
+    struct Info {
+        #[serde(default)]
+        features: Vec<String>,
+    }
+    let url = url::Url::parse(&format!("https://{}/info", homeserver.z32()))
+        .map_err(|e| PubkyError::identity(format!("homeserver info URL: {e}")))?;
+    let response = client
+        .request_async(pubky::Method::GET, url)
+        .await
+        .map_err(|e| retryable_or_identity("reach the Pubky homeserver", e))?
+        .send()
+        .await
+        .map_err(|e| PubkyError::transport(format!("read Pubky homeserver info: {e}")))?;
+    if !response.status().is_success() {
+        return Err(PubkyError::transport(format!(
+            "read Pubky homeserver info: HTTP {}",
+            response.status()
+        )));
+    }
+    let body = response
+        .bytes()
+        .await
+        .map_err(|e| PubkyError::transport(format!("read Pubky homeserver info: {e}")))?;
+    let info: Info = serde_json::from_slice(&body)
+        .map_err(|e| PubkyError::identity(format!("Pubky homeserver info: {e}")))?;
+    Ok(info
+        .features
+        .iter()
+        .any(|feature| feature == "grant-proof-logout"))
 }
 
 /// Approve a Pubky grant auth URL with the identity's secret key.
