@@ -6233,6 +6233,42 @@ mod tests {
     }
 
     #[test]
+    fn test_hardware_receive_insert_takes_one_address_only_row() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareinsert";
+        let address_only = |payment_id: &str, created_at: u64| PreActivityMetadata {
+            tx_id: None,
+            created_at,
+            ..receive_row(wallet_id, payment_id, "", address)
+        };
+        db.upsert_pre_activity_metadata(&[
+            address_only("hw_first", 1),
+            address_only("hw_second", 2),
+        ])
+        .unwrap();
+
+        db.insert_onchain_activity(&hw_received_activity(
+            wallet_id,
+            "hw_activity_ins",
+            "hw_tx_ins",
+            address,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_ins").unwrap(),
+            vec!["hw_first-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_second", false)
+            .unwrap()
+            .is_some());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
     fn test_hardware_receive_update_by_id_takes_its_tx_row_and_leaves_address_only_rows() {
         let (mut db, db_path) = setup();
         let wallet_id = "trezor:reused";

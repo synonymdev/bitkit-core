@@ -1316,7 +1316,7 @@ impl ActivityDB {
         if !preserve_fee_rate {
             for activity in activities {
                 if activity.tx_type != PaymentType::Received {
-                    self.apply_pre_activity_metadata_for_onchain(activity, &activity.id, false);
+                    self.apply_pre_activity_metadata_for_onchain(activity, &activity.id);
                 }
             }
         }
@@ -2007,7 +2007,7 @@ impl ActivityDB {
             error_details: format!("Failed to commit transaction: {}", e),
         })?;
 
-        self.apply_pre_activity_metadata_for_onchain(activity, activity_id, false);
+        self.apply_pre_activity_metadata_for_onchain(activity, activity_id);
 
         Ok(())
     }
@@ -3160,12 +3160,12 @@ impl ActivityDB {
         Ok(tags)
     }
 
+    /// Takes the receive row for an activity already stored, so never an address-only row.
     fn transfer_receive_metadata_to_activity(
         &mut self,
         wallet_id: &str,
         activity: &OnchainActivity,
         activity_id: &str,
-        is_new_activity: bool,
     ) -> Result<Vec<String>, ActivityError> {
         let Some((search_key, search_by_address, metadata)) =
             Self::find_receive_metadata_in_connection(
@@ -3173,7 +3173,7 @@ impl ActivityDB {
                 wallet_id,
                 activity,
                 activity_id,
-                is_new_activity,
+                false,
             )?
         else {
             return Ok(Vec::new());
@@ -3358,7 +3358,6 @@ impl ActivityDB {
         &mut self,
         activity: &OnchainActivity,
         activity_id: &str,
-        is_new_activity: bool,
     ) {
         let Ok(wallet_id) = Self::normalize_wallet_id(&activity.wallet_id) else {
             return;
@@ -3366,12 +3365,8 @@ impl ActivityDB {
 
         match activity.tx_type {
             PaymentType::Received => {
-                let _ = self.transfer_receive_metadata_to_activity(
-                    &wallet_id,
-                    activity,
-                    activity_id,
-                    is_new_activity,
-                );
+                let _ =
+                    self.transfer_receive_metadata_to_activity(&wallet_id, activity, activity_id);
             }
             PaymentType::Sent => {
                 let _ = self.transfer_pre_activity_metadata_to_activity(
