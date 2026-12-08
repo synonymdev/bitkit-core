@@ -982,7 +982,12 @@ impl ActivityDB {
         })?;
 
         if activity.tx_type == PaymentType::Received {
-            let _ = self.transfer_receive_metadata_to_activity(&wallet_id, activity, &activity.id);
+            let _ = self.transfer_receive_metadata_to_activity(
+                &wallet_id,
+                activity,
+                &activity.id,
+                true,
+            );
         } else if activity.tx_type == PaymentType::Sent {
             let _ = self.transfer_pre_activity_metadata_to_activity(
                 &wallet_id,
@@ -1094,6 +1099,7 @@ impl ActivityDB {
             return Ok(());
         }
 
+        let mut new_activity_flags = Vec::with_capacity(activities.len());
         let tx = self
             .conn
             .transaction()
@@ -1206,6 +1212,19 @@ impl ActivityDB {
                     }
                 }
 
+                let is_new_activity = tx
+                    .query_row(
+                        "SELECT 1 FROM onchain_activity WHERE wallet_id = ?1 AND id = ?2",
+                        rusqlite::params![&wallet_id, &activity_id],
+                        |_| Ok(()),
+                    )
+                    .optional()
+                    .map_err(|e| ActivityError::RetrievalError {
+                        error_details: format!("Failed to check existing activity: {}", e),
+                    })?
+                    .is_none();
+                new_activity_flags.push(is_new_activity);
+
                 stmt_act
                     .execute((
                         &activity_id,
@@ -1250,6 +1269,7 @@ impl ActivityDB {
                             &wallet_id,
                             activity,
                             &activity_id,
+                            is_new_activity,
                         )?
                     } else {
                         Self::get_pre_activity_metadata_in_connection(
@@ -1279,8 +1299,12 @@ impl ActivityDB {
         })?;
 
         if !preserve_fee_rate {
-            for activity in activities {
-                self.apply_pre_activity_metadata_for_onchain(activity, &activity.id);
+            for (activity, is_new_activity) in activities.iter().zip(new_activity_flags) {
+                self.apply_pre_activity_metadata_for_onchain(
+                    activity,
+                    &activity.id,
+                    is_new_activity,
+                );
             }
         }
 
@@ -1970,7 +1994,7 @@ impl ActivityDB {
             error_details: format!("Failed to commit transaction: {}", e),
         })?;
 
-        self.apply_pre_activity_metadata_for_onchain(activity, activity_id);
+        self.apply_pre_activity_metadata_for_onchain(activity, activity_id, false);
 
         Ok(())
     }
@@ -3126,6 +3150,7 @@ impl ActivityDB {
         wallet_id: &str,
         activity: &OnchainActivity,
         activity_id: &str,
+        is_new_activity: bool,
     ) -> Result<Vec<String>, ActivityError> {
         let Some((search_key, search_by_address, metadata)) =
             Self::find_receive_metadata_in_connection(
@@ -3133,6 +3158,7 @@ impl ActivityDB {
                 wallet_id,
                 activity,
                 activity_id,
+                is_new_activity,
             )?
         else {
             return Ok(Vec::new());
@@ -3164,12 +3190,15 @@ impl ActivityDB {
     /// consumes every receive row there. A hardware wallet can reuse an address across payments,
     /// so it takes only this payment's row and consumes that row alone: the row whose payment id
     /// is the activity id, else the row for the activity's txid, else a row at the address that
-    /// names no transaction. A row naming another transaction is never applied.
+    /// names no transaction. A row naming another transaction is never applied. Only the write that
+    /// first stores the activity takes an address-only row: a refresh of an activity that already
+    /// took one would otherwise take the next payment's row at the same address.
     fn find_receive_metadata_in_connection(
         conn: &Connection,
         wallet_id: &str,
         activity: &OnchainActivity,
         activity_id: &str,
+        is_new_activity: bool,
     ) -> Result<Option<(String, bool, PreActivityMetadata)>, ActivityError> {
         let wallet_id = Self::normalize_wallet_id(wallet_id)?;
         if wallet_id == DEFAULT_WALLET_ID {
@@ -3188,12 +3217,18 @@ impl ActivityDB {
                  WHERE wallet_id = ?1 AND is_receive = 1 AND (
                     payment_id = ?2
                     OR tx_id = NULLIF(?3, '')
-                    OR (address = NULLIF(?4, '') AND (tx_id IS NULL OR tx_id = ''))
+                    OR (?5 AND address = NULLIF(?4, '') AND (tx_id IS NULL OR tx_id = ''))
                  )
                  ORDER BY CASE WHEN payment_id = ?2 THEN 0 WHEN tx_id = NULLIF(?3, '') THEN 1 ELSE 2 END,
                     created_at, payment_id
                  LIMIT 1",
-                rusqlite::params![&wallet_id, activity_id, &activity.tx_id, &activity.address],
+                rusqlite::params![
+                    &wallet_id,
+                    activity_id,
+                    &activity.tx_id,
+                    &activity.address,
+                    is_new_activity
+                ],
                 |row| row.get(0),
             )
             .optional()
@@ -3308,6 +3343,7 @@ impl ActivityDB {
         &mut self,
         activity: &OnchainActivity,
         activity_id: &str,
+        is_new_activity: bool,
     ) {
         let Ok(wallet_id) = Self::normalize_wallet_id(&activity.wallet_id) else {
             return;
@@ -3315,8 +3351,12 @@ impl ActivityDB {
 
         match activity.tx_type {
             PaymentType::Received => {
-                let _ =
-                    self.transfer_receive_metadata_to_activity(&wallet_id, activity, activity_id);
+                let _ = self.transfer_receive_metadata_to_activity(
+                    &wallet_id,
+                    activity,
+                    activity_id,
+                    is_new_activity,
+                );
             }
             PaymentType::Sent => {
                 let _ = self.transfer_pre_activity_metadata_to_activity(

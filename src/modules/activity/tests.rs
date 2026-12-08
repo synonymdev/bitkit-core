@@ -6195,7 +6195,7 @@ mod tests {
     }
 
     #[test]
-    fn test_hardware_receive_takes_the_oldest_address_row_naming_no_tx() {
+    fn test_hardware_receive_takes_the_oldest_address_row_naming_no_tx_once() {
         let (mut db, db_path) = setup();
         let wallet_id = "trezor:reused";
         let address = "bc1qhardwareaddressonly";
@@ -6211,13 +6211,14 @@ mod tests {
         ])
         .unwrap();
 
-        db.upsert_onchain_activity_preserving_fee_rate(&hw_received_activity(
-            wallet_id,
-            "hw_activity_new",
-            "hw_tx_new",
-            address,
-        ))
-        .unwrap();
+        let activity = hw_received_activity(wallet_id, "hw_activity_new", "hw_tx_new", address);
+        db.upsert_onchain_activity_preserving_fee_rate(&activity)
+            .unwrap();
+        // Refreshes of the same activity must not take the next payment's row at the address.
+        db.upsert_onchain_activity_preserving_fee_rate(&activity)
+            .unwrap();
+        db.upsert_onchain_activities(std::slice::from_ref(&activity))
+            .unwrap();
 
         assert_eq!(
             db.get_tags(wallet_id, "hw_activity_new").unwrap(),
