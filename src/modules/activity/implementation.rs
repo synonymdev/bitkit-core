@@ -977,18 +977,33 @@ impl ActivityDB {
             error_details: format!("Failed to insert into onchain_activity: {}", e),
         })?;
 
+        // In the same transaction, so the receive row is taken exactly when the activity is first stored.
+        if activity.tx_type == PaymentType::Received {
+            if let Some((search_key, search_by_address, metadata)) =
+                Self::find_receive_metadata_in_connection(
+                    &tx,
+                    &wallet_id,
+                    activity,
+                    &activity.id,
+                    true,
+                )?
+            {
+                Self::transfer_pre_activity_metadata_in_transaction(
+                    &tx,
+                    &wallet_id,
+                    &search_key,
+                    &activity.id,
+                    search_by_address,
+                    metadata,
+                )?;
+            }
+        }
+
         tx.commit().map_err(|e| ActivityError::DataError {
             error_details: format!("Failed to commit transaction: {}", e),
         })?;
 
-        if activity.tx_type == PaymentType::Received {
-            let _ = self.transfer_receive_metadata_to_activity(
-                &wallet_id,
-                activity,
-                &activity.id,
-                true,
-            );
-        } else if activity.tx_type == PaymentType::Sent {
+        if activity.tx_type == PaymentType::Sent {
             let _ = self.transfer_pre_activity_metadata_to_activity(
                 &wallet_id,
                 &activity.tx_id,
@@ -1099,7 +1114,6 @@ impl ActivityDB {
             return Ok(());
         }
 
-        let mut new_activity_flags = Vec::with_capacity(activities.len());
         let tx = self
             .conn
             .transaction()
@@ -1223,7 +1237,6 @@ impl ActivityDB {
                         error_details: format!("Failed to check existing activity: {}", e),
                     })?
                     .is_none();
-                new_activity_flags.push(is_new_activity);
 
                 stmt_act
                     .execute((
@@ -1262,7 +1275,9 @@ impl ActivityDB {
                         error_details: format!("Failed to upsert onchain_activity: {}", e),
                     })?;
 
-                if preserve_fee_rate {
+                // A receive takes its row in this transaction, so the row is taken exactly when the activity is first
+                // stored; a sync write also takes a sent row here to keep its fee rate.
+                if preserve_fee_rate || activity.tx_type == PaymentType::Received {
                     let found = if activity.tx_type == PaymentType::Received {
                         Self::find_receive_metadata_in_connection(
                             &tx,
@@ -1299,12 +1314,10 @@ impl ActivityDB {
         })?;
 
         if !preserve_fee_rate {
-            for (activity, is_new_activity) in activities.iter().zip(new_activity_flags) {
-                self.apply_pre_activity_metadata_for_onchain(
-                    activity,
-                    &activity.id,
-                    is_new_activity,
-                );
+            for activity in activities {
+                if activity.tx_type != PaymentType::Received {
+                    self.apply_pre_activity_metadata_for_onchain(activity, &activity.id, false);
+                }
             }
         }
 
@@ -2936,7 +2949,9 @@ impl ActivityDB {
             SELECT
                 wallet_id, payment_id, tags, payment_hash, tx_id, address, is_receive, fee_rate, is_transfer, channel_id, created_at
             FROM pre_activity_metadata
-            WHERE wallet_id = ?1 AND address = ?2 AND is_receive = 1"
+            WHERE wallet_id = ?1 AND address = ?2 AND is_receive = 1
+            ORDER BY created_at, payment_id
+            LIMIT 1"
         } else {
             "
             SELECT
