@@ -146,6 +146,8 @@ fn migration_flag_picks_social_version() {
         br#"{"transform_rev":null}"#,
         br#"{"transform_rev":"3"}"#,
         br#"{"transform_rev":-3}"#,
+        b"[3]",
+        b" [3, 1]",
         b"not json",
     ] {
         assert_eq!(
@@ -532,13 +534,9 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     default_relay(held).await;
 }
 
-#[tokio::test]
-async fn a_locally_expired_grant_still_goes_to_the_homeserver() {
-    use super::grant::{is_inactive_grant, is_locally_expired_grant};
+/// A stored grant secret expiring at `exp` (Unix seconds), built offline.
+fn offline_grant_secret(exp: u64) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    use pubky::errors::AuthError;
-    // pubky's own refusal of an expired stored grant, which it gives before
-    // any request, so a reworded message fails here.
     let user = pubky::Keypair::random();
     let client = pubky::Keypair::random();
     let claims = pubky::GrantClaims {
@@ -548,14 +546,43 @@ async fn a_locally_expired_grant_still_goes_to_the_homeserver() {
         cnf: client.public_key(),
         jti: pubky::GrantId::generate(),
         iat: 1,
-        exp: 2,
+        exp,
     };
-    let secret = format!(
+    format!(
         "pubky-grant-credential-v1:{}:{}:{}",
         pubky::Keypair::random().public_key().z32(),
         URL_SAFE_NO_PAD.encode(client.secret()),
         claims.sign(&user, pubky::GRANT_JWS_TYP),
-    );
+    )
+}
+
+#[tokio::test]
+async fn an_ended_grant_request_keeps_a_session_a_call_is_using() {
+    use super::client::{forget_idle_session, has_session_slot, session_slot};
+    use std::sync::Arc;
+    let secret = offline_grant_secret(u64::MAX / 2);
+    let credential = pubky::GrantCredential::from_shared_secret(&secret).unwrap();
+    let session = Arc::new(pubky::PubkySession::from_grant_credential(
+        pubky::PubkyHttpClient::new().unwrap(),
+        credential,
+    ));
+    *session_slot(&secret).lock().await = Some(session.clone());
+    // A running call holds the session, so it stays cached.
+    forget_idle_session(&secret).await;
+    assert!(session_slot(&secret).lock().await.is_some());
+    // Once the call ends, it leaves.
+    drop(session);
+    forget_idle_session(&secret).await;
+    assert!(!has_session_slot(&secret));
+}
+
+#[tokio::test]
+async fn a_locally_expired_grant_still_goes_to_the_homeserver() {
+    use super::grant::{is_inactive_grant, is_locally_expired_grant};
+    use pubky::errors::AuthError;
+    // pubky's own refusal of an expired stored grant, which it gives before
+    // any request, so a reworded message fails here.
+    let secret = offline_grant_secret(2);
     let expired = match pubky::Pubky::new().unwrap().restore_session(&secret).await {
         Err(e) => e,
         Ok(_) => panic!("an expired grant restored"),
