@@ -33811,7 +33811,8 @@ public func pubkyAwaitGrantAuth(requestId: String, timeoutSecs: UInt64)async thr
         )
 }
 /**
- * Drop a started grant auth request. Returns whether it was still pending.
+ * Drop a started grant auth request. Returns whether the request was still
+ * known: waiting, or keeping its result for later awaits.
  */
 public func pubkyCancelGrantAuth(requestId: String)async  -> Bool  {
     return
@@ -35893,7 +35894,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_await_grant_auth() != 55313) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth() != 26056) {
+    if (uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth() != 28288) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_configure_client() != 31574) {
