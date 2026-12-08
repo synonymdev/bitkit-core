@@ -354,12 +354,17 @@ async fn grant_request_starts_over_after_its_relay_failed() {
 
 #[tokio::test]
 async fn failed_restores_and_sign_outs_leave_no_session_slot() {
-    use super::client::{forget_session, has_session_slot};
+    use super::client::{forget_session, has_session_slot, session_slot};
     let secret = "not-a-session-secret-slot-test";
     assert!(pubky_session_put(secret.into(), "/pub/x".into(), vec![1])
         .await
         .is_err());
     assert!(!has_session_slot(secret));
+    drop(session_slot(secret));
+    assert!(has_session_slot(secret));
+    forget_session(secret).await;
+    assert!(!has_session_slot(secret));
+    // Forgetting an unknown secret adds no slot.
     forget_session(secret).await;
     assert!(!has_session_slot(secret));
 }
