@@ -558,6 +558,8 @@ fn offline_grant_secret(exp: u64) -> String {
 
 #[tokio::test]
 async fn an_ended_grant_request_keeps_a_session_a_call_is_using() {
+    // Configuring the client clears every slot.
+    let _client = CLIENT_CONFIG.lock().await;
     use super::client::{forget_idle_session, has_session_slot, session_slot};
     use std::sync::Arc;
     let secret = offline_grant_secret(u64::MAX / 2);
