@@ -391,18 +391,15 @@ pub async fn pubky_await_grant_auth(
 /// it, before the exchange with the homeserver; only a failure of the relay
 /// itself, or the relay channel expiring, leaves the approval unread. An HTTP
 /// error answer carries no URL, so a relay's and a homeserver's look alike;
-/// one counts here from either, since reading a relay error as a received
-/// approval would make the user approve twice. Only a homeserver rejects a
-/// grant (401, 403), so those count as received.
+/// every one counts here, since reading a relay error as a received approval
+/// would make the user approve twice.
 pub(super) fn is_relay_failure(err: &pubky::Error, relay: Option<&url::Url>) -> bool {
     use pubky::errors::RequestError;
     match err {
         pubky::Error::Request(RequestError::Transport(e)) => {
             matches!((e.url(), relay), (Some(url), Some(relay)) if is_under_relay(url, relay))
         }
-        pubky::Error::Request(RequestError::Server { status, .. }) => {
-            !matches!(status.as_u16(), 401 | 403)
-        }
+        pubky::Error::Request(RequestError::Server { .. }) => true,
         pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired) => true,
         _ => false,
     }
