@@ -325,16 +325,26 @@ async fn grant_request_starts_over_after_its_relay_failed() {
     let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
         .await
         .unwrap();
-    let failed = pubky_start_grant_auth(
-        caps.clone(),
-        "bitkit.to".into(),
-        Some(first.client_secret_key.clone()),
-        Some(first.auth_secret.clone()),
-    );
-    // Give the background wait time to fail against the relay first.
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let again = failed.await.unwrap();
-    assert_ne!(again.request_id, first.request_id);
+    // The failed wait ends the request, so starting it again starts it over.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let again = loop {
+        let again = pubky_start_grant_auth(
+            caps.clone(),
+            "bitkit.to".into(),
+            Some(first.client_secret_key.clone()),
+            Some(first.auth_secret.clone()),
+        )
+        .await
+        .unwrap();
+        if again.request_id != first.request_id {
+            break again;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the relay failure never ended the request"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert_eq!(again.auth_url, first.auth_url);
     let result = pubky_await_grant_auth(again.request_id.clone(), 30).await;
     assert!(matches!(result, Err(PubkyError::Transport { .. })));
@@ -542,11 +552,13 @@ fn directory_listing_keeps_escaped_segments_escaped_once() {
 fn passing_http_errors_leave_a_grant_request_retryable() {
     use super::grant_request::is_relay_failure;
     let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
-    for status in [502, 503, 429] {
+    for status in [400, 404, 429, 502, 503] {
         assert!(is_relay_failure(&server_error(status, ""), Some(&relay)));
     }
-    assert!(!is_relay_failure(&server_error(400, ""), Some(&relay)));
-    assert!(!is_relay_failure(&server_error(401, ""), Some(&relay)));
+    // Only a homeserver rejects a grant.
+    for status in [401, 403] {
+        assert!(!is_relay_failure(&server_error(status, ""), Some(&relay)));
+    }
 }
 
 #[test]

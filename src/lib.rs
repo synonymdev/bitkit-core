@@ -2572,11 +2572,21 @@ pub async fn pubky_await_grant_auth(
     request_id: String,
     timeout_secs: u64,
 ) -> Result<PubkyGrantSession, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::pubky_await_grant_auth(request_id, timeout_secs),
-        pubky_runtime_error,
-    )
-    .await
+    // Unlike other calls, a dropped await stops its task, so it never collects
+    // a result its caller is gone for; the next await gets it instead.
+    struct AbortOnDrop(tokio::task::AbortHandle);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let task = ensure_runtime().spawn(crate::modules::pubky::pubky_await_grant_auth(
+        request_id,
+        timeout_secs,
+    ));
+    let _abort = AbortOnDrop(task.abort_handle());
+    task.await
+        .unwrap_or_else(|e| Err(pubky_runtime_error(format!("Runtime error: {e}"))))
 }
 
 /// Drop a started grant auth request. Returns whether it was still pending.
