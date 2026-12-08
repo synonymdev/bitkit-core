@@ -90,7 +90,8 @@ pub use modules::activity;
 pub use modules::lnurl;
 pub use modules::onchain;
 pub use modules::paykit_route::{
-    PaykitEndpoint, PaykitRoute, PaykitRouteError, PaykitRouteRequest, ServiceRouteLeg,
+    PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,
+    PaykitRoute, PaykitRouteError, PaykitRouteRequest, ServiceRouteLeg, SkippedPaykitEndpoint,
 };
 pub use modules::scanner::{DecodingError, LnurlPayData, Scanner};
 pub use modules::seedqr::{decode_compact_seed_qr, decode_standard_seed_qr, SeedQrError};
@@ -2993,8 +2994,20 @@ pub async fn pubky_swaps_restore(
     .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
-/// Pick how to pay a Paykit contact: `Direct` when a balance the wallet holds reaches one of the
-/// contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
+/// Split a contact's endpoints into those the Paykit router can pay on `network` and those it
+/// skips, with why: an identifier it doesn't know, an on-chain identifier for another network, or
+/// no value. Both apps use it so neither drops an endpoint silently, and the router applies the
+/// same filter.
+#[uniffi::export]
+pub fn paykit_route_filter_endpoints(
+    endpoints: Vec<PaykitEndpoint>,
+    network: Network,
+) -> PaykitEndpointFilter {
+    modules::paykit_route::filter_endpoints(&endpoints, network.into())
+}
+
+/// Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
+/// the contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
 /// reason. The user never picks the route.
 #[uniffi::export]
 pub fn paykit_route_payment(
