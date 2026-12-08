@@ -1012,6 +1012,7 @@ dependencies = [
  "bitcoin-address-generator",
  "blake3",
  "btleplug",
+ "bytes",
  "chrono",
  "crypto_secretbox",
  "ed25519-dalek 2.2.0",
