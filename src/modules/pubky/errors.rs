@@ -1,4 +1,4 @@
-#[derive(uniffi::Error, thiserror::Error, Debug)]
+#[derive(uniffi::Error, thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum PubkyError {
     #[error("Invalid capabilities: {reason}")]
