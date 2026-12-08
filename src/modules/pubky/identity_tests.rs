@@ -455,6 +455,48 @@ fn directory_listing_keeps_escaped_segments_escaped_once() {
 }
 
 #[test]
+fn identity_record_names_its_homeserver() {
+    use super::grant::record_homeserver;
+    use pubky::pkarr::dns::rdata::SVCB;
+    let user = pubky::Keypair::random();
+    let homeserver = pubky::Keypair::random().public_key().z32();
+    let packet = pubky::pkarr::SignedPacket::builder()
+        .https(
+            "_pubky".try_into().unwrap(),
+            SVCB::new(0, homeserver.as_str().try_into().unwrap()),
+            3600,
+        )
+        .sign(&user)
+        .unwrap();
+    assert_eq!(record_homeserver(&packet), Some(homeserver));
+    let empty = pubky::pkarr::SignedPacket::builder().sign(&user).unwrap();
+    assert_eq!(record_homeserver(&empty), None);
+}
+
+#[test]
+fn signup_record_check_needs_the_networks_answer() {
+    use super::grant::newest_record_for_signup;
+    use pubky::pkarr::errors::ResolveError;
+    let cached = pubky::pkarr::SignedPacket::builder()
+        .sign(&pubky::Keypair::random())
+        .unwrap();
+    assert!(matches!(
+        newest_record_for_signup(Err(ResolveError::NoResponses), Ok(cached.clone())),
+        Err(PubkyError::Transport { .. })
+    ));
+    assert!(
+        newest_record_for_signup(Err(ResolveError::NotFound), Ok(cached))
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        newest_record_for_signup(Err(ResolveError::NotFound), Err(ResolveError::NotFound))
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn relay_urls_match_origin_and_inbox_path() {
     use super::grant_request::is_under_relay;
     let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
