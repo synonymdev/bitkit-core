@@ -210,7 +210,7 @@ pub async fn fetch_pubky_profile_with_revision(
 ///
 /// Only the fields `update` names change. Pass `None` to create the first
 /// profile, or the revision from [`fetch_pubky_profile_with_revision`]; the
-/// write runs under a homeserver lock and fails with
+/// write runs under the homeserver locks of both profile paths and fails with
 /// [`PubkyError::ConcurrentUpdate`] when the stored profile no longer matches.
 /// It goes to Pubky social v1 once pubky.app migrated the identity or it has a
 /// social v1 profile, else to pubky.app (v0); a first profile for an identity
@@ -258,24 +258,35 @@ async fn publish_profile_with(
     }
     let revision = content_revision(&bytes);
     let profile = parse_pubky_profile_json(&bytes)?;
-    // The lock re-checks the revision, so the merge used exactly the stored bytes.
+    // Both profile paths stay locked, pubky.app (v0) first as delete takes
+    // them, so neither the layout nor the stored revision moves under the
+    // write. The revision is re-checked, so the merge used exactly the stored
+    // bytes.
     let expected = expected_revision;
     let session_ref = &session;
-    with_write_lock(&session, path, |lock| async move {
-        // pubky.app may have migrated the identity since the layout was read.
-        if own_social_version(session_ref).await? != layout {
-            return Err(profile_changed());
-        }
-        let stored = read_own(session_ref, path, MAX_PUBKY_PROFILE_BYTES).await?;
-        if stored.as_deref().map(content_revision).as_deref() != expected {
-            return Err(profile_changed());
-        }
-        session_ref
-            .storage()
-            .put_locked(&lock, bytes)
-            .await
-            .map_err(|e| lock_error("write Pubky profile", e))?;
-        Ok(())
+    with_write_lock(&session, PUBKY_PROFILE_PATH, |v0_lock| async move {
+        let v0_lock = &v0_lock;
+        with_write_lock(session_ref, SOCIAL_V1_PROFILE_PATH, |v1_lock| async move {
+            // pubky.app may have migrated the identity since the layout was read.
+            if own_social_version(session_ref).await? != layout {
+                return Err(profile_changed());
+            }
+            let stored = read_own(session_ref, path, MAX_PUBKY_PROFILE_BYTES).await?;
+            if stored.as_deref().map(content_revision).as_deref() != expected {
+                return Err(profile_changed());
+            }
+            let lock = match version {
+                SocialVersion::V1 => &v1_lock,
+                SocialVersion::V0 => v0_lock,
+            };
+            session_ref
+                .storage()
+                .put_locked(lock, bytes)
+                .await
+                .map_err(|e| lock_error("write Pubky profile", e))?;
+            Ok(())
+        })
+        .await
     })
     .await?;
     Ok(PubkyProfileSnapshot {
