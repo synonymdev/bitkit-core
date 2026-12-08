@@ -129,7 +129,10 @@ fn validate(fields: &RegistrationFields<'_>) -> Result<(), WakeError> {
     if !is_valid_push_token(fields.platform, fields.push_token) {
         return Err(WakeError::invalid_input(match fields.platform {
             WakePlatform::Apns => "an apns push token is 64 to 200 lowercase hex characters",
-            WakePlatform::Fcm => "an fcm push token is 100 to 4096 characters of [0-9A-Za-z_:-]",
+            WakePlatform::Fcm => {
+                "an fcm push token is a Firebase Installation ID (11 to 64 characters of \
+                 [0-9A-Za-z_-]) or 100 to 4096 characters of [0-9A-Za-z_:-]"
+            }
         }));
     }
     parse_public_key_hex(fields.encryption_key)?;
@@ -166,7 +169,8 @@ fn is_valid_install_id(s: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-/// APNs: even-length lowercase hex, 64 to 200 characters. FCM:
+/// APNs: even-length lowercase hex, 64 to 200 characters. FCM: a Firebase
+/// Installation ID ([`is_fid`]) or a registration token,
 /// `^[0-9A-Za-z_:-]{100,4096}$`.
 fn is_valid_push_token(platform: WakePlatform, token: &str) -> bool {
     match platform {
@@ -176,12 +180,24 @@ fn is_valid_push_token(platform: WakePlatform, token: &str) -> bool {
             (64..=200).contains(&token.len()) && is_lower_hex(token, token.len() / 2)
         }
         WakePlatform::Fcm => {
-            (100..=4096).contains(&token.len())
-                && token
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
+            is_fid(token)
+                || (100..=4096).contains(&token.len())
+                    && token
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b':' | b'-'))
         }
     }
+}
+
+/// A Firebase Installation ID: 11 to 64 b64url characters. The Firebase SDK
+/// draws 22; an install migrated from the older Instance ID library keeps
+/// its 11-character id. Registration tokens are 100 characters or more, so
+/// the gateway tells the two apart and sends an FID by `message.fid`.
+fn is_fid(token: &str) -> bool {
+    (11..=64).contains(&token.len())
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 /// Exactly `bytes` bytes written as lowercase hex.

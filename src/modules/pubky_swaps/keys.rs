@@ -3,7 +3,7 @@
 //!
 //! The provider sees only public keys and the payment hash. Each key is
 //! HMAC-SHA512(seed, domain || index), truncated to 32 bytes, under its own domain string, so
-//! nothing here can collide with the Boltz module's BIP85 keys or with each other.
+//! nothing here can collide with the seed's other keys, BIP85 ones included, or with each other.
 //!
 //! The index is 32 random bytes, so a restored wallet or a second device on the same seed never
 //! repeats a preimage an earlier claim published. It is not secret: the wallet sends it to the

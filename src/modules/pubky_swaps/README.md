@@ -66,7 +66,7 @@ payloads over this carrier.
 - The wallet's identity towards providers derives from the seed. Each swap's claim key and preimage
   derive from the seed and a random 32-byte index, with HMAC-SHA512 under their own domain strings,
   so a restored wallet or a second device on the same seed never repeats a preimage an earlier
-  claim published. The keys never collide with the Boltz module's keys, and the identity is not the
+  claim published. The keys never collide with the seed's other keys, and the identity is not the
   user's Pubky identity.
 - The index is not secret: the swap request carries it as `owner_ref`, which the provider keeps and
   lists back (`swap-list-v1`).
