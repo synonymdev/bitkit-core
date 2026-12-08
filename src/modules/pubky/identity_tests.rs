@@ -569,6 +569,19 @@ async fn a_locally_expired_grant_still_goes_to_the_homeserver() {
 }
 
 #[test]
+fn homeserver_info_errors_leave_out_its_text() {
+    use super::grant::offers_proof_logout_in;
+    assert!(offers_proof_logout_in(br#"{"features":["grant-proof-logout"]}"#, "info").unwrap());
+    assert!(!offers_proof_logout_in(br#"{"version":"0.16"}"#, "info").unwrap());
+    match offers_proof_logout_in(br#"{"features":"EVIL"}"#, "info") {
+        Err(PubkyError::Identity { reason }) => {
+            assert_eq!(reason, "info: invalid response");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
+}
+
+#[test]
 fn republish_picks_the_newest_identity_record() {
     use super::grant::newest_identity_packet;
     use pubky::pkarr::errors::ResolveError;
