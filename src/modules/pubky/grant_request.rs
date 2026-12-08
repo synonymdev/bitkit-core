@@ -412,9 +412,11 @@ pub async fn pubky_await_grant_auth(
     if *state.borrow() == State::Cancelled {
         return Err(PubkyError::refused("Pubky auth request was cancelled"));
     }
-    let result = lock(&outcome)
-        .clone()
-        .unwrap_or_else(|| Err(PubkyError::refused("Pubky auth request was cancelled")));
+    let result = lock(&outcome).clone().unwrap_or_else(|| {
+        Err(PubkyError::refused(
+            "Pubky auth request was cancelled or ended",
+        ))
+    });
     if result.is_ok() {
         if let Some(request) = requests.get_mut(&request_id) {
             if Arc::ptr_eq(&request.outcome, &outcome) {
