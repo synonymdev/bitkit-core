@@ -39,9 +39,15 @@ pub(super) enum SocialVersion {
 impl SocialVersion {
     /// The version pubky.app's migration flag records, as pubky.app reads it.
     pub(super) fn from_migration_flag(flag: Option<&[u8]>) -> Self {
+        // Only `transform_rev` is read, so serde skips the rest of a large flag
+        // without building it in memory.
+        #[derive(serde::Deserialize)]
+        struct Flag {
+            transform_rev: Option<u64>,
+        }
         let transform_rev = flag
-            .and_then(|bytes| serde_json::from_slice::<JsonValue>(bytes).ok())
-            .and_then(|flag| flag.get("transform_rev").and_then(JsonValue::as_u64));
+            .and_then(|bytes| serde_json::from_slice::<Flag>(bytes).ok())
+            .and_then(|flag| flag.transform_rev);
         if transform_rev.is_some_and(|rev| rev >= SOCIAL_V1_MIN_TRANSFORM_REV) {
             Self::V1
         } else {
