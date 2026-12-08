@@ -4,10 +4,14 @@
 
 mod cap;
 mod claim;
+mod claim_tx;
 mod client;
 mod delegation;
 mod errors;
+mod fees;
 mod keys;
+#[cfg(test)]
+mod regtest;
 mod router;
 mod store;
 mod transport;
@@ -15,7 +19,7 @@ mod types;
 
 pub use client::{
     advance_swap, commit_route, provider_edges, restore_swaps, route_paykit_payment,
-    send_wake_capability,
+    route_paykit_payment_with_change, send_wake_capability,
 };
 pub use errors::PubkySwapError;
 pub(crate) use store::init;
