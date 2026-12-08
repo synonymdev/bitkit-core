@@ -515,14 +515,35 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     default_relay(held).await;
 }
 
-#[test]
-fn a_locally_expired_grant_still_goes_to_the_homeserver() {
+#[tokio::test]
+async fn a_locally_expired_grant_still_goes_to_the_homeserver() {
     use super::grant::{is_inactive_grant, is_locally_expired_grant};
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     use pubky::errors::AuthError;
-    let expired = pubky::Error::Authentication(AuthError::Validation(
-        "stored grant credential has expired".into(),
-    ));
-    assert!(is_locally_expired_grant(&expired));
+    // pubky's own refusal of an expired stored grant, which it gives before
+    // any request, so a reworded message fails here.
+    let user = pubky::Keypair::random();
+    let client = pubky::Keypair::random();
+    let claims = pubky::GrantClaims {
+        iss: user.public_key(),
+        client_id: pubky::ClientId::new("bitkit.to").unwrap(),
+        caps: vec![pubky::Capability::root()],
+        cnf: client.public_key(),
+        jti: pubky::GrantId::generate(),
+        iat: 1,
+        exp: 2,
+    };
+    let secret = format!(
+        "pubky-grant-credential-v1:{}:{}:{}",
+        pubky::Keypair::random().public_key().z32(),
+        URL_SAFE_NO_PAD.encode(client.secret()),
+        claims.sign(&user, pubky::GRANT_JWS_TYP),
+    );
+    let expired = match pubky::Pubky::new().unwrap().restore_session(&secret).await {
+        Err(e) => e,
+        Ok(_) => panic!("an expired grant restored"),
+    };
+    assert!(is_locally_expired_grant(&expired), "{expired}");
     // Only the homeserver's answer counts as a grant already gone.
     assert!(!is_inactive_grant(&expired));
     assert!(is_inactive_grant(&server_error(401, "Grant has expired")));
