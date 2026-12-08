@@ -231,11 +231,6 @@ async fn offers_proof_logout(
     client: &pubky::PubkyHttpClient,
     homeserver: &PublicKey,
 ) -> Result<bool, PubkyError> {
-    #[derive(serde::Deserialize)]
-    struct Info {
-        #[serde(default)]
-        features: Vec<String>,
-    }
     let url = url::Url::parse(&format!("https://{}/info", homeserver.z32()))
         .map_err(|e| PubkyError::identity(format!("homeserver info URL: {e}")))?;
     // pubky's own feature read, which its sign-out uses, keeps to these
@@ -255,8 +250,18 @@ async fn offers_proof_logout(
     let Some(body) = super::resolve::read_response(response, MAX_INFO_BYTES, context).await? else {
         return Ok(false);
     };
+    offers_proof_logout_in(&body, context)
+}
+
+/// Whether a homeserver's `/info` body lists proof logout.
+pub(super) fn offers_proof_logout_in(body: &[u8], context: &str) -> Result<bool, PubkyError> {
+    #[derive(serde::Deserialize)]
+    struct Info {
+        #[serde(default)]
+        features: Vec<String>,
+    }
     // serde's message quotes the homeserver's text, so it stays out of the error.
-    let info: Info = serde_json::from_slice(&body)
+    let info: Info = serde_json::from_slice(body)
         .map_err(|_| PubkyError::identity(format!("{context}: invalid response")))?;
     Ok(info
         .features
