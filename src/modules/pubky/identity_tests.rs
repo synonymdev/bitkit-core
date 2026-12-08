@@ -480,15 +480,18 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
 }
 
 #[test]
-fn locally_expired_grant_counts_as_inactive() {
-    use super::grant::is_inactive_grant;
+fn a_locally_expired_grant_still_goes_to_the_homeserver() {
+    use super::grant::{is_inactive_grant, is_locally_expired_grant};
     use pubky::errors::AuthError;
     let expired = pubky::Error::Authentication(AuthError::Validation(
         "stored grant credential has expired".into(),
     ));
-    assert!(is_inactive_grant(&expired));
+    assert!(is_locally_expired_grant(&expired));
+    // Only the homeserver's answer counts as a grant already gone.
+    assert!(!is_inactive_grant(&expired));
+    assert!(is_inactive_grant(&server_error(401, "Grant has expired")));
     let other = pubky::Error::Authentication(AuthError::Validation("bad grant".into()));
-    assert!(!is_inactive_grant(&other));
+    assert!(!is_locally_expired_grant(&other));
 }
 
 #[test]

@@ -135,8 +135,9 @@ pub async fn pubky_import_grant_session(
 
 /// Revoke the grant behind `session_secret` on its homeserver, as sign-out.
 ///
-/// Succeeds once the grant can no longer be restored, including when it was
-/// already revoked or expired. Fails closed when revocation cannot be confirmed.
+/// Succeeds once the homeserver accepted the sign-out or reports the grant
+/// already revoked or expired, also for a grant this device's clock says has
+/// expired. Fails closed when revocation cannot be confirmed.
 pub async fn pubky_revoke_grant_session(
     session_secret: String,
     client_id: String,
@@ -147,6 +148,11 @@ pub async fn pubky_revoke_grant_session(
     forget_session(&session_secret).await;
     let mut session = match pubky.restore_session(&session_secret).await {
         Ok(session) => session,
+        // pubky refuses to restore a grant past its expiry on this device's
+        // clock, which may run fast: let the homeserver end it.
+        Err(e) if is_locally_expired_grant(&e) => {
+            return revoke_expired_grant(&session_secret, &client_id).await
+        }
         Err(e) if is_inactive_grant(&e) => return Ok(()),
         Err(e) => {
             return Err(retryable_or_identity(
@@ -168,7 +174,8 @@ pub async fn pubky_revoke_grant_session(
             .await
             .map_err(|(e, _)| retryable_or_identity("revoke Pubky grant", e))?;
         match pubky.restore_session(&session_secret).await {
-            Err(e) if is_inactive_grant(&e) => return Ok(()),
+            // The homeserver accepted the sign-out just above.
+            Err(e) if is_inactive_grant(&e) || is_locally_expired_grant(&e) => return Ok(()),
             Err(e) => return Err(retryable_or_identity("confirm Pubky grant revocation", e)),
             Ok(restored) => session = restored,
         }
@@ -176,6 +183,24 @@ pub async fn pubky_revoke_grant_session(
     Err(PubkyError::identity(
         "could not confirm Pubky grant revocation because its bearer kept changing",
     ))
+}
+
+/// Sign out a grant this device's clock says has expired, through pubky's
+/// logout path for expired grants, which needs no bearer. The homeserver must
+/// accept the sign-out or report the grant gone.
+async fn revoke_expired_grant(
+    session_secret: &str,
+    client_id: &ClientId,
+) -> Result<(), PubkyError> {
+    let credential = pubky::GrantCredential::from_shared_secret(session_secret)
+        .map_err(|e| retryable_or_identity("read expired Pubky grant", e))?;
+    let session = PubkySession::from_grant_credential(get_pubky()?.client().clone(), credential);
+    validate_grant_client(&session, client_id).await?;
+    match session.signout().await {
+        Ok(()) => Ok(()),
+        Err((e, _)) if is_inactive_grant(&e) => Ok(()),
+        Err((e, _)) => Err(retryable_or_identity("revoke expired Pubky grant", e)),
+    }
 }
 
 /// Approve a Pubky grant auth URL with the identity's secret key.
@@ -662,9 +687,7 @@ fn validate_local_key(session: &PubkySession, secret_key_hex: &str) -> Result<()
     Ok(())
 }
 
-/// Whether the grant can no longer be restored: the homeserver reports it
-/// revoked or expired, or pubky refuses a stored grant past its expiry before
-/// asking the homeserver (pubky 0.16.2 `GrantCredential::restore_material`).
+/// Whether the homeserver reports the grant revoked or expired.
 pub(super) fn is_inactive_grant(err: &pubky::Error) -> bool {
     match err {
         pubky::Error::Request(pubky::errors::RequestError::Server { status, message }) => {
@@ -676,11 +699,19 @@ pub(super) fn is_inactive_grant(err: &pubky::Error) -> bool {
                         | "Invalid grant: grant has expired"
                 )
         }
-        pubky::Error::Authentication(pubky::errors::AuthError::Validation(message)) => {
-            message == "stored grant credential has expired"
-        }
         _ => false,
     }
+}
+
+/// Whether pubky refused a stored grant past its expiry on this device's
+/// clock, before asking the homeserver (pubky 0.16.2
+/// `GrantCredential::restore_material`).
+pub(super) fn is_locally_expired_grant(err: &pubky::Error) -> bool {
+    matches!(
+        err,
+        pubky::Error::Authentication(pubky::errors::AuthError::Validation(message))
+            if message == "stored grant credential has expired"
+    )
 }
 
 /// Whether the homeserver refused the signup code as missing, malformed,
