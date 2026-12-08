@@ -29,8 +29,9 @@ const MAX_AWAIT_SECS: u64 = 600;
 const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(3600);
 /// How often the background wait checks whether the relay delivered.
 const DELIVERY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
-/// How long a failed request keeps its error for a late await before it ends.
-const FAILED_REQUEST_GRACE: Duration = Duration::from_secs(MAX_AWAIT_SECS);
+/// How long a finished request keeps its result for later awaits before it
+/// ends and drops its secrets.
+const RESULT_KEPT_FOR: Duration = Duration::from_secs(MAX_AWAIT_SECS);
 
 static REQUESTS: Lazy<TokioMutex<HashMap<String, Request>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
@@ -47,14 +48,18 @@ enum State {
 
 /// A started request. A task waits for its approval from the start, whether
 /// or not anyone awaits it, so no approval is lost to an await's timeout or a
-/// dropped caller. The task, awaits and cancel settle a request only while
-/// holding [`REQUESTS`], and only while it is still the entry under its id.
+/// dropped caller. Awaits read the result without taking it, so an await whose
+/// caller is gone takes nothing from the next one. The task, awaits and cancel
+/// settle a request only while holding [`REQUESTS`], and only while it is
+/// still the entry under its id.
 struct Request {
     /// What the caller got back, returned again when the same request starts again.
     info: PubkyGrantAuthRequest,
     capabilities: pubky::Capabilities,
     state: Arc<watch::Sender<State>>,
     outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
+    /// Whether an await returned the session; the app then signs it out.
+    collected: bool,
 }
 
 fn is_entry(
@@ -110,13 +115,14 @@ impl fmt::Debug for PubkyGrantAuthRequest {
 /// Start a grant auth request for `capabilities` under `client_id`.
 ///
 /// The request waits for the signer's approval from here on, in the
-/// background for up to an hour, and keeps what it receives until [`pubky_await_grant_auth`]
-/// collects it or [`pubky_cancel_grant_auth`] ends it. Pass the
-/// `client_secret_key` and `auth_secret` of an earlier request to start that
-/// same request again, for example after the app restarted while the signer
-/// was open; leave both `None` for a new one. While that request is still open
-/// in this process, it is returned as is, with its `request_id`; a request
-/// whose wait failed has ended, so it starts over.
+/// background for up to an hour, then keeps its result for ten minutes, for
+/// every [`pubky_await_grant_auth`] in that time, unless
+/// [`pubky_cancel_grant_auth`] ends it. Pass the `client_secret_key` and
+/// `auth_secret` of an earlier request to start that same request again, for
+/// example after the app restarted while the signer was open; leave both
+/// `None` for a new one. While that request is still known in this process, it
+/// is returned as is, with its `request_id`, unless its relay failed
+/// ([`PubkyError::Transport`]): then it starts over.
 pub async fn pubky_start_grant_auth(
     capabilities: String,
     client_id: String,
@@ -164,9 +170,13 @@ pub async fn pubky_start_grant_auth(
                 "another open Pubky auth request uses this auth_secret",
             ));
         }
-        // A request whose wait failed starts over below.
-        let failed = matches!(*lock(&open.outcome), Some(Err(_)));
-        if !failed {
+        // Only a request whose relay failed starts over below; any other
+        // result stays for the next await, an AuthFailed included.
+        let relay_failed = matches!(
+            *lock(&open.outcome),
+            Some(Err(PubkyError::Transport { .. }))
+        );
+        if !relay_failed {
             return Ok(open.info.clone());
         }
         let id = open.info.request_id.clone();
@@ -211,7 +221,6 @@ pub async fn pubky_start_grant_auth(
     );
     tokio::spawn(async move {
         let result = complete(flow, &cid, &requested, relay.as_ref(), &task_state).await;
-        let failed = result.is_err();
         let unclaimed = {
             let requests = REQUESTS.lock().await;
             if is_entry(&requests, &id, &slot) {
@@ -229,14 +238,23 @@ pub async fn pubky_start_grant_auth(
             }
             return;
         }
-        // A failed request keeps its error for a late await, then ends, so it
-        // keeps no secrets; starting it again meanwhile starts it over.
-        if failed {
-            tokio::time::sleep(FAILED_REQUEST_GRACE).await;
+        // The result stays for later awaits, then the request ends and keeps
+        // no secrets. A session nobody collected leaves no live session behind.
+        tokio::time::sleep(RESULT_KEPT_FOR).await;
+        let uncollected = {
             let mut requests = REQUESTS.lock().await;
-            if is_entry(&requests, &id, &slot) {
-                requests.remove(&id);
+            if !is_entry(&requests, &id, &slot) {
+                return;
             }
+            let request = requests.remove(&id).expect("checked above");
+            let taken = lock(&request.outcome).take();
+            match taken {
+                Some(Ok(session)) if !request.collected => Some(session),
+                _ => None,
+            }
+        };
+        if let Some(session) = uncollected {
+            forget_session(&session.session_secret).await;
         }
     });
     requests.insert(
@@ -246,6 +264,7 @@ pub async fn pubky_start_grant_auth(
             capabilities: caps,
             state,
             outcome,
+            collected: false,
         },
     );
     Ok(request)
@@ -318,18 +337,19 @@ async fn complete(
 /// request, and return its grant session, which later calls use by its secret.
 ///
 /// The request keeps waiting in the background between awaits, so an await
-/// that timed out or was dropped loses nothing. On [`PubkyError::Transport`]
+/// that timed out or was dropped loses nothing, and its result stays for ten
+/// minutes: every await in that time returns it. On [`PubkyError::Transport`]
 /// (the wait timed out, or the relay or the homeserver failed), start the
 /// request again with the same `client_secret_key` and `auth_secret` and await
-/// the `request_id` that returns: the open request while it still waits, or
-/// the request started over once its wait failed. An HTTP error answer is
-/// [`PubkyError::Transport`] whether the relay or the homeserver gave it, so it
-/// can come after the approval was received, which the relay then no longer
-/// holds: bound those restarts (see [`PubkyGrantAuthRequest`]).
-/// [`PubkyError::AuthFailed`] means a received approval could not be
-/// completed: start a new request, which the signer approves again. Every
-/// result other than a timeout ends the request; after
-/// [`pubky_cancel_grant_auth`] no await returns its result.
+/// the `request_id` that returns: the open request while it still waits or
+/// holds another result, or the request started over once its relay failed.
+/// Any HTTP error answer is [`PubkyError::Transport`], since a relay's and a
+/// homeserver's look alike, so it can come after the approval was received,
+/// which the relay then no longer holds: bound those restarts (see
+/// [`PubkyGrantAuthRequest`]). [`PubkyError::AuthFailed`] means a received
+/// approval could not be completed: start a new request, which the signer
+/// approves again. After [`pubky_cancel_grant_auth`] no await returns the
+/// request's result.
 pub async fn pubky_await_grant_auth(
     request_id: String,
     timeout_secs: u64,
@@ -362,26 +382,20 @@ pub async fn pubky_await_grant_auth(
         Ok(_) => return Err(PubkyError::refused("Pubky auth request was cancelled")),
     }
     let mut requests = REQUESTS.lock().await;
-    let ours = is_entry(&requests, &request_id, &outcome);
-    let mut stored = lock(&outcome);
-    match stored.take() {
-        Some(Ok(session)) if ours => {
-            requests.remove(&request_id);
-            Ok(session)
-        }
-        Some(Err(e)) => {
-            if ours {
-                requests.remove(&request_id);
+    if *state.borrow() == State::Cancelled {
+        return Err(PubkyError::refused("Pubky auth request was cancelled"));
+    }
+    let result = lock(&outcome)
+        .clone()
+        .unwrap_or_else(|| Err(PubkyError::refused("Pubky auth request was cancelled")));
+    if result.is_ok() {
+        if let Some(request) = requests.get_mut(&request_id) {
+            if Arc::ptr_eq(&request.outcome, &outcome) {
+                request.collected = true;
             }
-            Err(e)
-        }
-        other => {
-            *stored = other;
-            Err(PubkyError::refused(
-                "Pubky auth request was cancelled or collected by another await",
-            ))
         }
     }
+    result
 }
 
 /// Whether `err` may have come from polling the relay, so the approval may
@@ -420,7 +434,8 @@ pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
 
 /// End a started request, including one an await is waiting on (that await
 /// returns [`PubkyError::Refused`]) and one whose approval arrived but was not
-/// collected. Returns whether it was still open.
+/// collected. Returns whether the request was still known: waiting, or
+/// keeping its result for later awaits.
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
     let taken = {
         let mut requests = REQUESTS.lock().await;
@@ -429,7 +444,12 @@ pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
         };
         request.state.send_replace(State::Cancelled);
         let taken = lock(&request.outcome).take();
-        taken
+        // A collected session belongs to the app, which signs it out itself.
+        if request.collected {
+            None
+        } else {
+            taken
+        }
     };
     // An approval nobody collected leaves no live session behind; one still
     // completing is forgotten by its task.

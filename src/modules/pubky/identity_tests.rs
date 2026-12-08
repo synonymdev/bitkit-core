@@ -346,9 +346,14 @@ async fn grant_request_starts_over_after_its_relay_failed() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     };
     assert_eq!(again.auth_url, first.auth_url);
-    let result = pubky_await_grant_auth(again.request_id.clone(), 30).await;
-    assert!(matches!(result, Err(PubkyError::Transport { .. })));
-    assert!(!pubky_cancel_grant_auth(again.request_id).await);
+    // Every await returns the kept result, until the request is cancelled.
+    for _ in 0..2 {
+        let result = pubky_await_grant_auth(again.request_id.clone(), 30).await;
+        assert!(matches!(result, Err(PubkyError::Transport { .. })));
+    }
+    assert!(pubky_cancel_grant_auth(again.request_id.clone()).await);
+    let result = pubky_await_grant_auth(again.request_id, 5).await;
+    assert!(matches!(result, Err(PubkyError::InvalidInput { .. })));
     default_relay(relay).await;
 }
 
@@ -440,7 +445,7 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     // A timed-out or dropped await leaves the request open for the next one.
     let timed_out = pubky_await_grant_auth(request.request_id.clone(), 1).await;
     assert!(matches!(timed_out, Err(PubkyError::Transport { .. })));
-    // Through the exported call, whose task stops when its caller is dropped.
+    // Through the exported call, whose task runs on after its caller is gone.
     let dropped = tokio::spawn(crate::pubky_await_grant_auth(
         request.request_id.clone(),
         60,
