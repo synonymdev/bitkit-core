@@ -14,7 +14,7 @@ use rand::RngCore;
 use tokio::sync::{watch, Mutex as TokioMutex};
 use zeroize::Zeroizing;
 
-use super::client::{auth_relay_url, forget_session, get_pubky};
+use super::client::{auth_relay_url, forget_session, get_pubky, request_timeout};
 use super::errors::{describe, retryable_or_identity, PubkyError};
 use super::grant::{
     grant_result, parse_client_id, parse_grant_capabilities, same_permissions,
@@ -219,8 +219,17 @@ pub async fn pubky_start_grant_auth(
         request_id.clone(),
         caps.clone(),
     );
+    let ack_grace = 3 * request_timeout()?;
     tokio::spawn(async move {
-        let result = complete(flow, &cid, &requested, relay.as_ref(), &task_state).await;
+        let result = complete(
+            flow,
+            &cid,
+            &requested,
+            relay.as_ref(),
+            &task_state,
+            ack_grace,
+        )
+        .await;
         let unclaimed = {
             let requests = REQUESTS.lock().await;
             if is_entry(&requests, &id, &slot) {
@@ -278,8 +287,16 @@ async fn complete(
     capabilities: &pubky::Capabilities,
     relay: Option<&url::Url>,
     state: &watch::Sender<State>,
+    ack_grace: Duration,
 ) -> Outcome {
-    let deadline = tokio::time::Instant::now() + MAX_REQUEST_LIFETIME;
+    // An approval the relay hands out within the hour reaches this wait within
+    // two request timeouts (reading the poll's answer, then acknowledging it,
+    // after which the relay no longer holds it), so the wait runs `ack_grace`,
+    // three request timeouts, past the hour.
+    let deadline = tokio::time::Instant::now() + MAX_REQUEST_LIFETIME + ack_grace;
+    // Subscribed before the first check, so no cancel slips between the check
+    // and the wait.
+    let mut changes = state.subscribe();
     // `try_poll_once` completes a delivered approval without a deadline, so
     // the lifetime only ends a request the relay never delivered to.
     let session = loop {
@@ -292,15 +309,14 @@ async fn complete(
             }
             // A cancel stops the wait only before delivery, so a received
             // approval is always completed and then forgotten.
-            Ok(None) if *state.borrow() == State::Cancelled => {
+            Ok(None) if *changes.borrow_and_update() == State::Cancelled => {
                 return Err(PubkyError::refused("Pubky auth request was cancelled"))
             }
             // A cancel wakes the wait at once, so the relay poll stops soon.
             Ok(None) => {
-                let mut changed = state.subscribe();
                 tokio::select! {
                     () = tokio::time::sleep(DELIVERY_CHECK_INTERVAL) => {}
-                    _ = changed.changed() => {}
+                    _ = changes.changed() => {}
                 }
             }
             Err(e) if is_relay_failure(&e, relay) => {
