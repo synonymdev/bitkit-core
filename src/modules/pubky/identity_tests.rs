@@ -136,6 +136,23 @@ fn migration_flag_picks_social_version() {
         SocialVersion::from_migration_flag(Some(br#"{"transform_rev":3}"#)),
         SocialVersion::V1
     );
+    // Other fields are skipped; a missing, null or non-integer revision is v0.
+    assert_eq!(
+        SocialVersion::from_migration_flag(Some(br#"{"paths":["/a","/b"],"transform_rev":4}"#)),
+        SocialVersion::V1
+    );
+    for flag in [
+        &br#"{"paths":[]}"#[..],
+        br#"{"transform_rev":null}"#,
+        br#"{"transform_rev":"3"}"#,
+        br#"{"transform_rev":-3}"#,
+        b"not json",
+    ] {
+        assert_eq!(
+            SocialVersion::from_migration_flag(Some(flag)),
+            SocialVersion::V0
+        );
+    }
 }
 
 #[test]
