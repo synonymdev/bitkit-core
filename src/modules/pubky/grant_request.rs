@@ -58,6 +58,8 @@ struct Request {
     capabilities: pubky::Capabilities,
     state: Arc<watch::Sender<State>>,
     outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
+    /// Whether an await returned the session; the app then signs it out.
+    collected: bool,
 }
 
 fn is_entry(
@@ -248,11 +250,9 @@ pub async fn pubky_start_grant_auth(
             return;
         }
         // The result stays for later awaits, then the request ends and keeps
-        // no secrets. The session leaves the cache even when an await returned
-        // it, as that await's caller may be gone; an app that holds it
-        // restores it on its next call.
+        // no secrets. A session nobody collected leaves no live session behind.
         tokio::time::sleep(RESULT_KEPT_FOR).await;
-        let ended = {
+        let uncollected = {
             let mut requests = REQUESTS.lock().await;
             if !is_entry(&requests, &id, &slot) {
                 return;
@@ -261,9 +261,12 @@ pub async fn pubky_start_grant_auth(
                 return;
             };
             let taken = lock(&request.outcome).take();
-            taken
+            match taken {
+                Some(Ok(session)) if !request.collected => Some(session),
+                _ => None,
+            }
         };
-        if let Some(Ok(session)) = ended {
+        if let Some(session) = uncollected {
             forget_session(&session.session_secret).await;
         }
     });
@@ -274,6 +277,7 @@ pub async fn pubky_start_grant_auth(
             capabilities: caps,
             state,
             outcome,
+            collected: false,
         },
     );
     Ok(request)
@@ -404,9 +408,7 @@ pub async fn pubky_await_grant_auth(
         Ok(Ok(State::Done)) => {}
         Ok(_) => return Err(PubkyError::refused("Pubky auth request was cancelled")),
     }
-    // Under the requests lock, so a cancel cannot slip between the check and
-    // the read.
-    let _requests = REQUESTS.lock().await;
+    let mut requests = REQUESTS.lock().await;
     if *state.borrow() == State::Cancelled {
         return Err(PubkyError::refused("Pubky auth request was cancelled"));
     }
@@ -415,6 +417,13 @@ pub async fn pubky_await_grant_auth(
             "Pubky auth request was cancelled or ended",
         ))
     });
+    if result.is_ok() {
+        if let Some(request) = requests.get_mut(&request_id) {
+            if Arc::ptr_eq(&request.outcome, &outcome) {
+                request.collected = true;
+            }
+        }
+    }
     result
 }
 
@@ -454,8 +463,8 @@ pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
 
 /// End a started request, including one an await is waiting on (that await
 /// returns [`PubkyError::Refused`]) and one keeping its result for later
-/// awaits, whose session then leaves the cache. Returns whether the request
-/// was still known.
+/// awaits, whose session then leaves the cache even when an await returned it.
+/// Returns whether the request was still known.
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
     let taken = {
         let mut requests = REQUESTS.lock().await;
