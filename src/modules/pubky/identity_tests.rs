@@ -221,9 +221,46 @@ async fn grant_auth_url_carries_client_id_and_canonical_caps() {
 /// relay one of them swaps for a local one.
 static CLIENT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Point the shared client at a local relay until the returned task is
+/// aborted. With `reply`, the relay answers every request with it; without,
+/// it accepts requests and never answers.
+async fn local_relay(reply: Option<&'static str>) -> tokio::task::JoinHandle<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_url = format!("http://{}/inbox/", relay.local_addr().unwrap());
+    let task = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut stream, _)) = relay.accept().await {
+            match reply {
+                Some(reply) => {
+                    let mut request = [0u8; 4096];
+                    let _ = stream.read(&mut request).await;
+                    let _ = stream.write_all(reply.as_bytes()).await;
+                }
+                None => open.push(stream),
+            }
+        }
+    });
+    pubky_configure_client(PubkyClientConfig {
+        auth_relay_url: Some(relay_url),
+        ..PubkyClientConfig::default()
+    })
+    .await
+    .unwrap();
+    task
+}
+
+async fn default_relay(relay: tokio::task::JoinHandle<()>) {
+    relay.abort();
+    pubky_configure_client(PubkyClientConfig::default())
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 async fn grant_auth_request_restarts_as_the_same_request() {
     let _client = CLIENT_CONFIG.lock().await;
+    let relay = local_relay(None).await;
     let caps = "/pub/paykit.app/:rw".to_string();
     let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
         .await
@@ -274,6 +311,51 @@ async fn grant_auth_request_restarts_as_the_same_request() {
             .await
             .is_err()
     );
+    default_relay(relay).await;
+}
+
+#[tokio::test]
+async fn grant_request_starts_over_after_its_relay_failed() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let relay = local_relay(Some(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    ))
+    .await;
+    let caps = "/pub/paykit.app/:rw".to_string();
+    let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
+        .await
+        .unwrap();
+    let failed = pubky_start_grant_auth(
+        caps.clone(),
+        "bitkit.to".into(),
+        Some(first.client_secret_key.clone()),
+        Some(first.auth_secret.clone()),
+    );
+    // Give the background wait time to fail against the relay first.
+    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    let again = failed.await.unwrap();
+    assert_ne!(again.request_id, first.request_id);
+    assert_eq!(again.auth_url, first.auth_url);
+    let result = pubky_await_grant_auth(again.request_id.clone(), 30).await;
+    assert!(matches!(result, Err(PubkyError::Transport { .. })));
+    assert!(!pubky_cancel_grant_auth(again.request_id).await);
+    default_relay(relay).await;
+}
+
+#[test]
+fn only_a_session_rejection_repeats_a_session_call() {
+    use super::client::may_be_dead_session;
+    use super::session::session_error;
+    let write = |reason| PubkyError::WriteFailed { reason };
+    for status in [401, 403] {
+        let err = session_error(server_error(status, ""), write);
+        assert!(matches!(err, PubkyError::Identity { .. }));
+        assert!(may_be_dead_session(&err));
+    }
+    let err = session_error(server_error(500, ""), write);
+    assert!(matches!(err, PubkyError::WriteFailed { .. }));
+    assert!(!may_be_dead_session(&err));
+    assert!(!may_be_dead_session(&PubkyError::transport("lost")));
 }
 
 #[tokio::test]
@@ -301,20 +383,7 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     let _client = CLIENT_CONFIG.lock().await;
     // A relay that accepts the poll and never answers keeps the await waiting
     // until the cancel, with no network.
-    let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let relay_url = format!("http://{}/inbox/", relay.local_addr().unwrap());
-    let held = tokio::spawn(async move {
-        let mut open = Vec::new();
-        while let Ok((stream, _)) = relay.accept().await {
-            open.push(stream);
-        }
-    });
-    pubky_configure_client(PubkyClientConfig {
-        auth_relay_url: Some(relay_url),
-        ..PubkyClientConfig::default()
-    })
-    .await
-    .unwrap();
+    let held = local_relay(None).await;
 
     assert!(pubky_await_grant_auth("unknown".into(), 5).await.is_err());
     assert!(!pubky_cancel_grant_auth("unknown".into()).await);
@@ -374,10 +443,7 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     assert!(matches!(result, Err(PubkyError::Refused { .. })));
     assert!(!pubky_cancel_grant_auth(request.request_id).await);
 
-    held.abort();
-    pubky_configure_client(PubkyClientConfig::default())
-        .await
-        .unwrap();
+    default_relay(held).await;
 }
 
 #[test]
