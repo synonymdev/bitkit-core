@@ -65,6 +65,8 @@ pub async fn pubky_session_put(
     path: String,
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
+    // Shared, so a retry after a replaced bearer sends it again without a copy.
+    let content = bytes::Bytes::from(content);
     let (path, content) = (&path, &content);
     with_session(&session_secret, |session| async move {
         session
@@ -72,9 +74,7 @@ pub async fn pubky_session_put(
             .put(path.as_str(), content.clone())
             .await
             .map(|_| ())
-            .map_err(|e| PubkyError::WriteFailed {
-                reason: e.to_string(),
-            })
+            .map_err(|e| session_error(e, |reason| PubkyError::WriteFailed { reason }))
     })
     .await
 }
@@ -90,8 +90,10 @@ pub async fn pubky_session_delete(session_secret: String, path: String) -> Resul
             .delete(path.as_str())
             .await
             .map(|_| ())
-            .map_err(|e| PubkyError::WriteFailed {
-                reason: format!("delete failed: {e}"),
+            .map_err(|e| {
+                session_error(e, |reason| PubkyError::WriteFailed {
+                    reason: format!("delete failed: {reason}"),
+                })
             })
     })
     .await
@@ -142,10 +144,22 @@ pub async fn pubky_session_list(
             })?
             .send()
             .await
-            .map_err(|e| PubkyError::FetchFailed {
-                reason: e.to_string(),
-            })?;
+            .map_err(|e| session_error(e, |reason| PubkyError::FetchFailed { reason }))?;
         Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
     })
     .await
+}
+
+/// [`PubkyError::Identity`] when the homeserver rejected the session (401,
+/// 403), else `other` with the error's message.
+///
+/// Only a rejection lets [`with_session`] restore the session and repeat the
+/// call: another failure may come after the homeserver applied a write.
+fn session_error(err: pubky::Error, other: impl FnOnce(String) -> PubkyError) -> PubkyError {
+    match super::errors::server_status(&err) {
+        Some(401 | 403) => {
+            PubkyError::identity(super::errors::describe("Pubky session rejected", &err))
+        }
+        _ => other(err.to_string()),
+    }
 }

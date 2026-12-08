@@ -366,6 +366,7 @@ pub async fn upload_pubky_app_avatar(
             "Pubky app avatar must be 1 to {MAX_PUBKY_APP_AVATAR_BYTES} bytes"
         )));
     }
+    let bytes = bytes::Bytes::from(bytes);
     with_session(&session_secret, |session| {
         upload_avatar_with(session, &bytes, content_type)
     })
@@ -374,7 +375,7 @@ pub async fn upload_pubky_app_avatar(
 
 async fn upload_avatar_with(
     session: PubkySession,
-    bytes: &[u8],
+    bytes: &bytes::Bytes,
     content_type: &'static str,
 ) -> Result<String, PubkyError> {
     let owner = session.info().public_key().clone();
@@ -395,7 +396,7 @@ async fn upload_avatar_with(
             social_v1_file_name(bytes, content_type)
         );
         storage
-            .put(path.as_str(), bytes.to_vec())
+            .put(path.as_str(), bytes.clone())
             .await
             .map_err(|e| put_error("upload Pubky social v1 avatar", e))?;
         return Ok(resource_uri(&owner, &path));
@@ -404,7 +405,7 @@ async fn upload_avatar_with(
     let size = bytes.len();
     let blob_path = format!("{PUBKY_APP_BLOB_PATH_PREFIX}{}", pubky_app_blob_id(bytes));
     storage
-        .put(blob_path.as_str(), bytes.to_vec())
+        .put(blob_path.as_str(), bytes.clone())
         .await
         .map_err(|e| put_error("upload Pubky app avatar blob", e))?;
     let created_at = chrono::Utc::now().timestamp_micros();

@@ -50,6 +50,7 @@ pubky = "=0.16.2"
 # Only for the response type pubky 0.16 returns.
 reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
 blake3 = "1"
+bytes = "1"
 base32 = "0.5"
 crypto_secretbox = "0.1"
 percent-encoding = "2"
