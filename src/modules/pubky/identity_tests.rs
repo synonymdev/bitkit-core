@@ -354,6 +354,8 @@ async fn grant_request_starts_over_after_its_relay_failed() {
 
 #[tokio::test]
 async fn failed_restores_and_sign_outs_leave_no_session_slot() {
+    // Configuring the client clears every slot.
+    let _client = CLIENT_CONFIG.lock().await;
     use super::client::{forget_session, has_session_slot, session_slot};
     let secret = "not-a-session-secret-slot-test";
     assert!(pubky_session_put(secret.into(), "/pub/x".into(), vec![1])
@@ -438,7 +440,11 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
     // A timed-out or dropped await leaves the request open for the next one.
     let timed_out = pubky_await_grant_auth(request.request_id.clone(), 1).await;
     assert!(matches!(timed_out, Err(PubkyError::Transport { .. })));
-    let dropped = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));
+    // Through the exported call, whose task stops when its caller is dropped.
+    let dropped = tokio::spawn(crate::pubky_await_grant_auth(
+        request.request_id.clone(),
+        60,
+    ));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     dropped.abort();
     let waiting = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));

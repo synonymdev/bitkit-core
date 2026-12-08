@@ -276,7 +276,14 @@ async fn complete(
             Ok(None) if *state.borrow() == State::Cancelled => {
                 return Err(PubkyError::refused("Pubky auth request was cancelled"))
             }
-            Ok(None) => tokio::time::sleep(DELIVERY_CHECK_INTERVAL).await,
+            // A cancel wakes the wait at once, so the relay poll stops soon.
+            Ok(None) => {
+                let mut changed = state.subscribe();
+                tokio::select! {
+                    () = tokio::time::sleep(DELIVERY_CHECK_INTERVAL) => {}
+                    _ = changed.changed() => {}
+                }
+            }
             Err(e) if is_relay_failure(&e, relay) => {
                 return Err(match super::errors::server_status(&e) {
                     Some(_) => PubkyError::transport(describe(
