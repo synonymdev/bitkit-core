@@ -210,7 +210,13 @@ fn parse_hdkey(decoder: &mut Decoder<'_>) -> Result<HdKey, UrError> {
                         1 if decoder.u32().map_err(invalid)? != 0 => {
                             return Err(reject("not a bitcoin key"))
                         }
-                        2 => testnet = Some(decoder.u32().map_err(invalid)? == 1),
+                        2 => {
+                            testnet = match decoder.u32().map_err(invalid)? {
+                                0 => Some(false),
+                                1 => Some(true),
+                                _ => return Err(reject("unknown network")),
+                            }
+                        }
                         1 => {}
                         _ => decoder.skip().map_err(invalid)?,
                     }
@@ -348,6 +354,43 @@ mod tests {
     fn rejects_trailing_data() {
         let mut cbor = hex(MAINNET);
         cbor.push(0);
+        assert!(jade_parse_account_export(cbor).is_err());
+    }
+
+    #[test]
+    fn accepts_the_standard_crypto_output_tag() {
+        let cbor = hex(&MAINNET.replace("0281d90194", "0281d90134d90194"));
+        let export = jade_parse_account_export(cbor).unwrap();
+        assert_eq!(export.accounts[0].variant, JadeAddressVariant::Wpkh);
+    }
+
+    #[test]
+    fn rejects_a_script_type_its_path_does_not_match() {
+        // Tagged legacy (403) over the native segwit path m/84'.
+        assert!(
+            jade_parse_account_export(hex(&MAINNET.replace("d90194d9012f", "d90193d9012f")))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_a_network_its_coin_type_does_not_match() {
+        // Coin info says mainnet over the testnet path m/84'/1'.
+        assert!(
+            jade_parse_account_export(hex(&TESTNET.replace("a201000201", "a201000200"))).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_an_unknown_network() {
+        assert!(
+            jade_parse_account_export(hex(&TESTNET.replace("a201000201", "a201000202"))).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_a_key_origin_from_another_wallet() {
+        let cbor = hex(&MAINNET.replace("f5021ae3ebcc7903", "f5021a0000000103"));
         assert!(jade_parse_account_export(cbor).is_err());
     }
 

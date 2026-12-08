@@ -21,6 +21,9 @@ const JADE_PIN: &str = "jade-pin";
 /// stays a small QR the Jade's camera reads easily.
 const MAX_FRAGMENT_LENGTH: usize = 50;
 
+/// Upper bound on the whole PIN server call, DNS lookup included.
+const HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// The one method the device may name in `on-reply`.
 const EXPECTED_ON_REPLY: &str = "pin";
 
@@ -68,13 +71,23 @@ pub async fn qr_pin_reply(
         .ok_or_else(|| JadeError::PinServerError {
             error_details: "the QR does not name a Blockstream PIN server".to_string(),
         })?;
-    let method = field(params, "method")
+    // The PIN server takes POST only; a GET would drop the body.
+    if field(params, "method")
         .and_then(Value::as_text)
-        .unwrap_or("POST");
+        .is_some_and(|method| method != "POST")
+    {
+        return Err(protocol(
+            "the Jade asked for a method other than POST".to_string(),
+        ));
+    }
     let data = field(params, "data").ok_or_else(|| protocol("no request data".to_string()))?;
     let body = cbor_to_json(data)?.to_string();
 
-    let response = http.request(url, method, Some(body)).await?;
+    let response = tokio::time::timeout(HTTP_TIMEOUT, http.request(url, "POST", Some(body)))
+        .await
+        .map_err(|_| JadeError::PinServerError {
+            error_details: "the PIN server did not answer in time".to_string(),
+        })??;
     let response: serde_json::Value =
         serde_json::from_slice(&response).map_err(|error| JadeError::PinServerError {
             error_details: format!("the PIN server returned invalid json: {error}"),
@@ -103,6 +116,8 @@ pub async fn qr_pin_reply(
 fn is_blockstream_pinserver(url: &str) -> bool {
     url::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https"
+            && url.username().is_empty()
+            && url.password().is_none()
             && url.port().is_none_or(|port| port == 443)
             && url.host_str().is_some_and(|host| {
                 PINSERVER_HOSTS
@@ -251,6 +266,53 @@ mod tests {
             );
         }
         assert!(server.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn refuses_credentials_and_other_http_methods() {
+        let server = FakePinServer::default();
+        let error = qr_pin_reply(
+            &request(&["https://user:pw@j8d.io/get_pin"], "pin"),
+            &server,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, JadeError::PinServerError { .. }));
+
+        let mut get = request(&["https://j8d.io/get_pin"], "pin");
+        let at = get.windows(4).position(|w| w == b"POST").unwrap();
+        get.splice(at..at + 4, *b"GETX");
+        let error = qr_pin_reply(&get, &server).await.unwrap_err();
+        assert!(matches!(error, JadeError::ProtocolError { .. }));
+        assert!(server.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn rejects_a_non_object_pin_server_reply() {
+        struct ArrayServer;
+        #[async_trait]
+        impl PinServerHttp for ArrayServer {
+            async fn request(
+                &self,
+                _: &str,
+                _: &str,
+                _: Option<String>,
+            ) -> Result<Vec<u8>, JadeError> {
+                Ok(b"[1]".to_vec())
+            }
+        }
+        let error = qr_pin_reply(&request(&["https://j8d.io/get_pin"], "pin"), &ArrayServer)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, JadeError::PinServerError { .. }));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn never_panics_on_arbitrary_bytes(bytes in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..256)) {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let _ = runtime.block_on(qr_pin_reply(&bytes, &FakePinServer::default()));
+        }
     }
 
     #[tokio::test]

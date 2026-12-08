@@ -35,6 +35,7 @@ fn catalog_lists_supported_models_and_transports() {
             && wallet
                 .transports
                 .contains(&HardwareWalletTransport::Bluetooth)
+            && wallet.transports.contains(&HardwareWalletTransport::Qr)
     }));
     assert!(jades.iter().any(|wallet| wallet.model == "Jade Plus"));
 }
