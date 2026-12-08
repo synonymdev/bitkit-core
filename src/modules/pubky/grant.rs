@@ -255,8 +255,9 @@ async fn offers_proof_logout(
     let Some(body) = super::resolve::read_response(response, MAX_INFO_BYTES, context).await? else {
         return Ok(false);
     };
+    // serde's message quotes the homeserver's text, so it stays out of the error.
     let info: Info = serde_json::from_slice(&body)
-        .map_err(|e| PubkyError::identity(format!("{context}: {e}")))?;
+        .map_err(|_| PubkyError::identity(format!("{context}: invalid response")))?;
     Ok(info
         .features
         .iter()
