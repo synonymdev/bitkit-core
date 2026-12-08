@@ -271,6 +271,10 @@ async fn publish_profile_with(
             if own_social_version(session_ref).await? != layout {
                 return Err(profile_changed());
             }
+            // A first profile went to social v1 because pubky.app had no data.
+            if version != layout && has_pubky_app_data(session_ref).await? {
+                return Err(profile_changed());
+            }
             let stored = read_own(session_ref, path, MAX_PUBKY_PROFILE_BYTES).await?;
             if stored.as_deref().map(content_revision).as_deref() != expected {
                 return Err(profile_changed());
