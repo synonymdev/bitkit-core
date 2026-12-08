@@ -339,6 +339,12 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
             .await
             .is_err());
     }
+    // A timed-out or dropped await leaves the request open for the next one.
+    let timed_out = pubky_await_grant_auth(request.request_id.clone(), 1).await;
+    assert!(matches!(timed_out, Err(PubkyError::Transport { .. })));
+    let dropped = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    dropped.abort();
     let waiting = tokio::spawn(pubky_await_grant_auth(request.request_id.clone(), 60));
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     // While awaited, the same secret with other capabilities is still refused,
@@ -452,6 +458,17 @@ fn directory_listing_keeps_escaped_segments_escaped_once() {
     let url = list_url(&directory, Some("pubky://x/pub/a b"), 10, "list").unwrap();
     assert_eq!(url.path(), format!("/storage/{owner}/pub/my%20files/"));
     assert!(!url.as_str().contains("%2520"));
+}
+
+#[test]
+fn passing_http_errors_leave_a_grant_request_retryable() {
+    use super::grant_request::is_relay_failure;
+    let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
+    for status in [502, 503, 429] {
+        assert!(is_relay_failure(&server_error(status, ""), Some(&relay)));
+    }
+    assert!(!is_relay_failure(&server_error(400, ""), Some(&relay)));
+    assert!(!is_relay_failure(&server_error(401, ""), Some(&relay)));
 }
 
 #[test]
