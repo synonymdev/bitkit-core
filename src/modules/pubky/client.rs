@@ -174,14 +174,48 @@ fn secret_key(secret: &str) -> [u8; 32] {
 ///
 /// Accepts grant secrets and legacy cookie secrets.
 async fn cached_session(session_secret: &str) -> Result<Arc<PubkySession>, PubkyError> {
-    let slot = session_slot(session_secret);
-    let mut cached = slot.lock().await;
-    if let Some(session) = cached.as_ref() {
-        return Ok(session.clone());
+    in_slot(session_secret, |slot| async move {
+        let mut cached = slot.lock().await;
+        if let Some(session) = cached.as_ref() {
+            return Ok(session.clone());
+        }
+        let session = Arc::new(restore(session_secret).await?);
+        *cached = Some(session.clone());
+        Ok(session)
+    })
+    .await
+}
+
+/// Run `op` on the slot for `session_secret`; when it fails, drop the slot
+/// unless it holds a session or another call holds it.
+async fn in_slot<T, F, Fut>(session_secret: &str, op: F) -> Result<T, PubkyError>
+where
+    F: FnOnce(SessionSlot) -> Fut,
+    Fut: Future<Output = Result<T, PubkyError>>,
+{
+    let result = op(session_slot(session_secret)).await;
+    if result.is_err() {
+        prune_slot(session_secret);
     }
-    let session = Arc::new(restore(session_secret).await?);
-    *cached = Some(session.clone());
-    Ok(session)
+    result
+}
+
+#[cfg(test)]
+pub(super) fn has_session_slot(session_secret: &str) -> bool {
+    sessions().contains_key(&secret_key(session_secret))
+}
+
+/// Drop the slot for `session_secret` when it is empty and only the map holds
+/// it. Nobody can take it meanwhile, since that needs the map's lock.
+fn prune_slot(session_secret: &str) {
+    let key = secret_key(session_secret);
+    let mut sessions = sessions();
+    let unused = sessions.get(&key).is_some_and(|slot| {
+        Arc::strong_count(slot) == 1 && slot.try_lock().is_ok_and(|cached| cached.is_none())
+    });
+    if unused {
+        sessions.remove(&key);
+    }
 }
 
 async fn restore(session_secret: &str) -> Result<PubkySession, PubkyError> {
@@ -237,17 +271,19 @@ async fn replace_dead_session(
     session_secret: &str,
     dead: &Arc<PubkySession>,
 ) -> Result<Arc<PubkySession>, PubkyError> {
-    let slot = session_slot(session_secret);
-    let mut cached = slot.lock().await;
-    if let Some(session) = cached.as_ref() {
-        if !Arc::ptr_eq(session, dead) {
-            return Ok(session.clone());
+    in_slot(session_secret, |slot| async move {
+        let mut cached = slot.lock().await;
+        if let Some(session) = cached.as_ref() {
+            if !Arc::ptr_eq(session, dead) {
+                return Ok(session.clone());
+            }
         }
-    }
-    *cached = None;
-    let session = Arc::new(restore(session_secret).await?);
-    *cached = Some(session.clone());
-    Ok(session)
+        *cached = None;
+        let session = Arc::new(restore(session_secret).await?);
+        *cached = Some(session.clone());
+        Ok(session)
+    })
+    .await
 }
 
 /// The live session for `session_secret`, restored when none is cached or the
@@ -259,30 +295,32 @@ pub(crate) async fn live_session_for_import(
     session_secret: &str,
     map_err: impl FnOnce(pubky::Error) -> PubkyError,
 ) -> Result<PubkySession, PubkyError> {
-    let slot = session_slot(session_secret);
-    let mut cached = slot.lock().await;
-    if let Some(session) = cached.clone() {
-        match session.revalidate().await {
-            Ok(Some(_)) => return Ok((*session).clone()),
-            Ok(None) => {}
-            Err(e) if super::errors::is_retryable(&e) => {
-                return Err(PubkyError::transport(describe(
-                    "check the cached Pubky session",
-                    &e,
-                )))
+    in_slot(session_secret, |slot| async move {
+        let mut cached = slot.lock().await;
+        if let Some(session) = cached.clone() {
+            match session.revalidate().await {
+                Ok(Some(_)) => return Ok((*session).clone()),
+                Ok(None) => {}
+                Err(e) if super::errors::is_retryable(&e) => {
+                    return Err(PubkyError::transport(describe(
+                        "check the cached Pubky session",
+                        &e,
+                    )))
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
-    }
-    // Even a failed restore may have replaced the bearer, so the cached session
-    // is dead either way; the next call restores again.
-    *cached = None;
-    let session = get_pubky()?
-        .restore_session(session_secret)
-        .await
-        .map_err(map_err)?;
-    *cached = Some(Arc::new(session.clone()));
-    Ok(session)
+        // Even a failed restore may have replaced the bearer, so the cached session
+        // is dead either way; the next call restores again.
+        *cached = None;
+        let session = get_pubky()?
+            .restore_session(session_secret)
+            .await
+            .map_err(map_err)?;
+        *cached = Some(Arc::new(session.clone()));
+        Ok(session)
+    })
+    .await
 }
 
 /// Keep `session` as the live session for `session_secret`.
@@ -296,4 +334,5 @@ pub(crate) async fn forget_session(session_secret: &str) {
     if let Some(slot) = slot {
         *slot.lock().await = None;
     }
+    prune_slot(session_secret);
 }
