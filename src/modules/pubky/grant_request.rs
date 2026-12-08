@@ -14,7 +14,7 @@ use rand::RngCore;
 use tokio::sync::{watch, Mutex as TokioMutex};
 use zeroize::Zeroizing;
 
-use super::client::{auth_relay_url, get_pubky};
+use super::client::{auth_relay_url, forget_session, get_pubky};
 use super::errors::{describe, retryable_or_identity, PubkyError};
 use super::grant::{
     grant_result, parse_client_id, parse_grant_capabilities, same_permissions,
@@ -23,9 +23,12 @@ use super::grant::{
 use super::keys::keypair_from_hex;
 
 const MAX_AWAIT_SECS: u64 = 600;
-/// How long a request waits for its approval in the background. pubky 0.16
-/// polls the relay without end, so an abandoned request would poll forever.
+/// How long a request waits in the background for the relay to deliver its
+/// approval. pubky 0.16 polls the relay without end, so an abandoned request
+/// would poll forever. An approval delivered in time is always completed.
 const MAX_REQUEST_LIFETIME: Duration = Duration::from_secs(3600);
+/// How often the background wait checks whether the relay delivered.
+const DELIVERY_CHECK_INTERVAL: Duration = Duration::from_millis(250);
 
 static REQUESTS: Lazy<TokioMutex<HashMap<String, Request>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
@@ -46,10 +49,8 @@ struct Request {
     outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
 }
 
-/// Drop `request`, stopping its relay poll; its awaits return
-/// [`PubkyError::Refused`].
-fn end(request: Request) {
-    request.task.abort();
+fn take(outcome: &std::sync::Mutex<Option<Outcome>>) -> Option<Outcome> {
+    outcome.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// A started grant auth request.
@@ -96,8 +97,8 @@ impl fmt::Debug for PubkyGrantAuthRequest {
 /// `client_secret_key` and `auth_secret` of an earlier request to start that
 /// same request again, for example after the app restarted while the signer
 /// was open; leave both `None` for a new one. While that request is still open
-/// in this process, it is returned as is, with its `request_id`, unless its
-/// wait already ended in [`PubkyError::Transport`]; then it starts over.
+/// in this process, it is returned as is, with its `request_id`; a request
+/// whose wait failed has ended, so it starts over.
 pub async fn pubky_start_grant_auth(
     capabilities: String,
     client_id: String,
@@ -133,9 +134,9 @@ pub async fn pubky_start_grant_auth(
     // Starting the same request twice would poll the relay twice, and the
     // poll that loses the approval's only copy would wait in vain.
     let client_key = keypair.public_key().as_bytes().to_vec();
-    if let Some((id, open)) = requests
-        .iter()
-        .find(|(_, r)| r.info.auth_secret.as_slice() == secret.as_slice())
+    if let Some(open) = requests
+        .values()
+        .find(|r| r.info.auth_secret.as_slice() == secret.as_slice())
     {
         let same = open.info.client_key == client_key
             && open.info.client_id == cid.to_string()
@@ -145,16 +146,7 @@ pub async fn pubky_start_grant_auth(
                 "another open Pubky auth request uses this auth_secret",
             ));
         }
-        // A wait that already failed without an approval polls again below.
-        let failed = matches!(
-            *open.outcome.lock().unwrap_or_else(|e| e.into_inner()),
-            Some(Err(PubkyError::Transport { .. }))
-        );
-        if !failed {
-            return Ok(open.info.clone());
-        }
-        let id = id.clone();
-        requests.remove(&id);
+        return Ok(open.info.clone());
     }
 
     let mut builder = PubkyGrantAuthFlow::builder(&caps, AuthFlowKind::signin(), cid.clone())
@@ -189,10 +181,24 @@ pub async fn pubky_start_grant_auth(
     let outcome = Arc::new(std::sync::Mutex::new(None));
     let slot = outcome.clone();
     let requested = caps.clone();
+    let id = request_id.clone();
     let task = tokio::spawn(async move {
         let result = complete(flow, &cid, &requested, relay.as_ref()).await;
+        let failed = result.is_err();
         *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(result);
         let _ = done_tx.send(true);
+        // A failed request ends here, so it keeps no secrets once its wait is
+        // over; its awaits still get the error, and starting it again starts
+        // it over.
+        if failed {
+            let mut requests = REQUESTS.lock().await;
+            if requests
+                .get(&id)
+                .is_some_and(|r| Arc::ptr_eq(&r.outcome, &slot))
+            {
+                requests.remove(&id);
+            }
+        }
     })
     .abort_handle();
     requests.insert(
@@ -216,21 +222,37 @@ async fn complete(
     capabilities: &pubky::Capabilities,
     relay: Option<&url::Url>,
 ) -> Outcome {
-    let approval = tokio::time::timeout(MAX_REQUEST_LIFETIME, flow.await_approval())
-        .await
-        .map_err(|_| PubkyError::transport("Pubky auth request was not approved within an hour"))?;
-    let session = approval.map_err(|e| {
-        if is_relay_failure(&e, relay) {
-            retryable_or_identity("poll the Pubky auth relay", e)
-        } else {
-            PubkyError::AuthFailed {
-                reason: describe(
-                    "complete the received Pubky approval; start a new request",
-                    &e,
-                ),
+    let deadline = tokio::time::Instant::now() + MAX_REQUEST_LIFETIME;
+    // `try_poll_once` completes a delivered approval without a deadline, so
+    // the lifetime only ends a request the relay never delivered to.
+    let session = loop {
+        match flow.try_poll_once().await {
+            Ok(Some(session)) => break session,
+            Ok(None) if tokio::time::Instant::now() >= deadline => {
+                return Err(PubkyError::transport(
+                    "Pubky auth request was not approved within an hour",
+                ))
+            }
+            Ok(None) => tokio::time::sleep(DELIVERY_CHECK_INTERVAL).await,
+            Err(e) if is_relay_failure(&e, relay) => {
+                return Err(match super::errors::server_status(&e) {
+                    Some(_) => PubkyError::transport(describe(
+                        "poll the Pubky auth relay or complete the approval",
+                        &e,
+                    )),
+                    None => retryable_or_identity("poll the Pubky auth relay", e),
+                })
+            }
+            Err(e) => {
+                return Err(PubkyError::AuthFailed {
+                    reason: describe(
+                        "complete the received Pubky approval; start a new request",
+                        &e,
+                    ),
+                })
             }
         }
-    })?;
+    };
     // SECURITY: the signer chose what to grant; take only exactly what was asked.
     let held = session_capabilities(&session);
     if !same_permissions(&held, capabilities) {
@@ -250,11 +272,14 @@ async fn complete(
 /// (the wait timed out, or the relay or the homeserver failed), start the
 /// request again with the same `client_secret_key` and `auth_secret` and await
 /// the `request_id` that returns: the open request while it still waits, or
-/// the request started over once its wait failed. A failure can come after the
-/// approval was received, which the relay then no longer holds, so bound those
-/// restarts (see [`PubkyGrantAuthRequest`]). [`PubkyError::AuthFailed`] means
-/// a received approval could not be completed: start a new request, which the
-/// signer approves again. Every result other than a timeout ends the request.
+/// the request started over once its wait failed. An HTTP error answer is
+/// [`PubkyError::Transport`] whether the relay or the homeserver gave it, so it
+/// can come after the approval was received, which the relay then no longer
+/// holds: bound those restarts (see [`PubkyGrantAuthRequest`]).
+/// [`PubkyError::AuthFailed`] means a received approval could not be
+/// completed: start a new request, which the signer approves again. Every
+/// result other than a timeout ends the request; after
+/// [`pubky_cancel_grant_auth`] no await returns its result.
 pub async fn pubky_await_grant_auth(
     request_id: String,
     timeout_secs: u64,
@@ -280,10 +305,21 @@ pub async fn pubky_await_grant_auth(
         Ok(Err(_)) => return Err(PubkyError::refused("Pubky auth request was cancelled")),
         Ok(Ok(_)) => {}
     }
-    REQUESTS.lock().await.remove(&request_id);
-    let taken = outcome.lock().unwrap_or_else(|e| e.into_inner()).take();
-    taken
-        .ok_or_else(|| PubkyError::invalid("another await already took this Pubky auth request"))?
+    let removed = {
+        let mut requests = REQUESTS.lock().await;
+        let ours = requests
+            .get(&request_id)
+            .is_some_and(|r| Arc::ptr_eq(&r.outcome, &outcome));
+        ours && requests.remove(&request_id).is_some()
+    };
+    match take(&outcome) {
+        // A failed request removes itself; its error is still this await's.
+        Some(Err(e)) => Err(e),
+        Some(Ok(session)) if removed => Ok(session),
+        _ => Err(PubkyError::refused(
+            "Pubky auth request was cancelled or collected by another await",
+        )),
+    }
 }
 
 /// Whether `err` may have come from polling the relay, so the approval may
@@ -292,16 +328,19 @@ pub async fn pubky_await_grant_auth(
 /// pubky 0.16.2 acknowledges (deletes) the relay message as soon as it polls
 /// it, before the exchange with the homeserver; only a failure of the relay
 /// itself, or the relay channel expiring, leaves the approval unread. An HTTP
-/// error answer carries no URL, so a relay's and a homeserver's look alike; a
-/// passing one (5xx, 429) counts here from either, since reading a relay
-/// outage as a received approval would make the user approve twice.
+/// error answer carries no URL, so a relay's and a homeserver's look alike;
+/// one counts here from either, since reading a relay error as a received
+/// approval would make the user approve twice. Only a homeserver rejects a
+/// grant (401, 403), so those count as received.
 pub(super) fn is_relay_failure(err: &pubky::Error, relay: Option<&url::Url>) -> bool {
     use pubky::errors::RequestError;
     match err {
         pubky::Error::Request(RequestError::Transport(e)) => {
             matches!((e.url(), relay), (Some(url), Some(relay)) if is_under_relay(url, relay))
         }
-        pubky::Error::Request(RequestError::Server { .. }) => super::errors::is_retryable(err),
+        pubky::Error::Request(RequestError::Server { status, .. }) => {
+            !matches!(status.as_u16(), 401 | 403)
+        }
         pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired) => true,
         _ => false,
     }
@@ -324,11 +363,13 @@ pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
 /// returns [`PubkyError::Refused`]) and one whose approval arrived but was not
 /// collected. Returns whether it was still open.
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
-    match REQUESTS.lock().await.remove(&request_id) {
-        Some(request) => {
-            end(request);
-            true
-        }
-        None => false,
+    let Some(request) = REQUESTS.lock().await.remove(&request_id) else {
+        return false;
+    };
+    request.task.abort();
+    // An approval nobody collected leaves no live session behind.
+    if let Some(Ok(session)) = take(&request.outcome) {
+        forget_session(&session.session_secret).await;
     }
+    true
 }
