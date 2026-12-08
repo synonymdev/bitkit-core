@@ -358,6 +358,37 @@ async fn grant_request_starts_over_after_its_relay_failed() {
 }
 
 #[tokio::test]
+async fn a_restart_keeps_a_received_approval_that_failed() {
+    let _client = CLIENT_CONFIG.lock().await;
+    // The relay hands out a message that is no approval for this request.
+    let relay = local_relay(Some(
+        "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nabcd",
+    ))
+    .await;
+    let caps = "/pub/paykit.app/:rw".to_string();
+    let first = pubky_start_grant_auth(caps.clone(), "bitkit.to".into(), None, None)
+        .await
+        .unwrap();
+    let result = pubky_await_grant_auth(first.request_id.clone(), 30).await;
+    assert!(matches!(result, Err(PubkyError::AuthFailed { .. })));
+    // Starting it again returns the same request, whose next await still
+    // tells the app to start a new one.
+    let again = pubky_start_grant_auth(
+        caps,
+        "bitkit.to".into(),
+        Some(first.client_secret_key.clone()),
+        Some(first.auth_secret.clone()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(again.request_id, first.request_id);
+    let result = pubky_await_grant_auth(again.request_id.clone(), 5).await;
+    assert!(matches!(result, Err(PubkyError::AuthFailed { .. })));
+    assert!(pubky_cancel_grant_auth(again.request_id).await);
+    default_relay(relay).await;
+}
+
+#[tokio::test]
 async fn failed_restores_and_sign_outs_leave_no_session_slot() {
     // Configuring the client clears every slot.
     let _client = CLIENT_CONFIG.lock().await;
