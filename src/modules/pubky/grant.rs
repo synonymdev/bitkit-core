@@ -238,12 +238,16 @@ async fn offers_proof_logout(
     }
     let url = url::Url::parse(&format!("https://{}/info", homeserver.z32()))
         .map_err(|e| PubkyError::identity(format!("homeserver info URL: {e}")))?;
-    const MAX_INFO_BYTES: usize = 64 * 1024;
+    // pubky's own feature read, which its sign-out uses, keeps to these
+    // limits, so this one agrees with it.
+    const MAX_INFO_BYTES: usize = 16 * 1024;
+    const INFO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
     let context = "read Pubky homeserver info";
     let response = client
         .request_async(pubky::Method::GET, url)
         .await
         .map_err(|e| retryable_or_identity("reach the Pubky homeserver", e))?
+        .timeout(INFO_TIMEOUT.min(super::client::request_timeout()?))
         .send()
         .await
         .map_err(|e| PubkyError::transport(format!("{context}: {}", e.without_url())))?;
