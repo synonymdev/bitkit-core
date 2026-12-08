@@ -6233,6 +6233,39 @@ mod tests {
     }
 
     #[test]
+    fn test_hardware_receive_update_by_id_takes_its_tx_row_and_leaves_address_only_rows() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareupdate";
+        let activity = hw_received_activity(wallet_id, "hw_activity_upd", "hw_tx_upd", address);
+        db.upsert_onchain_activities(std::slice::from_ref(&activity))
+            .unwrap();
+
+        db.upsert_pre_activity_metadata(&[
+            receive_row(wallet_id, "hw_tx_row", "hw_tx_upd", address),
+            PreActivityMetadata {
+                tx_id: None,
+                ..receive_row(wallet_id, "hw_address_only", "", address)
+            },
+        ])
+        .unwrap();
+
+        db.update_onchain_activity_by_id("hw_activity_upd", &activity)
+            .unwrap();
+
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_upd").unwrap(),
+            vec!["hw_tx_row-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_address_only", false)
+            .unwrap()
+            .is_some());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
     fn test_add_pre_activity_metadata_keeps_other_hardware_receive_rows_at_the_address() {
         let (mut db, db_path) = setup();
         let wallet_id = "trezor:reused";
