@@ -11822,8 +11822,11 @@ public func FfiConverterTypePubkyClientConfig_lower(_ value: PubkyClientConfig) 
  * A started grant auth request.
  *
  * Store `client_secret_key` and `auth_secret` (both secret) to start the same
- * request again after a restart, so an approval the signer sent meanwhile
- * still arrives, as long as no earlier await received it.
+ * request again after a restart, so an approval the signer sends later still
+ * arrives. The relay hands an approval out once: a process that started the
+ * request receives it as soon as the signer sends it, awaited or not, and a
+ * restarted request then waits in vain. So bound how often the app starts the
+ * same request again before it starts a new one.
  */
 public struct PubkyGrantAuthRequest {
     /**
