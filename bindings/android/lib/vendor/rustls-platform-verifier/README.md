@@ -30,6 +30,10 @@ git apply android-revocation-soft-fail.patch
 ./gradlew testReleaseUnitTest assembleRelease
 ```
 
+Upstream licenses the verifier under MIT or Apache-2.0. Its license texts,
+copied from the same tag, are in `licenses/META-INF/rustls-platform-verifier/`,
+which the build ships as Java resources in the package.
+
 SHA-256 of `rustls-platform-verifier.jar`:
 
 ```text

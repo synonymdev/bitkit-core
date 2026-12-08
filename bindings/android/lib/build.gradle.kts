@@ -44,6 +44,12 @@ android {
         }
     }
 
+    sourceSets {
+        // Ships the bundled verifier's upstream license texts in the package,
+        // under META-INF/rustls-platform-verifier/.
+        getByName("main").resources.srcDir("vendor/rustls-platform-verifier/licenses")
+    }
+
     publishing {
         singleVariant("release") {
             withSourcesJar()
