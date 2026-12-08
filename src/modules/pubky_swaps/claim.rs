@@ -24,6 +24,8 @@ pub(crate) enum Step {
     Report(PubkySwapRouteState),
     /// Our claim spends the lockup; record `txid` if the record names another, and report.
     Claimed {
+        outpoint: OutPoint,
+        in_mempool: bool,
         txid: String,
         state: PubkySwapRouteState,
     },
@@ -43,8 +45,11 @@ pub(crate) enum Step {
 }
 
 /// A claim the record holds, and whether its preimage ever left the wallet.
+#[derive(Clone, Copy)]
 pub(crate) struct SavedClaim {
     pub published: bool,
+    /// The process may have stopped between saving the intent and sending the transaction.
+    pub uncertain: bool,
 }
 
 /// `listed_claim`: the provider listed a claim of this swap that the history does not show, and the
@@ -57,8 +62,8 @@ pub(crate) fn next_step(
     history: &[(i32, Transaction)],
 ) -> Step {
     let confirmations_at = |height: i32| {
-        if height > 0 {
-            tip.saturating_sub(height as u32) + 1
+        if height > 0 && height as u32 <= tip {
+            tip - height as u32 + 1
         } else {
             0
         }
@@ -73,18 +78,21 @@ pub(crate) fn next_step(
         ))
     });
     let Some((outpoint, confirmations)) = lockup else {
-        return Step::Report(if tip >= contract.timeout {
-            PubkySwapRouteState::Failed {
-                reason: "The provider never locked funds before the timeout. Its hold invoice is \
+        return Step::Report(
+            if tip >= contract.timeout && saved_claim.is_none() && !listed_claim {
+                PubkySwapRouteState::Failed {
+                    reason:
+                        "The provider never locked funds before the timeout. Its hold invoice is \
                          cancelled and the payment returns."
-                    .into(),
-            }
-        } else {
-            PubkySwapRouteState::AwaitingLockup {
-                confirmations: 0,
-                required: contract.required_confirmations,
-            }
-        });
+                            .into(),
+                }
+            } else {
+                PubkySwapRouteState::AwaitingLockup {
+                    confirmations: 0,
+                    required: contract.required_confirmations,
+                }
+            },
+        );
     };
 
     let spend = history.iter().find(|(_, tx)| {
@@ -96,17 +104,36 @@ pub(crate) fn next_step(
         // A claim reveals the preimage in its witness and a refund cannot, so this holds for a
         // claim sent from another device too, whatever it pays.
         if extract_preimage(tx, &outpoint, contract.payment_hash).is_none() {
+            if confirmations_at(*height) < contract.required_confirmations.max(1) {
+                if *height <= 0
+                    && (saved_claim.is_some_and(|claim| claim.published) || listed_claim)
+                {
+                    return Step::Rebroadcast {
+                        outpoint,
+                        confirmations,
+                    };
+                }
+                return Step::Report(PubkySwapRouteState::AwaitingLockup {
+                    confirmations,
+                    required: contract.required_confirmations,
+                });
+            }
             return Step::Report(PubkySwapRouteState::Failed {
                 reason: "The provider refunded its lockup instead of the claim.".into(),
             });
         }
         let txid = tx.compute_txid().to_string();
-        let state = if confirmations_at(*height) > 0 {
+        let state = if confirmations_at(*height) >= contract.required_confirmations.max(1) {
             PubkySwapRouteState::Claimed { txid: txid.clone() }
         } else {
             PubkySwapRouteState::ClaimBroadcast { txid: txid.clone() }
         };
-        return Step::Claimed { txid, state };
+        return Step::Claimed {
+            outpoint,
+            in_mempool: *height <= 0,
+            txid,
+            state,
+        };
     }
 
     let safe_to_reveal = claim_start_is_safe(tip, contract.timeout);
@@ -135,6 +162,13 @@ pub(crate) fn next_step(
             outpoint,
             confirmations,
         };
+    }
+    if !safe_to_reveal && saved_claim.is_some_and(|claim| claim.uncertain) {
+        // A missing reply proves neither exposure nor failure. Wait for the spend or settlement.
+        return Step::Report(PubkySwapRouteState::AwaitingLockup {
+            confirmations,
+            required: contract.required_confirmations,
+        });
     }
     if !safe_to_reveal {
         return Step::Report(PubkySwapRouteState::Failed {
@@ -260,12 +294,18 @@ mod tests {
 
         /// A saved claim that already reached the server.
         fn step(&self, saved: Option<&str>, tip: u32, history: &[(i32, Transaction)]) -> Step {
-            let saved = saved.map(|_| SavedClaim { published: true });
+            let saved = saved.map(|_| SavedClaim {
+                published: true,
+                uncertain: false,
+            });
             next_step(&self.contract(), saved, false, tip, history)
         }
 
         fn step_unpublished(&self, tip: u32, history: &[(i32, Transaction)]) -> Step {
-            let saved = SavedClaim { published: false };
+            let saved = SavedClaim {
+                published: false,
+                uncertain: false,
+            };
             next_step(&self.contract(), Some(saved), false, tip, history)
         }
 
@@ -339,6 +379,8 @@ mod tests {
         assert_eq!(
             f.step(Some(&txid), 1_001, &[lockup.clone(), (0, claim.clone())]),
             Step::Claimed {
+                in_mempool: true,
+                outpoint: f.outpoint(),
                 txid: txid.clone(),
                 state: PubkySwapRouteState::ClaimBroadcast { txid: txid.clone() }
             }
@@ -346,6 +388,8 @@ mod tests {
         assert_eq!(
             f.step(Some(&txid), 1_002, &[lockup, (1_002, claim)]),
             Step::Claimed {
+                in_mempool: false,
+                outpoint: f.outpoint(),
                 txid: txid.clone(),
                 state: PubkySwapRouteState::Claimed { txid }
             }
@@ -360,6 +404,52 @@ mod tests {
         for saved in [None, Some(saved.as_str())] {
             assert!(is_failed(f.step(saved, 1_200, &history)));
         }
+    }
+
+    #[test]
+    fn competes_with_an_unconfirmed_refund_only_after_publication() {
+        let f = Fixture::new();
+        let history = [(1_000, f.lockup.clone()), (0, f.refund())];
+        assert_eq!(
+            f.step(Some("claim"), TIMEOUT + 1, &history),
+            f.rebroadcast(146)
+        );
+        assert!(matches!(
+            f.step_unpublished(TIMEOUT + 1, &history),
+            Step::Report(PubkySwapRouteState::AwaitingLockup { .. })
+        ));
+    }
+
+    #[test]
+    fn never_counts_future_history_and_waits_for_confirmation_depth() {
+        let f = Fixture::new();
+        let mut contract = f.contract();
+        contract.required_confirmations = 2;
+        let history = [(1_000, f.lockup.clone()), (1_002, f.claim())];
+        for tip in [1_001, 1_002] {
+            assert!(matches!(
+                next_step(&contract, None, false, tip, &history),
+                Step::Claimed {
+                    in_mempool: false,
+                    state: PubkySwapRouteState::ClaimBroadcast { .. },
+                    ..
+                }
+            ));
+        }
+        assert!(matches!(
+            next_step(&contract, None, false, 1_003, &history),
+            Step::Claimed {
+                state: PubkySwapRouteState::Claimed { .. },
+                ..
+            }
+        ));
+        assert!(matches!(
+            f.step(None, 999, &[(1_000, f.lockup.clone())]),
+            Step::Report(PubkySwapRouteState::AwaitingLockup {
+                confirmations: 0,
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -407,11 +497,33 @@ mod tests {
                     &[(1_000, f.lockup.clone()), (0, claim.clone())]
                 ),
                 Step::Claimed {
+                    in_mempool: true,
+                    outpoint: f.outpoint(),
                     txid: txid.clone(),
                     state: PubkySwapRouteState::ClaimBroadcast { txid: txid.clone() }
                 }
             );
         }
+    }
+
+    #[test]
+    fn a_crash_before_broadcast_is_not_proof_of_exposure_or_failure() {
+        let f = Fixture::new();
+        let history = [(1_000, f.lockup.clone())];
+        let pending = Some(SavedClaim {
+            published: false,
+            uncertain: true,
+        });
+        for h in [history.as_slice(), &[]] {
+            assert!(matches!(
+                next_step(&f.contract(), pending, false, TIMEOUT + 1, h),
+                Step::Report(PubkySwapRouteState::AwaitingLockup { .. })
+            ));
+        }
+        assert!(matches!(
+            next_step(&f.contract(), pending, true, TIMEOUT + 1, &history),
+            Step::Rebroadcast { .. }
+        ));
     }
 
     #[test]

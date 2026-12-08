@@ -32,6 +32,7 @@ use uuid::Uuid;
 use super::cap::CapSession;
 use super::claim;
 use super::errors::PubkySwapError;
+use super::fees::ClaimFees;
 use super::keys;
 use super::router;
 use super::store::{self, SwapRecord};
@@ -64,6 +65,7 @@ struct CachedQuote {
     route: PubkySwapRouteQuote,
     quote: Quote,
     network: bitcoin::Network,
+    claim_fees: Option<ClaimFees>,
     /// The signed quote and the request it answered, which the commit carries and is checked
     /// against.
     request: QuoteRequest,
@@ -116,18 +118,26 @@ fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, Pu
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))
 }
 
-/// The wallet's fee for claiming the provider's lockup to `destination`.
-fn claim_fee(destination: &ScriptBuf, fee_rate_sat_vb: u64) -> Result<u64, PubkySwapError> {
+fn claim_template() -> Result<ScriptBuf, PubkySwapError> {
     // Only the shape matters for the size: a real contract has the same lengths.
     let key = keys::swap_keys(
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about",
         None,
         &[0; 32],
     )?;
-    let script = build_htlc_script(&[0; 32], &key.claim_pubkey, &key.claim_pubkey, 1_000_000);
+    Ok(build_htlc_script(
+        &[0; 32],
+        &key.claim_pubkey,
+        &key.claim_pubkey,
+        1_000_000,
+    ))
+}
+
+/// The wallet's fee for claiming the provider's lockup to `destination`.
+fn claim_fee(destination: &ScriptBuf, fee_rate_sat_vb: u64) -> Result<u64, PubkySwapError> {
     Ok(estimate_spend_fee(
         fee_rate_sat_vb.max(1),
-        spend_vsize(&script, destination, true),
+        spend_vsize(&claim_template()?, destination, true),
     ))
 }
 
@@ -228,6 +238,33 @@ pub async fn route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
+    route_payment(request, network, None, mnemonic, bip39_passphrase).await
+}
+
+pub async fn route_paykit_payment_with_change(
+    request: PaykitRouteRequest,
+    network: bitcoin::Network,
+    change_address: String,
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PaykitRoute, PubkySwapError> {
+    route_payment(
+        request,
+        network,
+        Some(&change_address),
+        mnemonic,
+        bip39_passphrase,
+    )
+    .await
+}
+
+async fn route_payment(
+    request: PaykitRouteRequest,
+    network: bitcoin::Network,
+    change_address: Option<&str>,
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PaykitRoute, PubkySwapError> {
     let service = match paykit_route::route_payment(&request, network, now_unix())
         .map_err(PubkySwapError::invalid)?
     {
@@ -245,6 +282,7 @@ pub async fn route_paykit_payment(
                 &request,
                 onchain.clone(),
                 network,
+                change_address,
                 &mnemonic,
                 bip39_passphrase.as_deref(),
             )
@@ -266,8 +304,8 @@ pub async fn route_paykit_payment(
                 "No balance can reach an endpoint this contact accepts."
             } else if request.providers.is_empty() {
                 "No swap provider is set up."
-            } else if network == bitcoin::Network::Bitcoin {
-                "Swap routes are not available on mainnet yet."
+            } else if network == bitcoin::Network::Bitcoin && change_address.is_none() {
+                "A mainnet swap requires a wallet change address."
             } else {
                 "No swap provider can route this payment right now."
             }
@@ -282,19 +320,52 @@ async fn best_swap_route(
     request: &PaykitRouteRequest,
     onchain: PaykitEndpoint,
     network: bitcoin::Network,
+    change_address: Option<&str>,
     mnemonic: &str,
     bip39_passphrase: Option<&str>,
 ) -> Result<Option<PubkySwapRouteQuote>, PubkySwapError> {
-    // The claim is broadcast at one fee and only rebroadcast, never bumped: until it can be, a
-    // claim stuck below the market could lose the whole debit, so mainnet takes no swap route.
-    // Service legs still route there.
-    if network == bitcoin::Network::Bitcoin {
+    if network == bitcoin::Network::Bitcoin && change_address.is_none() {
         return Ok(None);
     }
     let amount = request.amount.atomic;
     let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
     let destination = parse_address(&onchain.value, network)?.script_pubkey();
-    let claim_fee_sat = claim_fee(&destination, request.fee_rate_sat_vb)?;
+    let (claim_fee_sat, claim_fees) = if let Some(address) = change_address {
+        let matches_endpoint = match onchain.method_id.rsplit('-').next() {
+            Some("p2tr") => destination.is_p2tr(),
+            Some("p2wpkh") => destination.is_p2wpkh(),
+            Some("p2sh") => destination.is_p2sh(),
+            Some("p2pkh") => destination.is_p2pkh(),
+            _ => false,
+        };
+        if !matches_endpoint {
+            return Err(PubkySwapError::invalid(
+                "swap address does not match its endpoint",
+            ));
+        }
+        let change = parse_address(address, network)?.script_pubkey();
+        if change == destination
+            || !(change.is_p2wpkh() || change.is_p2tr() || change.is_p2sh() || change.is_p2pkh())
+        {
+            return Err(PubkySwapError::invalid(
+                "claim change must go to the wallet",
+            ));
+        }
+        if amount < destination.minimal_non_dust().to_sat() || request.fee_rate_sat_vb == 0 {
+            return Err(PubkySwapError::invalid(
+                "dust payment or missing claim fee rate",
+            ));
+        }
+        let fees = ClaimFees {
+            change_address: address.to_owned(),
+            initial_rate: request.fee_rate_sat_vb.max(2),
+            last: None,
+        };
+        let size = super::claim_tx::vsize(&claim_template()?, &destination, &change);
+        (fees.reserve(amount, size, &change)?, Some(fees))
+    } else {
+        (claim_fee(&destination, request.fee_rate_sat_vb)?, None)
+    };
     let lock_sat = amount
         .checked_add(claim_fee_sat)
         .ok_or_else(|| PubkySwapError::invalid("amount too large"))?;
@@ -402,6 +473,7 @@ async fn best_swap_route(
             route: route.clone(),
             quote,
             network,
+            claim_fees,
             request: signed.request,
             signed: signed.signed,
             delegated_signer: signed.delegated_signer,
@@ -459,9 +531,17 @@ async fn signed_commit(
     }
 }
 
-fn decode_hold_invoice(invoice: &str) -> Result<DecodedHoldInvoice, PubkySwapError> {
+fn decode_hold_invoice(
+    invoice: &str,
+    network: bitcoin::Network,
+) -> Result<DecodedHoldInvoice, PubkySwapError> {
     let invoice = lightning_invoice::Bolt11Invoice::from_str(invoice)
         .map_err(|e| PubkySwapError::validation(format!("hold invoice: {e}")))?;
+    if invoice.network() != network {
+        return Err(PubkySwapError::validation(
+            "hold invoice is for another network",
+        ));
+    }
     let amount_msat = invoice.amount_milli_satoshis();
     let expires_at = invoice
         .expires_at()
@@ -488,9 +568,33 @@ fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumClient, Pubky
     Ok(ElectrumClient::from_config(url, config)?)
 }
 
-fn chain_tip(electrum_url: &str) -> Result<u32, PubkySwapError> {
+fn check_chain(client: &ElectrumClient, network: bitcoin::Network) -> Result<(), PubkySwapError> {
+    if network == bitcoin::Network::Bitcoin
+        && client.block_header(0)?.block_hash()
+            != bitcoin::blockdata::constants::genesis_block(network).block_hash()
+    {
+        return Err(PubkySwapError::chain(
+            "Electrum server is on the wrong network",
+        ));
+    }
+    Ok(())
+}
+
+fn chain_tip_and_fee(
+    electrum_url: &str,
+    network: bitcoin::Network,
+) -> Result<(u32, Option<u64>), PubkySwapError> {
     let client = electrum(electrum_url)?;
-    Ok(client.block_headers_subscribe()?.height as u32)
+    check_chain(&client, network)?;
+    let tip = client.block_headers_subscribe()?.height as u32;
+    let estimate = if network == bitcoin::Network::Bitcoin {
+        swap_common::onchain::btc_per_kvb_to_sat_per_vb(
+            client.estimate_fee(swap_common::onchain::CLAIM_FEE_TARGET_BLOCKS.into(), None)?,
+        )
+    } else {
+        None
+    };
+    Ok((tip, estimate))
 }
 
 /// Commit to a routed quote. Returns the hold invoice the wallet pays over Lightning; nothing
@@ -513,14 +617,15 @@ pub async fn commit_route(
         route,
         quote,
         network,
+        claim_fees,
         request: quote_request,
         signed,
         delegated_signer,
         takes_wake,
     } = cached;
-    if network == bitcoin::Network::Bitcoin {
+    if network == bitcoin::Network::Bitcoin && claim_fees.is_none() {
         return Err(PubkySwapError::invalid(
-            "Swap routes are not available on mainnet yet.",
+            "A mainnet swap requires a claim fee reserve.",
         ));
     }
     if quote.is_expired(now_unix()) {
@@ -566,9 +671,9 @@ pub async fn commit_route(
         )));
     }
 
-    let tip = {
+    let (tip, estimate) = {
         let url = electrum_url.clone();
-        tokio::task::spawn_blocking(move || chain_tip(&url))
+        tokio::task::spawn_blocking(move || chain_tip_and_fee(&url, network))
             .await
             .map_err(PubkySwapError::chain)??
     };
@@ -582,12 +687,41 @@ pub async fn commit_route(
         network,
     )
     .map_err(PubkySwapError::validation)?;
+    if let Some(fees) = &claim_fees {
+        let provider = accept
+            .provider_pubkey_hex
+            .parse()
+            .map_err(PubkySwapError::validation)?;
+        let script = build_htlc_script(
+            &swap_keys.payment_hash,
+            &swap_keys.claim_pubkey,
+            &provider,
+            accept.timeout_block_height,
+        );
+        let destination = parse_address(&route.endpoint.value, network)?.script_pubkey();
+        let change = parse_address(&fees.change_address, network)?.script_pubkey();
+        let size = super::claim_tx::vsize(&script, &destination, &change);
+        let rate = if network == bitcoin::Network::Bitcoin {
+            estimate
+        } else {
+            Some(fees.initial_rate)
+        };
+        fees.next(
+            route.claim_fee_sat,
+            size,
+            &change,
+            tip,
+            accept.timeout_block_height,
+            rate,
+            false,
+        )?;
+    }
     let invoice = accept
         .invoice
         .clone()
         .ok_or_else(|| PubkySwapError::validation("the contract has no hold invoice"))?;
     validate_hold_invoice(
-        &decode_hold_invoice(&invoice)?,
+        &decode_hold_invoice(&invoice, network)?,
         &quote,
         &swap_keys.payment_hash,
         now_unix(),
@@ -610,10 +744,12 @@ pub async fn commit_route(
         destination_address: route.endpoint.value.clone(),
         delivered_sat: route.delivered_sat,
         claim_fee_sat: route.claim_fee_sat,
+        claim_fees,
         claim_txid: None,
         claim_tx_hex: None,
         claim_published: false,
         claim_seen: false,
+        claim_exposed: false,
         claim_listed: false,
         contract: Some(contract),
         takes_wake,
@@ -761,19 +897,93 @@ fn advance_blocking(
     };
 
     let electrum = electrum(&record.electrum_url)?;
+    check_chain(&electrum, record.network)?;
     let tip = electrum.block_headers_subscribe()?.height as u32;
     let mut history = vec![];
     for item in electrum.script_get_history(&htlc_spk)? {
-        history.push((item.height, electrum.transaction_get(&item.tx_hash)?));
+        let tx = electrum.transaction_get(&item.tx_hash)?;
+        if tx.compute_txid() != item.tx_hash {
+            return Err(PubkySwapError::chain(
+                "Electrum history transaction mismatch",
+            ));
+        }
+        history.push((item.height, tx));
     }
 
     let saved = record.claim_txid.as_ref().map(|_| claim::SavedClaim {
-        published: record.claim_published,
+        published: record.claim_seen
+            || record.claim_exposed
+            || (record.claim_fees.is_none() && record.claim_published),
+        uncertain: record.claim_fees.is_some()
+            && record.claim_published
+            && !record.claim_seen
+            && !record.claim_exposed,
     });
     let required = contract.required_confirmations;
     let state = match claim::next_step(&contract, saved, record.claim_listed, tip, &history) {
         claim::Step::Report(state) => state,
-        claim::Step::Claimed { txid, state } => {
+        claim::Step::Claimed {
+            outpoint,
+            in_mempool,
+            txid,
+            state,
+        } => {
+            if record.claim_fees.is_some()
+                && record.quote.is_some()
+                && !history.iter().any(|(_, tx)| {
+                    tx.compute_txid().to_string() == txid
+                        && tx.output.iter().any(|out| {
+                            out.script_pubkey == destination
+                                && out.value.to_sat() == record.delivered_sat
+                        })
+                })
+            {
+                // A seed-only restore on another device can sweep to Savings. Do not mistake
+                // that spend for delivery to the contact or tell the caller it is safe to retry.
+                return Err(PubkySwapError::validation(
+                    "claim does not pay the quoted contact",
+                ));
+            }
+            // History can show an older transaction while our higher-fee replacement is in flight.
+            if record.claim_fees.is_some()
+                && record
+                    .claim_tx_hex
+                    .as_ref()
+                    .is_some_and(|hex| claim_spends(hex, outpoint))
+            {
+                let observed = record.claim_txid.as_deref() == Some(&txid);
+                if !record.claim_exposed {
+                    record.claim_exposed = true;
+                    store::save(&record)?;
+                }
+                if !in_mempool {
+                    return Ok(status_of(&record, state));
+                }
+                if observed && !record.claim_seen {
+                    record.claim_seen = true;
+                    record.claim_published = true;
+                    store::save(&record)?;
+                }
+                advance_claim(
+                    &mut record,
+                    outpoint,
+                    &redeem_script,
+                    &destination,
+                    &keys,
+                    &electrum,
+                    tip,
+                    observed,
+                )?;
+                let current = record
+                    .claim_txid
+                    .clone()
+                    .filter(|_| record.claim_seen)
+                    .unwrap_or(txid);
+                return Ok(status_of(
+                    &record,
+                    PubkySwapRouteState::ClaimBroadcast { txid: current },
+                ));
+            }
             if record.claim_txid.as_deref() != Some(txid.as_str()) || !record.claim_seen {
                 record.claim_txid = Some(txid);
                 record.claim_published = true;
@@ -785,27 +995,21 @@ fn advance_blocking(
         claim::Step::Rebroadcast {
             outpoint,
             confirmations,
-        } => {
-            match record.claim_tx_hex.clone() {
-                // The saved claim spends the lockup found now. A lockup the provider replaced
-                // after a reorganization has another outpoint, so the claim is built again.
-                Some(claim) if claim_spends(&claim, outpoint) => {
-                    publish_claim(&mut record, &claim)?
-                }
-                Some(_) => {
-                    claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?
-                }
-                // A restored swap whose claim the provider listed holds no claim of its own. Its
-                // preimage may be public, so a claim of our own goes out whatever the window.
-                None => claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?,
-            }
-            claim_state(&record, confirmations, required)
         }
-        claim::Step::Claim {
+        | claim::Step::Claim {
             outpoint,
             confirmations,
         } => {
-            claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?;
+            advance_claim(
+                &mut record,
+                outpoint,
+                &redeem_script,
+                &destination,
+                &keys,
+                &electrum,
+                tip,
+                false,
+            )?;
             claim_state(&record, confirmations, required)
         }
     };
@@ -835,6 +1039,92 @@ fn claim_state(record: &SwapRecord, confirmations: u32, required: u32) -> PubkyS
     }
 }
 
+/// Check mempool claims as well as dropped ones. A replaced lockup after a reorg always
+/// needs a new signature, even when the fee stays the same.
+#[allow(clippy::too_many_arguments)]
+fn advance_claim(
+    record: &mut SwapRecord,
+    outpoint: OutPoint,
+    redeem_script: &ScriptBuf,
+    destination: &ScriptBuf,
+    keys: &keys::SwapKeys,
+    electrum: &ElectrumClient,
+    tip: u32,
+    observed: bool,
+) -> Result<(), PubkySwapError> {
+    use super::claim_tx;
+    use swap_common::onchain::{btc_per_kvb_to_sat_per_vb, CLAIM_FEE_TARGET_BLOCKS};
+    let saved = record
+        .claim_tx_hex
+        .clone()
+        .filter(|hex| claim_spends(hex, outpoint));
+    let Some(fees) = &mut record.claim_fees else {
+        return match saved {
+            Some(hex) => publish_claim(record, &hex),
+            None => claim_lockup(record, outpoint, redeem_script, destination, keys),
+        };
+    };
+    let change = parse_address(&fees.change_address, record.network)?.script_pubkey();
+    let restoring = record.quote.is_none();
+    let size = if restoring {
+        spend_vsize(redeem_script, destination, true)
+    } else {
+        claim_tx::vsize(redeem_script, destination, &change)
+    };
+    let published = record.claim_published || record.claim_listed;
+    let estimate = if published
+        && fees
+            .last
+            .is_some_and(|last| tip <= last.height || last.fee_sat == record.claim_fee_sat)
+    {
+        None
+    } else {
+        electrum
+            .estimate_fee(CLAIM_FEE_TARGET_BLOCKS.into(), None)
+            .ok()
+            .and_then(btc_per_kvb_to_sat_per_vb)
+            .or_else(|| (record.network != bitcoin::Network::Bitcoin).then_some(fees.initial_rate))
+    };
+    let next = fees.next(
+        record.claim_fee_sat,
+        size,
+        &change,
+        tip,
+        record.accept.timeout_block_height,
+        estimate,
+        published,
+    )?;
+    if fees.last == Some(next) {
+        if let Some(hex) = saved {
+            return if observed {
+                Ok(())
+            } else {
+                publish_claim(record, &hex)
+            };
+        }
+    }
+    // A seed-only restore has no contact address. Its one output is ours in full.
+    if restoring {
+        record.delivered_sat = record
+            .accept
+            .onchain_amount_sat
+            .checked_sub(next.fee_sat)
+            .ok_or_else(|| PubkySwapError::invalid("recovery fee exceeds lockup"))?;
+    }
+    let claim = claim_tx::build(
+        outpoint,
+        record.accept.onchain_amount_sat,
+        redeem_script,
+        destination,
+        record.delivered_sat,
+        &change,
+        next.fee_sat,
+        keys,
+    )?;
+    fees.last = Some(next);
+    save_and_publish(record, claim)
+}
+
 /// Build the claim of `outpoint` to the contact, save it, then broadcast it.
 fn claim_lockup(
     record: &mut SwapRecord,
@@ -853,8 +1143,17 @@ fn claim_lockup(
         &keys.claim_key,
     )
     .map_err(PubkySwapError::chain)?;
+    save_and_publish(record, claim)
+}
+
+fn save_and_publish(
+    record: &mut SwapRecord,
+    claim: bitcoin::Transaction,
+) -> Result<(), PubkySwapError> {
     let txid = claim.compute_txid().to_string();
     let claim = bitcoin::consensus::encode::serialize_hex(&claim);
+    record.claim_exposed |= record.claim_seen;
+    record.claim_seen = false;
     // Saved before the broadcast, so a restart in between finds and sends the same claim.
     record.claim_txid = Some(txid);
     record.claim_tx_hex = Some(claim.clone());
@@ -880,6 +1179,7 @@ fn publish_claim(record: &mut SwapRecord, claim: &str) -> Result<(), PubkySwapEr
     };
     // Only a refusal of the very first attempt proves the preimage never left: an earlier attempt
     // may have reached the server even if its reply was lost.
+    check_chain(&sender, record.network)?;
     let first_attempt = !record.claim_published;
     if first_attempt {
         record.claim_published = true;
@@ -893,7 +1193,8 @@ fn publish_claim(record: &mut SwapRecord, claim: &str) -> Result<(), PubkySwapEr
         Ok(_) => Ok(()),
         Err(e) => {
             log::warn!("pubky swaps: claim broadcast failed, retrying on the next advance: {e}");
-            if first_attempt && is_refusal(&e) {
+            // Even a refusing server has seen the preimage. Keep replacing a reserved claim.
+            if record.claim_fees.is_none() && first_attempt && is_refusal(&e) {
                 record.claim_published = false;
                 store::save(record)?;
             }
@@ -934,7 +1235,10 @@ fn promote_listed_claim(
         .paid
         .get(&hash)
         .is_some_and(|payment| payment.settled);
-    if snapshot.claim_observed_txid_hex.is_none() || !settled {
+    if !settled
+        || (wallet.network != bitcoin::Network::Bitcoin
+            && snapshot.claim_observed_txid_hex.is_none())
+    {
         return Ok(());
     }
     let swap_id = snapshot.accept.swap_id.to_string();
@@ -1241,9 +1545,34 @@ fn restored_record(
         );
         return None;
     }
-    let delivered_sat = accept
-        .onchain_amount_sat
-        .checked_sub(wallet.claim_fee_sat)?;
+    let (claim_fee_sat, claim_fees) = if wallet.network == bitcoin::Network::Bitcoin {
+        use swap_common::onchain::{
+            fee_rate_cap, ABSOLUTE_MAX_FEE_RATE_SAT_VB, DEFAULT_MAX_FEE_BPS,
+        };
+        let payout = parse_address(wallet.payout_address, wallet.network)
+            .ok()?
+            .script_pubkey();
+        let size = spend_vsize(&claim_template().ok()?, &payout, true);
+        let cap = fee_rate_cap(
+            accept.onchain_amount_sat,
+            size,
+            DEFAULT_MAX_FEE_BPS,
+            ABSOLUTE_MAX_FEE_RATE_SAT_VB,
+            0,
+        );
+        if cap == 0 {
+            return None;
+        }
+        let fees = ClaimFees {
+            change_address: wallet.payout_address.to_owned(),
+            initial_rate: wallet.claim_fee_sat.div_ceil(size).max(1),
+            last: None,
+        };
+        (cap * size, Some(fees))
+    } else {
+        (wallet.claim_fee_sat, None)
+    };
+    let delivered_sat = accept.onchain_amount_sat.checked_sub(claim_fee_sat)?;
     Some(SwapRecord {
         swap_id: swap_id.to_string(),
         key_index: hex::encode(index),
@@ -1255,16 +1584,20 @@ fn restored_record(
         accept: accept.clone(),
         destination_address: wallet.payout_address.to_string(),
         delivered_sat,
-        claim_fee_sat: wallet.claim_fee_sat,
+        claim_fee_sat,
+        claim_fees,
         // The provider's word that a claim went out is no proof: `advance` finds it in the chain's
         // history by its preimage, or claims again once the lockup has its confirmations.
         claim_txid: None,
         claim_tx_hex: None,
         claim_published: false,
         claim_seen: false,
+        claim_exposed: false,
         // A listed claim counts only once the payment settled: until then the provider has shown
         // nothing, and a claim past the window would hand it the preimage and its refund.
-        claim_listed: snapshot.claim_observed_txid_hex.is_some() && payment.settled,
+        claim_listed: payment.settled
+            && (wallet.network == bitcoin::Network::Bitcoin
+                || snapshot.claim_observed_txid_hex.is_some()),
         contract: None,
         // The listing does not say whether the swap was quoted with the claimable hint.
         takes_wake: false,
@@ -1567,7 +1900,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn routes_through_a_service_on_mainnet_where_swaps_are_refused() {
+    async fn mainnet_rejects_unsafe_reserves_before_contacting_any_provider() {
+        use bitcoin::{hashes::Hash, Network, WPubkeyHash};
+        let network = Network::Bitcoin;
+        let addr = |n, chain| {
+            let script = ScriptBuf::new_p2wpkh(&WPubkeyHash::from_byte_array([n; 20]));
+            Address::from_script(&script, chain).unwrap().to_string()
+        };
+        let contact = PaykitEndpoint {
+            method_id: "btc-bitcoin-p2wpkh".into(),
+            value: addr(1, network),
+        };
+        let mut req = request(vec![]);
+        req.contact_endpoints = vec![contact.clone()];
+        req.providers = vec!["pubky-provider".into()];
+        let legacy = route_paykit_payment(req.clone(), network, MNEMONIC.into(), None).await;
+        assert!(matches!(legacy, Ok(PaykitRoute::None { .. })));
+        for (change, amount, rate) in [
+            (addr(1, network), 20_000, 2),
+            (addr(2, Network::Regtest), 20_000, 2),
+            (addr(2, network), 20_000, 0),
+            (addr(2, network), 20_000, u64::MAX),
+            (addr(2, network), 10, 2),
+            (addr(2, network), 1_000, 2),
+        ] {
+            req.amount = PaykitAmount::sats(amount);
+            req.fee_rate_sat_vb = rate;
+            let route = route_paykit_payment_with_change(
+                req.clone(),
+                network,
+                change,
+                MNEMONIC.into(),
+                None,
+            )
+            .await;
+            assert!(matches!(route, Err(PubkySwapError::InvalidInput { .. })));
+        }
+    }
+
+    #[tokio::test]
+    async fn routes_through_a_service_on_mainnet_without_wallet_change() {
         let mainnet_contact = PaykitEndpoint {
             method_id: "btc-bitcoin-p2wpkh".into(),
             value: "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu".into(),

@@ -38,14 +38,16 @@ pub struct PubkySwapRouteQuote {
     pub endpoint: PaykitEndpoint,
     /// What the contact receives.
     pub delivered_sat: u64,
-    /// What the provider locks on chain: the delivered amount plus the wallet's claim fee.
+    /// The provider locks the contact's amount plus the full claim fee reserve.
     pub lock_sat: u64,
-    /// What the wallet pays over Lightning.
+    /// The hold invoice amount, excluding Lightning routing fees.
     pub debit_sat: u64,
     pub service_fee_sat: u64,
     pub provider_onchain_fee_sat: u64,
+    /// Maximum claim fee. Unused reserve returns to the wallet as on-chain change.
+    /// Legacy routes without change spend this amount as a fixed fee.
     pub claim_fee_sat: u64,
-    /// `debit_sat - delivered_sat`.
+    /// Maximum quoted cost (`debit_sat - delivered_sat`), before any change returns.
     pub total_fee_sat: u64,
     pub atomicity: String,
     pub valid_until_unix: u64,
@@ -63,26 +65,28 @@ pub struct PubkySwapRoutePayment {
     pub destination_address: String,
     pub htlc_address: String,
     pub timeout_block_height: u32,
-    /// Whether the provider can wake this device once the swap can be claimed. Only then create a
-    /// `swap.claimable` grant and hand it over with `pubky_swaps_send_wake_capability`.
+    /// Whether the provider accepts an optional `swap.claimable` grant through
+    /// `pubky_swaps_send_wake_capability`. Keep advancing even if no wake arrives.
     pub provider_takes_wake: bool,
 }
 
+/// Check the Lightning payment separately for settlement, even when the claim is `Failed`.
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum PubkySwapRouteState {
     /// Waiting for the hold invoice to be paid.
     AwaitingPayment,
-    /// Paid; waiting for the provider's on-chain lockup, or for its confirmations.
+    /// Waiting for the lockup, sufficient confirmations or evidence of a pending spend.
     AwaitingLockup {
         confirmations: u32,
         required: u32,
     },
-    /// The claim to the contact's address is broadcast but not confirmed yet. The provider settles
-    /// the invoice once it sees the preimage; keep calling until the claim confirms.
+    /// A claim was accepted or observed. Keep advancing until it reaches the required depth.
+    /// A replacement can change the transaction ID.
     ClaimBroadcast {
         txid: String,
     },
-    /// The claim to the contact's address is confirmed.
+    /// A claim reached the required depth. After seed recovery, check its outputs before
+    /// treating this as delivery to the original contact.
     Claimed {
         txid: String,
     },
@@ -121,6 +125,9 @@ pub struct PubkySwapRouteStatus {
     pub swap_id: String,
     pub state: PubkySwapRouteState,
     pub provider_pubky: String,
+    /// The exact quoted payment, or the wallet's expected sweep amount after seed recovery.
+    /// A recovery fee bump can reduce the latter.
     pub delivered_sat: u64,
+    /// The quoted contact address or, for a rebuilt record, the wallet's recovery address.
     pub destination_address: String,
 }
