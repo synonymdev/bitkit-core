@@ -443,6 +443,18 @@ fn directory_listing_parses_at_most_its_limit() {
 }
 
 #[test]
+fn directory_listing_keeps_escaped_segments_escaped_once() {
+    use super::resolve::list_url;
+    let owner = "o4dksfbqk85ogzdb5osziw6befigbuxmuxkuxq8434q89uj56uyy";
+    // Pubky keeps paths percent-encoded: this one is stored as `my%20files`.
+    let directory: pubky::PubkyResource = format!("pubky://{owner}/pub/my files/").parse().unwrap();
+    assert_eq!(directory.path.as_str(), "/pub/my%20files/");
+    let url = list_url(&directory, Some("pubky://x/pub/a b"), 10, "list").unwrap();
+    assert_eq!(url.path(), format!("/storage/{owner}/pub/my%20files/"));
+    assert!(!url.as_str().contains("%2520"));
+}
+
+#[test]
 fn relay_urls_match_origin_and_inbox_path() {
     use super::grant_request::is_under_relay;
     let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();

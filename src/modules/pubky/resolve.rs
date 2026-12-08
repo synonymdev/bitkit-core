@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use pubky::{PubkyResource, StatusCode};
+use url::Url;
 
 use super::client::get_pubky;
 use super::errors::{describe, is_not_found, PubkyError};
@@ -103,16 +104,7 @@ pub(super) async fn list_page(
     limit: u16,
     context: &str,
 ) -> Result<Vec<PubkyResource>, PubkyError> {
-    let mut url = pubky::resolve_pubky(directory.to_pubky_url())
-        .map_err(|e| PubkyError::invalid(format!("{context}: {e}")))?;
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_key_only("shallow");
-        query.append_pair("limit", &limit.to_string());
-        if let Some(cursor) = cursor {
-            query.append_pair("cursor", cursor);
-        }
-    }
+    let url = list_url(directory, cursor, limit, context)?;
     let request = get_pubky()?
         .client()
         .request_async(pubky::Method::GET, url)
@@ -127,6 +119,28 @@ pub(super) async fn list_page(
         return Ok(Vec::new());
     };
     parse_listing(&body, limit, context)
+}
+
+/// The homeserver URL for one shallow page of `directory`, built as Pubky's own
+/// listing builds it, so escaped path segments stay escaped once.
+pub(super) fn list_url(
+    directory: &PubkyResource,
+    cursor: Option<&str>,
+    limit: u16,
+    context: &str,
+) -> Result<Url, PubkyError> {
+    let mut url = directory
+        .to_transport_url()
+        .map_err(|e| PubkyError::invalid(format!("{context}: {e}")))?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_key_only("shallow");
+        query.append_pair("limit", &limit.to_string());
+        if let Some(cursor) = cursor {
+            query.append_pair("cursor", cursor);
+        }
+    }
+    Ok(url)
 }
 
 /// Parse a homeserver listing body: one `pubky://` or transport URL per line,
