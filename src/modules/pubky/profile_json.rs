@@ -45,7 +45,9 @@ impl SocialVersion {
         struct Flag {
             transform_rev: Option<u64>,
         }
+        // serde would also take `[3]` for the struct, so only an object counts.
         let transform_rev = flag
+            .filter(|bytes| bytes.trim_ascii_start().starts_with(b"{"))
             .and_then(|bytes| serde_json::from_slice::<Flag>(bytes).ok())
             .and_then(|flag| flag.transform_rev);
         if transform_rev.is_some_and(|rev| rev >= SOCIAL_V1_MIN_TRANSFORM_REV) {
