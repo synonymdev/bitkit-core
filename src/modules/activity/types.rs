@@ -193,6 +193,51 @@ pub struct LightningActivity {
     pub updated_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seen_at: Option<u64>,
+    /// Set when the payment paid an address on another chain through a cross-chain provider,
+    /// such as a USDT payment from Spark through Orchestra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[uniffi(default = None)]
+    pub cross_chain: Option<CrossChainTransfer>,
+}
+
+/// A Lightning activity's delivery on another chain, as its cross-chain provider reports it.
+/// Amounts are in the asset's base units (`asset_decimals`), as decimal strings.
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct CrossChainTransfer {
+    /// The provider, such as `orchestra`.
+    pub provider: String,
+    /// The provider's id for the order.
+    pub order_id: String,
+    /// The provider's id for the quote the order was made from.
+    pub quote_id: Option<String>,
+    /// The paying wallet's Spark identity public key (hex), the key in the order's source Spark
+    /// address, kept so a delivery can still be proven after a wallet restore.
+    pub source_pubkey: Option<String>,
+    /// The chain delivered on, such as `arbitrum`.
+    pub chain: String,
+    pub chain_id: Option<String>,
+    /// The asset delivered, such as `USDT`.
+    pub asset: String,
+    pub asset_decimals: u32,
+    pub asset_contract: Option<String>,
+    pub recipient: String,
+    /// What the recipient was quoted to receive.
+    pub estimated_amount: String,
+    /// What the recipient received, once delivered.
+    pub delivered_amount: Option<String>,
+    /// The delivery transaction on the destination chain.
+    pub tx_hash: Option<String>,
+    pub status: CrossChainTransferStatus,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[serde(rename_all = "snake_case")]
+pub enum CrossChainTransferStatus {
+    Pending,
+    Completed,
+    Failed,
+    RefundNeeded,
+    Refunded,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, uniffi::Record)]
