@@ -578,19 +578,13 @@ async fn read_social_version(session: &PubkySession) -> Result<SocialVersion, Pu
 /// first profile on pubky.app (v0) until pubky.app migrates it.
 async fn has_pubky_app_data(session: &PubkySession) -> Result<bool, PubkyError> {
     const CONTEXT: &str = "list Pubky app (v0) data";
-    let entries = session
-        .storage()
-        .list(PUBKY_APP_PATH_PREFIX)
-        .map_err(|e| put_error(CONTEXT, e))?
-        .shallow(true)
-        .limit(1)
-        .send()
-        .await;
-    match entries {
-        Ok(entries) => Ok(!entries.is_empty()),
-        Err(e) if is_missing(&e) => Ok(false),
-        Err(e) => Err(put_error(CONTEXT, e)),
-    }
+    // `/pub/` is public, so the bounded reader sees what the session would,
+    // without buffering a listing larger than one entry.
+    let directory: pubky::PubkyResource =
+        resource_uri(session.info().public_key(), PUBKY_APP_PATH_PREFIX)
+            .parse()
+            .map_err(|e| PubkyError::invalid(format!("{CONTEXT}: {e}")))?;
+    Ok(!list_page(&directory, None, 1, CONTEXT).await?.is_empty())
 }
 
 /// Read one of the session owner's files through the session, or `None`.
