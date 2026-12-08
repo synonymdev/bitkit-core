@@ -11639,6 +11639,11 @@ public struct PaykitRouteRequest {
      * Fee rate for the wallet's own claim transaction on a swap route.
      */
     public var feeRateSatVb: UInt64
+    /**
+     * How the router ranks the routes that reach the contact; none is `Cheapest`. Only a bitcoin
+     * amount is ranked by mode.
+     */
+    public var mode: PaykitRouteMode?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -11662,13 +11667,18 @@ public struct PaykitRouteRequest {
          */providers: [String], 
         /**
          * Fee rate for the wallet's own claim transaction on a swap route.
-         */feeRateSatVb: UInt64) {
+         */feeRateSatVb: UInt64, 
+        /**
+         * How the router ranks the routes that reach the contact; none is `Cheapest`. Only a bitcoin
+         * amount is ranked by mode.
+         */mode: PaykitRouteMode? = nil) {
         self.amount = amount
         self.contactEndpoints = contactEndpoints
         self.balances = balances
         self.serviceLegs = serviceLegs
         self.providers = providers
         self.feeRateSatVb = feeRateSatVb
+        self.mode = mode
     }
 }
 
@@ -11697,6 +11707,9 @@ extension PaykitRouteRequest: Equatable, Hashable {
         if lhs.feeRateSatVb != rhs.feeRateSatVb {
             return false
         }
+        if lhs.mode != rhs.mode {
+            return false
+        }
         return true
     }
 
@@ -11707,6 +11720,7 @@ extension PaykitRouteRequest: Equatable, Hashable {
         hasher.combine(serviceLegs)
         hasher.combine(providers)
         hasher.combine(feeRateSatVb)
+        hasher.combine(mode)
     }
 }
 
@@ -11726,7 +11740,8 @@ public struct FfiConverterTypePaykitRouteRequest: FfiConverterRustBuffer {
                 balances: FfiConverterSequenceTypePaykitBalance.read(from: &buf), 
                 serviceLegs: FfiConverterSequenceTypeServiceRouteLeg.read(from: &buf), 
                 providers: FfiConverterSequenceString.read(from: &buf), 
-                feeRateSatVb: FfiConverterUInt64.read(from: &buf)
+                feeRateSatVb: FfiConverterUInt64.read(from: &buf), 
+                mode: FfiConverterOptionTypePaykitRouteMode.read(from: &buf)
         )
     }
 
@@ -11737,6 +11752,7 @@ public struct FfiConverterTypePaykitRouteRequest: FfiConverterRustBuffer {
         FfiConverterSequenceTypeServiceRouteLeg.write(value.serviceLegs, into: &buf)
         FfiConverterSequenceString.write(value.providers, into: &buf)
         FfiConverterUInt64.write(value.feeRateSatVb, into: &buf)
+        FfiConverterOptionTypePaykitRouteMode.write(value.mode, into: &buf)
     }
 }
 
@@ -26259,6 +26275,99 @@ extension PaykitRouteError: Foundation.LocalizedError {
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * The user's route preference, as Paykit's route solver ranks routes. Every mode pays from the
+ * wallet's own balance before any service leg.
+ */
+
+public enum PaykitRouteMode {
+    
+    /**
+     * Lowest cost first. Since balances are net of fees, Lightning before on chain, then the
+     * service leg that debits least.
+     */
+    case cheapest
+    /**
+     * Fastest first, within 1% of the amount over the cheapest route.
+     */
+    case fastest
+    /**
+     * Least exposure first: no custodian, then fewer on-chain transactions.
+     */
+    case mostPrivate
+}
+
+
+#if compiler(>=6)
+extension PaykitRouteMode: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePaykitRouteMode: FfiConverterRustBuffer {
+    typealias SwiftType = PaykitRouteMode
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitRouteMode {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .cheapest
+        
+        case 2: return .fastest
+        
+        case 3: return .mostPrivate
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PaykitRouteMode, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .cheapest:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .fastest:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .mostPrivate:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitRouteMode_lift(_ buf: RustBuffer) throws -> PaykitRouteMode {
+    return try FfiConverterTypePaykitRouteMode.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitRouteMode_lower(_ value: PaykitRouteMode) -> RustBuffer {
+    return FfiConverterTypePaykitRouteMode.lower(value)
+}
+
+
+extension PaykitRouteMode: Equatable, Hashable {}
+
+extension PaykitRouteMode: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum PaymentState {
     
@@ -31223,6 +31332,30 @@ fileprivate struct FfiConverterOptionTypeNetwork: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypePaykitRouteMode: FfiConverterRustBuffer {
+    typealias SwiftType = PaykitRouteMode?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypePaykitRouteMode.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypePaykitRouteMode.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePaymentType: FfiConverterRustBuffer {
     typealias SwiftType = PaymentType?
 
@@ -34560,8 +34693,9 @@ public func paykitRouteFilterEndpoints(endpoints: [PaykitEndpoint], network: Net
 }
 /**
  * Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
- * the contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
- * reason. The user never picks the route.
+ * the contact's endpoints, otherwise a service leg, or `None` with a reason. A bitcoin amount is
+ * ranked by Paykit's route solver in `request.mode` (cheapest by default). The user never picks
+ * the route.
  */
 public func paykitRoutePayment(request: PaykitRouteRequest, network: Network)throws  -> PaykitRoute  {
     return try  FfiConverterTypePaykitRoute_lift(try rustCallWithError(FfiConverterTypePaykitRouteError_lift) {
@@ -36743,7 +36877,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_paykit_route_filter_endpoints() != 62962) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 29845) {
+    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 11616) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pre_activity_metadata_from_json() != 61978) {

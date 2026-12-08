@@ -228,13 +228,14 @@ pub async fn route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
-    let service = match paykit_route::route_payment(&request, network, now_unix())
-        .map_err(PubkySwapError::invalid)?
-    {
-        PaykitRoute::Service { leg } => Some(leg),
-        PaykitRoute::None { .. } => None,
-        route => return Ok(route),
-    };
+    let service =
+        match paykit_route::route_payment(&request, network, now_unix().saturating_mul(1_000))
+            .map_err(PubkySwapError::invalid)?
+        {
+            PaykitRoute::Service { leg } => Some(leg),
+            PaykitRoute::None { .. } => None,
+            route => return Ok(route),
+        };
     // A swap delivers bitcoin on chain, so only a bitcoin amount takes one.
     let onchain = (request.amount.asset == "btc")
         .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
@@ -261,7 +262,7 @@ pub async fn route_paykit_payment(
         _ => None,
     };
     Ok(
-        router::cheaper_route(service, swap).unwrap_or_else(|| PaykitRoute::None {
+        router::cheaper_route(service, swap, request.mode).unwrap_or_else(|| PaykitRoute::None {
             reason: if onchain.is_none() {
                 "No balance can reach an endpoint this contact accepts."
             } else if request.providers.is_empty() {
@@ -1559,6 +1560,7 @@ mod tests {
             balances: vec![],
             providers: vec![],
             fee_rate_sat_vb: 2,
+            mode: None,
             service_legs,
         }
     }
@@ -1801,6 +1803,7 @@ mod live_tests {
             }],
             providers: std::mem::take(&mut providers),
             fee_rate_sat_vb: 2,
+            mode: None,
             service_legs: vec![],
         };
         let route = route_paykit_payment(request, bitcoin::Network::Regtest, MNEMONIC.into(), None)
