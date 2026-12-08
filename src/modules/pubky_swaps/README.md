@@ -4,30 +4,39 @@ Routes a Paykit payment through a [Pubky Swaps](https://github.com/coreyphillips
 provider when no balance the wallet holds reaches an endpoint the contact published. The user
 never picks the swap: the router does, and the review screen shows the route.
 
-The first route is a reverse swap: the wallet pays over Lightning, the provider locks bitcoin on
-chain, and this module claims it straight to the contact's on-chain address. The contact receives
-exactly the amount asked for (`exact_out`): the lock covers the wallet's own claim fee.
+The supported route is a reverse swap. The wallet pays over Lightning, the provider locks bitcoin
+on chain, and the wallet claims it directly to the contact's address. The lock covers the exact
+payment and a claim fee reserve. The wallet recovers any unused reserve as on-chain change.
 
 ## Flow
 
 | Step | Paykit Capabilities | pubky-swap message | Owner |
 |------|---------------------|--------------------|-------|
-| Pick a route | router (§9.1) | `OfferRequest` → `Offer` | `pubky_swaps_route_paykit_payment` |
+| Pick a route | router (§9.1) | `OfferRequest` → `Offer` | `pubky_swaps_route_paykit_payment_with_change` |
 | Ask for a price | `rfq` → `quote` | `paykit-cap.rfq` → signed `paykit-cap.quote` | same call, up to 3 providers |
 | Commit | `commit` → `contract` | `paykit-cap.commit` → signed `paykit-cap.contract` | `pubky_swaps_commit_route` |
 | Fund | funding is the acceptance | hold invoice | **App** pays the invoice from spending |
 | Claim | evidence from the rail | claim with the preimage | `pubky_swaps_advance` |
 
-`pubky_swaps_route_paykit_payment` returns `Direct` when a balance reaches one of the contact's
-endpoints, so the app only swaps when it must.
+## Mainnet and legacy callers
+
+For a mainnet swap, call `pubky_swaps_route_paykit_payment_with_change` with a positive
+`fee_rate_sat_vb` and a fresh change address controlled by the wallet. The module checks the
+network and script type and rejects a change address equal to the destination. The caller must
+ensure it owns the change address. The contact's address must match its advertised endpoint
+(P2TR, P2WPKH, P2SH or P2PKH), and the payment must clear the dust threshold.
+
+The legacy `pubky_swaps_route_paykit_payment` can still return a direct or service route on
+mainnet. It offers fixed-fee swaps only on other networks. Mainnet commits require a fee reserve.
+Existing records without a fee plan retain their fixed fee and can be rebroadcast without a bump.
 
 ## Service routes
 
-The direct-pay check and the service legs live in the `paykit_route` module
-(`paykit_route_payment`). `pubky_swaps_route_paykit_payment` runs the same check first; when no
-balance reaches the contact, it asks the providers for a swap quote and returns whichever of the
-cheapest live service leg and the swap costs less in fees. A swap wins a tie, since a hash lock
-needs no one's trust.
+Both entry points use `paykit_route_payment`'s direct-pay check first. When a balance can reach
+the contact, the router returns `Direct`. Otherwise it compares the swap's maximum quoted cost,
+including the full claim reserve, with the cheapest eligible BTC service leg. The swap wins a
+tie and takes precedence over a service leg in another asset. A usable service leg remains
+available if the swap quote fails.
 
 ## Signed terms
 
@@ -70,46 +79,71 @@ payloads over this carrier.
   user's Pubky identity.
 - The index is not secret: the swap request carries it as `owner_ref`, which the provider keeps and
   lists back (`swap-list-v1`).
-- `<base>/pubky_swaps/<swap_id>.json` holds the contract, the index and the signed claim, whose
-  witness carries the preimage before the claim is broadcast; it is synced before the invoice
-  reaches the app, and the claim before it is broadcast.
+- The module syncs the contract and index to `<base>/pubky_swaps/<swap_id>.json` before returning
+  the invoice. It saves each signed claim, including the preimage in its witness, before broadcast.
+  A fee plan also records the change address, starting rate, last signed fee and block height.
 
 ## Restore
 
-`pubky_swaps_restore` rebuilds the swaps a wallet started when it has only its seed. The providers
-that advertise `swap-list-v1`, asked at once, list the swaps they hold for the wallet's swap
-identity; the wallet derives each swap's keys from the index in its `owner_ref` and checks the
-network, the payment hash and the contract against them. The listing is the provider's word, so the
-amount is checked against what the wallet holds: a swap gets a record only when the app's
-`sent_payments` holds its hash, for no more than the lockup plus the most fees the wallet accepts,
-and no other record holds that hash.
+`pubky_swaps_restore` needs the seed, the app's `sent_payments` and provider listings from
+`swap-list-v1`. The wallet derives each swap's keys from the index in its `owner_ref` and checks
+the network, payment hash and contract. It creates a record only for a matching Lightning payment
+within the provider fee limit and only if no existing record holds that hash.
 
-The listing does not carry the contact's address, so a restored swap claims to a payout address the
-app passes, the wallet's own. A claim the provider says it saw counts only once the chain shows it
-with the preimage in its witness. Until then it counts only when the app's payment for it is
-`settled`, so the preimage is public: the wallet then claims again once the lockup has its
-confirmations, past the window too. With the payment pending, the listing counts for nothing. Finished swaps, other wallets' swaps and swaps without this wallet's `owner_ref`
-get no record. The report names the swaps restored, those already on record, those finished, and
-the providers whose list was not read in full, for a later restore. `pubky_swaps_advance` then
-drives each restored and known swap.
+**Recovery from a seed cannot reconstruct the contact's address.** If a new claim is needed,
+the wallet sweeps the lockup to its own `payout_address`. On mainnet the sweep can raise its fee
+from that single output, capped at 20% of the lockup and 1,000 sat/vB for the estimated size.
+Other networks use a fixed recovery fee. A recovered claim alone cannot establish that the
+contact was paid. Check the confirmed outputs before deciding whether to pay again.
+
+An existing local record keeps its destination and fee plan. For a quoted route with a reserve,
+the module rejects a claim that lacks the exact contact output, including a sweep by another
+device. If a provider lists a claim missing from chain history, only a matching settled Lightning
+payment establishes that the preimage is public. The wallet can then claim after the lockup
+reaches the required depth, even past the usual cutoff. A pending payment gives no such permission.
+
+Finished swaps, other wallets' swaps and swaps without this wallet's `owner_ref` get no new
+record. Advance restored and unfinished known swaps with `pubky_swaps_advance`. Retry providers
+in `incomplete_providers`, including any beyond the first 30 in a call.
 
 ## Claim
 
-`pubky_swaps_advance` claims the lockup once it has its confirmations and while the timeout is more
-than 6 blocks away, then reports `ClaimBroadcast` once a server took the claim, until it confirms,
-and `Claimed` after. Each call checks the HTLC's history: a claim that dropped out of the mempool is
-broadcast again, and a spend without the preimage in its witness (the provider's refund) or a
-lockup that never came before the timeout ends in `Failed`. The claim's fee is
-fixed when the route is quoted and is never bumped, so swap routes are refused on mainnet.
+Call `pubky_swaps_advance` until the swap reaches a terminal state. The first disclosure of the
+preimage requires more than six blocks before timeout and the provider's required lockup depth,
+with a floor of two confirmations on mainnet and one elsewhere. `ClaimBroadcast` means the server
+accepted a claim or it appeared in chain history. Its transaction ID may change. The module waits
+for the same depth before reporting `Claimed` or treating a provider refund as final. If no
+claim was attempted, an absent lockup at timeout or an expired claim window leads to `Failed`.
+
+### Claim fees and replacements
+
+For a route with change, `claim_fee_sat` is the maximum claim fee. The starting rate is at least
+2 sat/vB. The reserve uses the estimated two-output claim size and the lowest of four times the
+starting rate, 1,000 sat/vB and the rate affordable with 20% of the payment amount. The provider's
+fees are separate. `total_fee_sat` includes the entire reserve and excludes Lightning routing fees.
+
+On mainnet the module checks Electrum's genesis block and requires a usable three-block fee
+estimate at commit and before first disclosure. The first claim must leave enough for a non-dust
+change output and at least a 1 sat/vB increase. After an accepted or observed broadcast the wallet
+can keep trying even if estimates disappear or the cutoff passes. If the first broadcast outcome
+is uncertain at the cutoff, the wallet waits for evidence of a spend or settlement. Keep calling
+`pubky_swaps_advance` while the outcome is unresolved.
+
+Each advance checks for dropped or unconfirmed claims. The wallet can rebroadcast at the same fee
+or use replace-by-fee (RBF) at a higher tip, at most once per height. A replacement spends only
+the lockup and reduces only change. If the remainder would be dust, the claim uses the full
+reserve and omits change. At the cap the wallet can retry the claim but cannot increase its fee
+further. Timely confirmation is not guaranteed.
 
 ## Wakes
 
 The claim needs the wallet running once the lockup has its confirmations. A reverse quote asks for
 `claimable-hint-v1` when the provider's offer lists it, and `pubky_swaps_commit_route` reports
-`provider_takes_wake` when the offer also lists `swap-wake-v1`. The app then creates a wake grant
-for `swap.claimable` (`wake_create_grant`) and hands it over with
-`pubky_swaps_send_wake_capability`. The provider wakes the device once, through the gateway, when
-the lockup reaches depth. The app revokes the grant when the swap ends.
+`provider_takes_wake` when the offer also lists `swap-wake-v1`. Grant management is optional and
+belongs to the app. To request a wake, create a `swap.claimable` grant with `wake_create_grant`,
+pass it to `pubky_swaps_send_wake_capability` and revoke it when the swap ends. Records rebuilt
+from provider listings cannot accept a wake grant. Keep polling and resume on restart even if a
+grant was sent. A wake can be missed and does not drive fee replacements.
 
 The provider answers with the swap's snapshot, and the call returns its `claimable` flag: a swap
 already claimable gets no wake, so the app advances it now. The flag is a hint only;
@@ -127,6 +161,6 @@ secret, so it stays out of the swap record, logs and errors, including a provide
   so a delegated signer is checked against the generation published now.
 - **Submarine routes** (savings to a Lightning-only contact) and USDT. Pubky Swaps is Bitcoin and
   Lightning only.
-- **Refunds and recovery:** a reverse swap needs no wallet refund (the provider cancels its hold
-  invoice). A restore rebuilds swaps from providers' listings, within their retention window, and
-  claims them to the wallet's own address; swap records are not in the wallet backup.
+- **Recovery limits.** Seed recovery depends on provider retention and the wallet's Lightning
+  payment history. If a provider refunds after learning the preimage, the Lightning payment may
+  already have settled. A failed claim alone does not establish that the wallet got its money back.

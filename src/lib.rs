@@ -3564,6 +3564,31 @@ pub async fn pubky_swaps_route_paykit_payment(
     .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
+/// Route a payment with a wallet change address for unused claim fee reserves.
+/// Each replacement preserves the exact amount to the contact.
+#[uniffi::export]
+pub async fn pubky_swaps_route_paykit_payment_with_change(
+    request: PaykitRouteRequest,
+    network: Network,
+    change_address: String,
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PaykitRoute, PubkySwapError> {
+    let rt = ensure_runtime();
+    rt.spawn(async move {
+        pubky_swaps::route_paykit_payment_with_change(
+            request,
+            network.into(),
+            change_address,
+            mnemonic,
+            bip39_passphrase,
+        )
+        .await
+    })
+    .await
+    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
+}
+
 /// Commit to a routed quote and get the hold invoice to pay. The provider's contract and invoice
 /// are checked against the quote and the wallet's own keys before they are returned.
 #[uniffi::export]
