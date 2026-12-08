@@ -43,6 +43,7 @@ impl Default for PubkyClientConfig {
 struct ClientState {
     pubky: Pubky,
     auth_relay_url: Option<Url>,
+    request_timeout: Duration,
 }
 
 static CLIENT: Lazy<RwLock<Option<Arc<ClientState>>>> = Lazy::new(|| RwLock::new(None));
@@ -134,6 +135,7 @@ fn build_client(config: &PubkyClientConfig) -> Result<ClientState, PubkyError> {
     Ok(ClientState {
         pubky: Pubky::with_client(client),
         auth_relay_url,
+        request_timeout: Duration::from_secs(config.request_timeout_secs),
     })
 }
 
@@ -164,6 +166,11 @@ pub(crate) fn get_pubky() -> Result<Pubky, PubkyError> {
 /// The grant-auth relay set by the client config, or `None` for Pubky's default.
 pub(crate) fn auth_relay_url() -> Result<Option<Url>, PubkyError> {
     Ok(state()?.auth_relay_url.clone())
+}
+
+/// The request timeout of the shared client.
+pub(crate) fn request_timeout() -> Result<Duration, PubkyError> {
+    Ok(state()?.request_timeout)
 }
 
 fn secret_key(secret: &str) -> [u8; 32] {
