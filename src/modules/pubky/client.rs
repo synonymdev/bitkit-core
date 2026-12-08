@@ -335,6 +335,25 @@ pub(crate) async fn remember_session(session_secret: &str, session: PubkySession
     *session_slot(session_secret).lock().await = Some(Arc::new(session));
 }
 
+/// Forget the live session for `session_secret` unless a call is using it.
+///
+/// A call holds its session's `Arc` until it ends, so a cached session held
+/// only by the cache is idle. A session in use stays: dropping it would make
+/// the next call mint a new bearer under the running one.
+pub(crate) async fn forget_idle_session(session_secret: &str) {
+    let slot = sessions().get(&secret_key(session_secret)).cloned();
+    if let Some(slot) = slot {
+        let mut cached = slot.lock().await;
+        if cached
+            .as_ref()
+            .is_some_and(|session| Arc::strong_count(session) == 1)
+        {
+            *cached = None;
+        }
+    }
+    prune_slot(session_secret);
+}
+
 /// Forget the live session for `session_secret`.
 pub(crate) async fn forget_session(session_secret: &str) {
     let slot = sessions().get(&secret_key(session_secret)).cloned();
