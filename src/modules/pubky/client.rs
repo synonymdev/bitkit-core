@@ -227,7 +227,7 @@ where
 ///
 /// Other failures never repeat the call: a lost response may come after the
 /// homeserver applied a write.
-fn may_be_dead_session(err: &PubkyError) -> bool {
+pub(super) fn may_be_dead_session(err: &PubkyError) -> bool {
     matches!(err, PubkyError::Identity { .. })
 }
 
@@ -292,5 +292,8 @@ pub(crate) async fn remember_session(session_secret: &str, session: PubkySession
 
 /// Forget the live session for `session_secret`.
 pub(crate) async fn forget_session(session_secret: &str) {
-    *session_slot(session_secret).lock().await = None;
+    let slot = sessions().get(&secret_key(session_secret)).cloned();
+    if let Some(slot) = slot {
+        *slot.lock().await = None;
+    }
 }

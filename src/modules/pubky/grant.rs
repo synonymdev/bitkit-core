@@ -299,7 +299,7 @@ pub(super) async fn check_auth_approval(
         return Ok(None);
     };
     let identity = signer.public_key();
-    let mut published = published_homeserver(signer, false).await?;
+    let mut published = published_homeserver(signer).await?;
     if published.is_none() {
         // SECURITY: read the caches before the network is asked; the network
         // can return an older record that names no homeserver, which this
@@ -308,8 +308,8 @@ pub(super) async fn check_auth_approval(
         // SECURITY: the lookup answers from this client's cache while the
         // cached record is fresh; "no record" only counts once the network
         // was asked.
-        if refresh_identity_record(&identity, false).await? {
-            published = published_homeserver(signer, false).await?;
+        if refresh_identity_record(&identity).await? {
+            published = published_homeserver(signer).await?;
         }
     }
     let requested = &signup.params().homeserver;
@@ -471,23 +471,17 @@ fn signup_error(context: &str, err: pubky::Error) -> PubkyError {
 }
 
 /// The homeserver the signer's identity record names, read cache first.
-async fn published_homeserver(
-    signer: &PubkySigner,
-    retryable: bool,
-) -> Result<Option<PublicKey>, PubkyError> {
+async fn published_homeserver(signer: &PubkySigner) -> Result<Option<PublicKey>, PubkyError> {
     signer
         .pkdns()
         .get_homeserver()
         .await
-        .map_err(|e| lookup_error("resolve Pubky homeserver record", e, retryable))
+        .map_err(|e| PubkyError::identity(describe("resolve Pubky homeserver record", &e)))
 }
 
 /// Ask the network for the identity record, bypassing this client's cache, and
 /// return whether it holds one. A newer record replaces the cached one.
-async fn refresh_identity_record(
-    identity: &PublicKey,
-    retryable: bool,
-) -> Result<bool, PubkyError> {
+async fn refresh_identity_record(identity: &PublicKey) -> Result<bool, PubkyError> {
     match get_pubky()?
         .client()
         .pkarr()
@@ -496,11 +490,10 @@ async fn refresh_identity_record(
     {
         Ok(_) => Ok(true),
         Err(ResolveError::NotFound) => Ok(false),
-        Err(e) => Err(lookup_error(
+        Err(e) => Err(PubkyError::identity(describe(
             "resolve Pubky identity record",
-            e.into(),
-            retryable,
-        )),
+            &e.into(),
+        ))),
     }
 }
 
@@ -571,14 +564,6 @@ async fn ensure_homeserver_record_absent(identity: &PublicKey) -> Result<bool, P
             "resolve Pubky identity record",
             &e.into(),
         ))),
-    }
-}
-
-fn lookup_error(context: &str, err: pubky::Error, retryable: bool) -> PubkyError {
-    if retryable {
-        retryable_or_identity(context, err)
-    } else {
-        PubkyError::identity(describe(context, &err))
     }
 }
 

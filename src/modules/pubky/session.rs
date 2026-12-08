@@ -155,7 +155,10 @@ pub async fn pubky_session_list(
 ///
 /// Only a rejection lets [`with_session`] restore the session and repeat the
 /// call: another failure may come after the homeserver applied a write.
-fn session_error(err: pubky::Error, other: impl FnOnce(String) -> PubkyError) -> PubkyError {
+pub(super) fn session_error(
+    err: pubky::Error,
+    other: impl FnOnce(String) -> PubkyError,
+) -> PubkyError {
     match super::errors::server_status(&err) {
         Some(401 | 403) => {
             PubkyError::identity(super::errors::describe("Pubky session rejected", &err))
