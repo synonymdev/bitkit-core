@@ -65,6 +65,24 @@ pub struct PaykitRouteRequest {
     pub providers: Vec<String>,
     /// Fee rate for the wallet's own claim transaction on a swap route.
     pub fee_rate_sat_vb: u64,
+    /// How the router ranks the routes that reach the contact; none is `Cheapest`. Only a bitcoin
+    /// amount is ranked by mode.
+    #[uniffi(default = None)]
+    pub mode: Option<PaykitRouteMode>,
+}
+
+/// The user's route preference, as Paykit's route solver ranks routes. Every mode pays from the
+/// wallet's own balance before any service leg.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
+pub enum PaykitRouteMode {
+    /// Lowest cost first. Since balances are net of fees, Lightning before on chain, then the
+    /// service leg that debits least.
+    #[default]
+    Cheapest,
+    /// Fastest first, within 1% of the amount over the cheapest route.
+    Fastest,
+    /// Least exposure first: no custodian, then fewer on-chain transactions.
+    MostPrivate,
 }
 
 impl PaykitRouteRequest {

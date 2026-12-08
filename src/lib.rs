@@ -98,7 +98,8 @@ pub use modules::lnurl;
 pub use modules::onchain;
 pub use modules::paykit_route::{
     PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,
-    PaykitRoute, PaykitRouteError, PaykitRouteRequest, ServiceRouteLeg, SkippedPaykitEndpoint,
+    PaykitRoute, PaykitRouteError, PaykitRouteMode, PaykitRouteRequest, ServiceRouteLeg,
+    SkippedPaykitEndpoint,
 };
 pub use modules::scanner::{DecodingError, LnurlPayData, Scanner};
 pub use modules::seedqr::{decode_compact_seed_qr, decode_standard_seed_qr, SeedQrError};
@@ -4062,17 +4063,18 @@ pub fn paykit_route_filter_endpoints(
 }
 
 /// Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
-/// the contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
-/// reason. The user never picks the route.
+/// the contact's endpoints, otherwise a service leg, or `None` with a reason. A bitcoin amount is
+/// ranked by Paykit's route solver in `request.mode` (cheapest by default). The user never picks
+/// the route.
 #[uniffi::export]
 pub fn paykit_route_payment(
     request: PaykitRouteRequest,
     network: Network,
 ) -> Result<PaykitRoute, PaykitRouteError> {
-    let now_unix = std::time::SystemTime::now()
+    let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs());
-    modules::paykit_route::route_payment(&request, network.into(), now_unix)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    modules::paykit_route::route_payment(&request, network.into(), now_ms)
 }
 
 #[cfg(test)]
