@@ -373,19 +373,70 @@ async fn ensure_sign_up_keeps_homeserver(
     signer: &PubkySigner,
     requested: &PublicKey,
 ) -> Result<(), PubkyError> {
-    // A cached record may predate a move to another homeserver made from
-    // another device, so ask the network first; the lookup then answers from
-    // the newest record found.
-    refresh_identity_record(&signer.public_key(), true).await?;
-    let published = published_homeserver(signer, true).await?;
-    match published {
-        Some(published) if published != *requested => Err(PubkyError::refused(format!(
-            "Pubky signup homeserver `{}` did not match published homeserver `{}`; sign in instead",
-            requested.z32(),
-            published.z32(),
-        ))),
+    ensure_newest_record_names(&signer.public_key(), requested).await
+}
+
+/// Fail when the newest identity record found on the network or in the PKARR
+/// caches names a homeserver other than `requested`.
+///
+/// Either source alone can hold an older record than the other: a cached record
+/// may predate a move made from another device, and a relay may still answer
+/// with a record older than one this client already saw.
+async fn ensure_newest_record_names(
+    identity: &PublicKey,
+    requested: &PublicKey,
+) -> Result<(), PubkyError> {
+    let client = get_pubky()?.client().clone();
+    let pkarr = client.pkarr();
+    // Read the caches before network resolution can refresh them.
+    let cached = pkarr.resolve(identity, ResolvePolicy::CacheOnly).await;
+    let network = pkarr.resolve(identity, ResolvePolicy::NetworkOnly).await;
+    match newest_record_for_signup(network, cached)?
+        .as_ref()
+        .and_then(record_homeserver)
+    {
+        Some(published)
+            if PublicKey::try_from_z32(&published).ok().as_ref() != Some(requested) =>
+        {
+            Err(PubkyError::refused(format!(
+                "Pubky signup homeserver `{}` did not match published homeserver `{published}`; sign in instead",
+                requested.z32(),
+            )))
+        }
         _ => Ok(()),
     }
+}
+
+/// The newest identity record of the network's and the caches' answers, or
+/// `None` when neither has one. Fails when the network gave no answer: the
+/// cache alone may hold an older record than the one the network has.
+pub(super) fn newest_record_for_signup(
+    network: Result<pubky::pkarr::SignedPacket, ResolveError>,
+    cached: Result<pubky::pkarr::SignedPacket, ResolveError>,
+) -> Result<Option<pubky::pkarr::SignedPacket>, PubkyError> {
+    let failed = |e: ResolveError| retryable_or_identity("resolve Pubky identity record", e.into());
+    let network = match network {
+        Err(e @ (ResolveError::NotFound | ResolveError::InvalidSignedPacket { .. })) => Err(e),
+        Err(e) => return Err(failed(e)),
+        network => network,
+    };
+    match newest_identity_packet(network, cached) {
+        Ok(packet) => Ok(Some(packet)),
+        Err(ResolveError::NotFound) => Ok(None),
+        Err(e) => Err(failed(e)),
+    }
+}
+
+/// The `_pubky` target an identity record names, as written.
+pub(super) fn record_homeserver(packet: &pubky::pkarr::SignedPacket) -> Option<String> {
+    use pubky::pkarr::dns::rdata::RData;
+    packet
+        .resource_records("_pubky")
+        .find_map(|record| match &record.rdata {
+            RData::SVCB(svcb) => Some(svcb.target.to_string()),
+            RData::HTTPS(https) => Some(https.0.target.to_string()),
+            _ => None,
+        })
 }
 
 /// Create the account on `homeserver`, or republish the homeserver record when
@@ -397,11 +448,16 @@ async fn ensure_pubky_account(
 ) -> Result<(), PubkyError> {
     match signer.signup(homeserver, signup_code).await {
         Ok(()) => Ok(()),
-        Err(e) if server_status(&e) == Some(409) => signer
-            .pkdns()
-            .publish_homeserver_force(Some(homeserver))
-            .await
-            .map_err(|e| signup_error("restore Pubky homeserver record", e)),
+        Err(e) if server_status(&e) == Some(409) => {
+            // Another device may have moved the identity since the check before
+            // the signup; never point it back at this homeserver.
+            ensure_newest_record_names(&signer.public_key(), homeserver).await?;
+            signer
+                .pkdns()
+                .publish_homeserver_force(Some(homeserver))
+                .await
+                .map_err(|e| signup_error("restore Pubky homeserver record", e))
+        }
         Err(e) => Err(signup_error("sign up Pubky identity", e)),
     }
 }
