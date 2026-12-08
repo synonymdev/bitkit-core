@@ -1,7 +1,7 @@
 use crate::activity::{
     Activity, ActivityError, ActivityFilter, ActivityTags, ClosedChannelDetails,
     CrossChainTransfer, LightningActivity, OnchainActivity, PaymentState, PaymentType,
-    PreActivityMetadata, SortDirection, TransactionDetails, TxInput, TxOutput,
+    PreActivityMetadata, SortDirection, TransactionDetails, TxInput, TxOutput, DEFAULT_WALLET_ID,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json;
@@ -982,12 +982,7 @@ impl ActivityDB {
         })?;
 
         if activity.tx_type == PaymentType::Received {
-            let _ = self.transfer_pre_activity_metadata_to_activity(
-                &wallet_id,
-                &activity.address,
-                &activity.id,
-                true,
-            );
+            let _ = self.transfer_receive_metadata_to_activity(&wallet_id, activity, &activity.id);
         } else if activity.tx_type == PaymentType::Sent {
             let _ = self.transfer_pre_activity_metadata_to_activity(
                 &wallet_id,
@@ -1249,22 +1244,27 @@ impl ActivityDB {
                     })?;
 
                 if preserve_fee_rate {
-                    let search_by_address = activity.tx_type == PaymentType::Received;
-                    let search_key = if search_by_address {
-                        &activity.address
+                    let found = if activity.tx_type == PaymentType::Received {
+                        Self::find_receive_metadata_in_connection(
+                            &tx,
+                            &wallet_id,
+                            activity,
+                            &activity_id,
+                        )?
                     } else {
-                        &activity.tx_id
+                        Self::get_pre_activity_metadata_in_connection(
+                            &tx,
+                            &wallet_id,
+                            &activity.tx_id,
+                            false,
+                        )?
+                        .map(|metadata| (activity.tx_id.clone(), false, metadata))
                     };
-                    if let Some(metadata) = Self::get_pre_activity_metadata_in_connection(
-                        &tx,
-                        &wallet_id,
-                        search_key,
-                        search_by_address,
-                    )? {
+                    if let Some((search_key, search_by_address, metadata)) = found {
                         Self::transfer_pre_activity_metadata_in_transaction(
                             &tx,
                             &wallet_id,
-                            search_key,
+                            &search_key,
                             &activity_id,
                             search_by_address,
                             metadata,
@@ -2559,7 +2559,8 @@ impl ActivityDB {
     }
 
     /// Add pre-activity metadata for an onchain address or lightning invoice.
-    /// Receive metadata replaces previous receive metadata for the same wallet and address.
+    /// Main-wallet receive metadata replaces previous receive metadata for the same address; a
+    /// hardware wallet's receive rows replace only the row with the same payment id.
     pub fn add_pre_activity_metadata(
         &mut self,
         pre_activity_metadata: &PreActivityMetadata,
@@ -2584,7 +2585,7 @@ impl ActivityDB {
                 error_details: format!("Failed to start transaction: {}", e),
             })?;
 
-        if pre_activity_metadata.is_receive {
+        if pre_activity_metadata.is_receive && wallet_id == DEFAULT_WALLET_ID {
             if let Some(ref address) = pre_activity_metadata.address {
                 if !address.is_empty() {
                     tx.execute(
@@ -2797,7 +2798,10 @@ impl ActivityDB {
         Ok(())
     }
 
-    /// Bulk upsert pre-activity metadata for backup/restore
+    /// Bulk upsert pre-activity metadata for backup/restore.
+    /// A main-wallet receive row replaces every main-wallet receive row at its address. A hardware
+    /// wallet can reuse an address across payments, so its receive rows replace only the row with
+    /// the same payment id.
     pub fn upsert_pre_activity_metadata(
         &mut self,
         pre_activity_metadata: &[PreActivityMetadata],
@@ -2840,7 +2844,7 @@ impl ActivityDB {
                     }
                 })?;
 
-                if metadata.is_receive {
+                if metadata.is_receive && wallet_id == DEFAULT_WALLET_ID {
                     if let Some(address) = &metadata.address {
                         if !address.is_empty() {
                             delete_receive_address_stmt
@@ -3117,6 +3121,95 @@ impl ActivityDB {
         Ok(tags)
     }
 
+    fn transfer_receive_metadata_to_activity(
+        &mut self,
+        wallet_id: &str,
+        activity: &OnchainActivity,
+        activity_id: &str,
+    ) -> Result<Vec<String>, ActivityError> {
+        let Some((search_key, search_by_address, metadata)) =
+            Self::find_receive_metadata_in_connection(
+                &self.conn,
+                wallet_id,
+                activity,
+                activity_id,
+            )?
+        else {
+            return Ok(Vec::new());
+        };
+
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to start transaction: {}", e),
+            })?;
+        let tags = Self::transfer_pre_activity_metadata_in_transaction(
+            &tx,
+            wallet_id,
+            &search_key,
+            activity_id,
+            search_by_address,
+            metadata,
+        )?;
+        tx.commit().map_err(|e| ActivityError::DataError {
+            error_details: format!("Failed to commit transaction: {}", e),
+        })?;
+        Ok(tags)
+    }
+
+    /// Finds the pending receive row an on-chain receive consumes, with the key that consumes it.
+    ///
+    /// The main wallet keeps one receive row per address, so it takes the row at the address and
+    /// consumes every receive row there. A hardware wallet can reuse an address across payments,
+    /// so it takes only this payment's row and consumes that row alone: the row whose payment id
+    /// is the activity id, else the row for the activity's txid, else a row at the address that
+    /// names no transaction. A row naming another transaction is never applied.
+    fn find_receive_metadata_in_connection(
+        conn: &Connection,
+        wallet_id: &str,
+        activity: &OnchainActivity,
+        activity_id: &str,
+    ) -> Result<Option<(String, bool, PreActivityMetadata)>, ActivityError> {
+        let wallet_id = Self::normalize_wallet_id(wallet_id)?;
+        if wallet_id == DEFAULT_WALLET_ID {
+            return Ok(Self::get_pre_activity_metadata_in_connection(
+                conn,
+                &wallet_id,
+                &activity.address,
+                true,
+            )?
+            .map(|metadata| (activity.address.clone(), true, metadata)));
+        }
+
+        let payment_id: Option<String> = conn
+            .query_row(
+                "SELECT payment_id FROM pre_activity_metadata
+                 WHERE wallet_id = ?1 AND is_receive = 1 AND (
+                    payment_id = ?2
+                    OR tx_id = NULLIF(?3, '')
+                    OR (address = NULLIF(?4, '') AND (tx_id IS NULL OR tx_id = ''))
+                 )
+                 ORDER BY CASE WHEN payment_id = ?2 THEN 0 WHEN tx_id = NULLIF(?3, '') THEN 1 ELSE 2 END,
+                    created_at, payment_id
+                 LIMIT 1",
+                rusqlite::params![&wallet_id, activity_id, &activity.tx_id, &activity.address],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ActivityError::RetrievalError {
+                error_details: format!("Failed to find receive metadata: {}", e),
+            })?;
+        let Some(payment_id) = payment_id else {
+            return Ok(None);
+        };
+
+        Ok(
+            Self::get_pre_activity_metadata_in_connection(conn, &wallet_id, &payment_id, false)?
+                .map(|metadata| (payment_id, false, metadata)),
+        )
+    }
+
     fn transfer_pre_activity_metadata_in_transaction(
         tx: &Transaction<'_>,
         wallet_id: &str,
@@ -3222,12 +3315,8 @@ impl ActivityDB {
 
         match activity.tx_type {
             PaymentType::Received => {
-                let _ = self.transfer_pre_activity_metadata_to_activity(
-                    &wallet_id,
-                    &activity.address,
-                    activity_id,
-                    true,
-                );
+                let _ =
+                    self.transfer_receive_metadata_to_activity(&wallet_id, activity, activity_id);
             }
             PaymentType::Sent => {
                 let _ = self.transfer_pre_activity_metadata_to_activity(
