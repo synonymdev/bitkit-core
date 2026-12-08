@@ -219,7 +219,9 @@ pub async fn pubky_start_grant_auth(
         request_id.clone(),
         caps.clone(),
     );
-    let ack_grace = 3 * request_timeout()?;
+    let ack_grace = request_timeout()?
+        .saturating_mul(3)
+        .min(MAX_REQUEST_LIFETIME);
     tokio::spawn(async move {
         let result = complete(
             flow,
@@ -255,7 +257,9 @@ pub async fn pubky_start_grant_auth(
             if !is_entry(&requests, &id, &slot) {
                 return;
             }
-            let request = requests.remove(&id).expect("checked above");
+            let Some(request) = requests.remove(&id) else {
+                return;
+            };
             let taken = lock(&request.outcome).take();
             match taken {
                 Some(Ok(session)) if !request.collected => Some(session),
@@ -292,7 +296,7 @@ async fn complete(
     // An approval the relay hands out within the hour reaches this wait within
     // two request timeouts (reading the poll's answer, then acknowledging it,
     // after which the relay no longer holds it), so the wait runs `ack_grace`,
-    // three request timeouts, past the hour.
+    // three request timeouts (an hour at most), past the hour.
     let deadline = tokio::time::Instant::now() + MAX_REQUEST_LIFETIME + ack_grace;
     // Subscribed before the first check, so no cancel slips between the check
     // and the wait.
@@ -320,13 +324,20 @@ async fn complete(
                 }
             }
             Err(e) if is_relay_failure(&e, relay) => {
+                let expired = matches!(
+                    e,
+                    pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired)
+                );
                 return Err(match super::errors::server_status(&e) {
                     Some(_) => PubkyError::transport(describe(
                         "poll the Pubky auth relay or complete the approval",
                         &e,
                     )),
+                    None if expired => {
+                        PubkyError::transport(describe("poll the Pubky auth relay", &e))
+                    }
                     None => retryable_or_identity("poll the Pubky auth relay", e),
-                })
+                });
             }
             Err(e) => {
                 return Err(PubkyError::AuthFailed {
