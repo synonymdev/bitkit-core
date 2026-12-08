@@ -64,7 +64,7 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<[u8; 32], SessionSlot>> 
 }
 
 /// The slot for `session_secret`, created when missing.
-fn session_slot(session_secret: &str) -> SessionSlot {
+pub(super) fn session_slot(session_secret: &str) -> SessionSlot {
     sessions()
         .entry(secret_key(session_secret))
         .or_default()
