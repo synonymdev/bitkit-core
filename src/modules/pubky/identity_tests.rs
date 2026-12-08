@@ -563,15 +563,12 @@ fn directory_listing_keeps_escaped_segments_escaped_once() {
 }
 
 #[test]
-fn passing_http_errors_leave_a_grant_request_retryable() {
+fn http_errors_leave_a_grant_request_retryable() {
     use super::grant_request::is_relay_failure;
     let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
-    for status in [400, 404, 429, 502, 503] {
+    // A relay's error looks like a homeserver's, a rejection included.
+    for status in [400, 401, 403, 404, 429, 502, 503] {
         assert!(is_relay_failure(&server_error(status, ""), Some(&relay)));
-    }
-    // Only a homeserver rejects a grant.
-    for status in [401, 403] {
-        assert!(!is_relay_failure(&server_error(status, ""), Some(&relay)));
     }
 }
 
