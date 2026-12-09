@@ -117,7 +117,7 @@ impl fmt::Debug for PubkyGrantAuthRequest {
 /// Start a grant auth request for `capabilities` under `client_id`.
 ///
 /// The request waits for the signer's approval from here on, in the
-/// background for an hour, plus three request timeouts so that an approval
+/// background for an hour, plus three request timeouts (an hour at most) so that an approval
 /// the relay was handing out at the hour completes (an approval first sent in
 /// that time also counts), then keeps its result for ten minutes, for
 /// every [`pubky_await_grant_auth`] in that time, unless
