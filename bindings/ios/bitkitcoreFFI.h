@@ -1575,6 +1575,11 @@ RustBuffer uniffi_bitkitcore_fn_func_pubky_secret_key_from_mnemonic(RustBuffer m
 uint64_t uniffi_bitkitcore_fn_func_pubky_session_delete(RustBuffer session_secret, RustBuffer path
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_GET
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_GET
+uint64_t uniffi_bitkitcore_fn_func_pubky_session_get(RustBuffer session_secret, RustBuffer path, uint64_t max_bytes
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST
 uint64_t uniffi_bitkitcore_fn_func_pubky_session_list(RustBuffer session_secret, RustBuffer dir_path
@@ -3301,6 +3306,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_secret_key_from_mnemonic(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_DELETE
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_DELETE
 uint16_t uniffi_bitkitcore_checksum_func_pubky_session_delete(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_GET
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_GET
+uint16_t uniffi_bitkitcore_checksum_func_pubky_session_get(void
     
 );
 #endif
