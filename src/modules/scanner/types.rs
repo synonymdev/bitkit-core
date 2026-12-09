@@ -129,5 +129,4 @@ pub enum Scanner {
     LnurlAddress { data: LnurlAddressData },
     LnurlPay { data: LnurlPayData },
     NodeId { url: String, network: NetworkType },
-    Gift { code: String, amount: u64 },
 }
