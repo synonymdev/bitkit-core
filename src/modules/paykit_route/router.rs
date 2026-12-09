@@ -1,50 +1,101 @@
-//! Picks how to pay a Paykit contact. A contact the wallet can pay from its own balance is paid
-//! directly, over Lightning first. Otherwise the cheapest service leg that delivers the exact
-//! amount to an endpoint the contact published is used. The user never picks the route.
+//! Picks how to pay a Paykit contact. A contact the wallet can pay from its own balance of the
+//! amount's asset is paid directly, over Lightning first. Otherwise the cheapest service leg that
+//! delivers the exact amount to an endpoint the contact published is used. The user never picks
+//! the route.
 
+use super::endpoints::{
+    asset_decimals, balance_rail_known, classify, is_onchain, Identifier, LIGHTNING_RAIL,
+};
 use super::errors::PaykitRouteError;
-use super::types::{PaykitEndpoint, PaykitRoute, PaykitRouteRequest, ServiceRouteLeg};
+use super::types::{
+    PaykitAmount, PaykitEndpoint, PaykitRoute, PaykitRouteRequest, ServiceRouteLeg,
+};
 use lightning_invoice::{Bolt11Invoice, Currency};
 use std::str::FromStr;
 use std::time::Duration;
 
-/// Lightning Payment Endpoint Identifiers in the order Bitkit prefers to pay them.
-const LIGHTNING_PREFERENCE: [&str; 2] = ["btc-lightning-bolt11", "btc-lightning-lnurl"];
+fn invalid(error_details: String) -> PaykitRouteError {
+    PaykitRouteError::InvalidRequest { error_details }
+}
 
-/// On-chain address types in the order Bitkit prefers to pay them.
-const ONCHAIN_PREFERENCE: [&str; 4] = ["p2tr", "p2wpkh", "p2sh", "p2pkh"];
-
-/// The rail segment of an on-chain Payment Endpoint Identifier, as the apps publish it. The
-/// spec has no Testnet4 rail, so a Testnet4 wallet routes nothing on chain.
-pub(crate) fn network_label(network: bitcoin::Network) -> Option<&'static str> {
-    match network {
-        bitcoin::Network::Bitcoin => Some("bitcoin"),
-        bitcoin::Network::Regtest => Some("regtest"),
-        bitcoin::Network::Signet => Some("signet"),
-        bitcoin::Network::Testnet => Some("testnet"),
-        _ => None,
+/// Fails when `amount`'s asset is unknown or its decimals differ from the identifier table's.
+fn check_amount(amount: &PaykitAmount, what: &str) -> Result<(), PaykitRouteError> {
+    match asset_decimals(&amount.asset) {
+        Some(decimals) if decimals == amount.decimals => Ok(()),
+        Some(decimals) => Err(invalid(format!(
+            "{what} has {} decimals for {}, which has {decimals}",
+            amount.decimals, amount.asset
+        ))),
+        None => Err(invalid(format!(
+            "{what} is in unknown asset '{}'",
+            amount.asset
+        ))),
     }
 }
 
-/// The wallet's on-chain Payment Endpoint Identifiers, in the order Bitkit prefers to pay them.
-fn onchain_method_ids(network: bitcoin::Network) -> Vec<String> {
-    network_label(network)
-        .map(|rail| {
-            ONCHAIN_PREFERENCE
-                .iter()
-                .map(|kind| format!("btc-{rail}-{kind}"))
-                .collect()
-        })
-        .unwrap_or_default()
+/// Fails on an amount or leg debit that isn't positive, an asset with the wrong decimals, a
+/// balance on a rail that can't pay its asset on `network` (it would read as zero), two balances
+/// for one asset and rail, or legs debiting different assets, which can't be compared without a
+/// rate.
+fn validate(
+    request: &PaykitRouteRequest,
+    network: bitcoin::Network,
+) -> Result<(), PaykitRouteError> {
+    check_amount(&request.amount, "amount")?;
+    if request.amount.atomic == 0 {
+        return Err(invalid("amount must be positive".into()));
+    }
+    for (i, balance) in request.balances.iter().enumerate() {
+        check_amount(&balance.amount, "a balance")?;
+        if !balance_rail_known(&balance.amount.asset, &balance.rail, network) {
+            return Err(invalid(format!(
+                "a balance of {} on {}, which can't pay it on {network}",
+                balance.amount.asset, balance.rail
+            )));
+        }
+        if request.balances[..i]
+            .iter()
+            .any(|b| b.rail == balance.rail && b.amount.asset == balance.amount.asset)
+        {
+            return Err(invalid(format!(
+                "two balances of {} on {}",
+                balance.amount.asset, balance.rail
+            )));
+        }
+    }
+    for leg in &request.service_legs {
+        check_amount(&leg.delivered, "a leg's delivered amount")?;
+        check_amount(&leg.debit, "a leg's debit")?;
+        if leg.debit.atomic == 0 {
+            return Err(invalid("a leg's debit must be positive".into()));
+        }
+    }
+    if let Some(first) = request.service_legs.first() {
+        if request
+            .service_legs
+            .iter()
+            .any(|leg| leg.debit.asset != first.debit.asset)
+        {
+            return Err(invalid("service legs debit different assets".into()));
+        }
+    }
+    Ok(())
 }
 
-fn preferred(
-    endpoints: &[PaykitEndpoint],
-    method_ids: impl IntoIterator<Item = String>,
-) -> Option<&PaykitEndpoint> {
-    method_ids
-        .into_iter()
-        .find_map(|id| endpoints.iter().find(|e| e.method_id == id))
+/// The contact's endpoints the router can pay in `asset` on `network`, in the order Bitkit
+/// prefers to pay them.
+fn candidates<'a>(
+    endpoints: &'a [PaykitEndpoint],
+    asset: &str,
+    network: bitcoin::Network,
+) -> Vec<(&'a PaykitEndpoint, Identifier<'a>)> {
+    let mut candidates: Vec<_> = endpoints
+        .iter()
+        .filter_map(|e| classify(e, network).ok().map(|id| (e, id)))
+        .filter(|(_, id)| id.asset == asset)
+        .collect();
+    candidates.sort_by_key(|(_, id)| id.preference);
+    candidates
 }
 
 /// Whether a Lightning endpoint's value can pay `amount_sat` now. A BOLT11 invoice must be for
@@ -61,7 +112,7 @@ fn lightning_payable(
         return false;
     };
     if endpoint.method_id != "btc-lightning-bolt11" {
-        return !endpoint.value.trim().is_empty();
+        return true;
     }
     let Ok(invoice) = Bolt11Invoice::from_str(endpoint.value.trim()) else {
         return false;
@@ -86,89 +137,86 @@ fn invoice_currency(network: bitcoin::Network) -> Option<Currency> {
     }
 }
 
-fn lightning_endpoint(
-    endpoints: &[PaykitEndpoint],
-    amount_sat: u64,
+/// The endpoint a balance of the amount's asset pays now, Lightning first.
+fn direct_endpoint(
+    request: &PaykitRouteRequest,
     network: bitcoin::Network,
     now_unix: u64,
 ) -> Option<&PaykitEndpoint> {
-    LIGHTNING_PREFERENCE.iter().find_map(|id| {
-        endpoints
-            .iter()
-            .find(|e| e.method_id == *id && lightning_payable(e, amount_sat, network, now_unix))
-    })
+    let amount = &request.amount;
+    candidates(&request.contact_endpoints, &amount.asset, network)
+        .into_iter()
+        .find(|(endpoint, id)| {
+            request.spendable(id.asset, id.rail) >= amount.atomic
+                && (id.rail != LIGHTNING_RAIL
+                    || lightning_payable(endpoint, amount.atomic, network, now_unix))
+        })
+        .map(|(endpoint, _)| endpoint)
 }
 
+/// The contact's bitcoin on-chain endpoint for `network` Bitkit prefers to pay.
 pub(crate) fn onchain_endpoint(
     endpoints: &[PaykitEndpoint],
     network: bitcoin::Network,
 ) -> Option<&PaykitEndpoint> {
-    preferred(endpoints, onchain_method_ids(network))
+    candidates(endpoints, "btc", network)
+        .into_iter()
+        .map(|(endpoint, _)| endpoint)
+        .find(|endpoint| is_onchain(&endpoint.method_id, network))
 }
 
-/// The cheapest service leg that delivers exactly `amount_sat` to an on-chain endpoint for
-/// `network` the contact published and whose quote still holds at `now_unix`.
+/// The leg that debits least among those delivering exactly the request's amount to a
+/// non-Lightning endpoint of its asset the contact published, whose quote still holds at
+/// `now_unix`. Lightning endpoints take no leg: a balance that reaches Lightning pays them
+/// directly.
 fn best_service_leg(
-    legs: &[ServiceRouteLeg],
-    endpoints: &[PaykitEndpoint],
-    amount_sat: u64,
+    request: &PaykitRouteRequest,
     network: bitcoin::Network,
     now_unix: u64,
 ) -> Option<ServiceRouteLeg> {
-    let onchain = onchain_method_ids(network);
-    legs.iter()
-        .filter(|leg| endpoints.contains(&leg.endpoint))
-        .filter(|leg| onchain.contains(&leg.endpoint.method_id))
-        .filter(|leg| leg.delivered_sat == amount_sat && leg.debit_sat >= leg.delivered_sat)
+    let amount = &request.amount;
+    request
+        .service_legs
+        .iter()
+        .filter(|leg| request.contact_endpoints.contains(&leg.endpoint))
+        .filter(|leg| {
+            classify(&leg.endpoint, network)
+                .is_ok_and(|id| id.asset == amount.asset && id.rail != LIGHTNING_RAIL)
+        })
+        .filter(|leg| leg.delivered == *amount)
+        .filter(|leg| {
+            leg.debit.asset != leg.delivered.asset || leg.debit.atomic >= leg.delivered.atomic
+        })
         .filter(|leg| leg.valid_until_unix == 0 || leg.valid_until_unix > now_unix)
-        .min_by_key(|leg| leg.debit_sat - leg.delivered_sat)
+        .min_by_key(|leg| leg.debit.atomic)
         .cloned()
 }
 
-/// Pick the route for paying `request.amount_sat` to a contact at `now_unix`.
+/// Pick the route for paying `request.amount` to a contact at `now_unix`.
 pub fn route_payment(
     request: &PaykitRouteRequest,
     network: bitcoin::Network,
     now_unix: u64,
 ) -> Result<PaykitRoute, PaykitRouteError> {
-    let amount = request.amount_sat;
-    if amount == 0 {
-        return Err(PaykitRouteError::InvalidRequest {
-            error_details: "amount must be positive".into(),
-        });
-    }
-    let endpoints = &request.contact_endpoints;
-    let direct = [
-        (
-            lightning_endpoint(endpoints, amount, network, now_unix),
-            request.lightning_spendable_sat,
-        ),
-        (
-            onchain_endpoint(endpoints, network),
-            request.onchain_spendable_sat,
-        ),
-    ];
-    if let Some((Some(endpoint), _)) = direct
-        .iter()
-        .find(|(endpoint, spendable)| endpoint.is_some() && *spendable >= amount)
-    {
+    validate(request, network)?;
+    if let Some(endpoint) = direct_endpoint(request, network, now_unix) {
         return Ok(PaykitRoute::Direct {
-            endpoint: (*endpoint).clone(),
+            endpoint: endpoint.clone(),
         });
     }
-    Ok(
-        match best_service_leg(&request.service_legs, endpoints, amount, network, now_unix) {
-            Some(leg) => PaykitRoute::Service { leg },
-            None => PaykitRoute::None {
-                reason: "No balance can reach an endpoint this contact accepts.".into(),
-            },
+    Ok(match best_service_leg(request, network, now_unix) {
+        Some(leg) => PaykitRoute::Service { leg },
+        None => PaykitRoute::None {
+            reason: "No balance can reach an endpoint this contact accepts.".into(),
         },
-    )
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::paykit_route::network_label;
+    use crate::modules::paykit_route::PaykitBalance;
     use bitcoin::hashes::{sha256, Hash as _};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{InvoiceBuilder, PaymentSecret};
@@ -211,8 +259,8 @@ mod tests {
         ServiceRouteLeg {
             service: "spark".into(),
             endpoint: endpoint(method_id),
-            delivered_sat: delivered,
-            debit_sat: debit,
+            delivered: PaykitAmount::sats(delivered),
+            debit: PaykitAmount::sats(debit),
             atomicity: "trusted".into(),
             valid_until_unix: until,
         }
@@ -225,13 +273,33 @@ mod tests {
         legs: Vec<ServiceRouteLeg>,
     ) -> PaykitRouteRequest {
         PaykitRouteRequest {
-            amount_sat: 20_000,
+            amount: PaykitAmount::sats(20_000),
             contact_endpoints: endpoints.iter().map(|id| endpoint(id)).collect(),
-            lightning_spendable_sat: lightning,
-            onchain_spendable_sat: onchain,
+            balances: balances(lightning, "regtest", onchain),
             service_legs: legs,
             providers: vec![],
             fee_rate_sat_vb: 2,
+        }
+    }
+
+    fn balances(lightning: u64, onchain_rail: &str, onchain: u64) -> Vec<PaykitBalance> {
+        vec![
+            PaykitBalance {
+                rail: "lightning".into(),
+                amount: PaykitAmount::sats(lightning),
+            },
+            PaykitBalance {
+                rail: onchain_rail.into(),
+                amount: PaykitAmount::sats(onchain),
+            },
+        ]
+    }
+
+    fn usdt(atomic: u64) -> PaykitAmount {
+        PaykitAmount {
+            asset: "usdt".into(),
+            decimals: 6,
+            atomic,
         }
     }
 
@@ -291,7 +359,7 @@ mod tests {
         else {
             panic!("expected a service route");
         };
-        assert_eq!(leg.debit_sat, 20_400);
+        assert_eq!(leg.debit.atomic, 20_400);
     }
 
     #[test]
@@ -357,7 +425,8 @@ mod tests {
         ];
         let published: Vec<&str> = rails.iter().map(|(_, id)| *id).collect();
         for (network, id) in rails {
-            let request = request(&published, 0, 20_000, vec![]);
+            let mut request = request(&published, 0, 20_000, vec![]);
+            request.balances = balances(0, network_label(network).unwrap(), 20_000);
             assert_eq!(route_payment(&request, network, NOW).unwrap(), direct(id));
         }
         // Testnet4 has no rail: no on-chain endpoint, leg or invoice of any other network is paid.
@@ -387,12 +456,93 @@ mod tests {
         );
         assert!(route_payment(
             &PaykitRouteRequest {
-                amount_sat: 0,
+                amount: PaykitAmount::sats(0),
                 ..request(&[], 0, 0, vec![])
             },
             bitcoin::Network::Regtest,
             NOW
         )
         .is_err());
+    }
+
+    #[test]
+    fn pays_a_usdt_endpoint_from_a_usdt_balance_and_never_bitcoin_from_it() {
+        let published = ["usdt-arbitrum-address", "btc-regtest-p2wpkh"];
+        let mut paid = request(&published, 0, 0, vec![]);
+        paid.amount = usdt(5_000_000);
+        paid.balances.push(PaykitBalance {
+            rail: "arbitrum".into(),
+            amount: usdt(5_000_000),
+        });
+        assert_eq!(route(paid.clone()), direct("usdt-arbitrum-address"));
+        // A USDT balance pays only USDT, and a bitcoin amount never picks the USDT endpoint.
+        paid.amount = PaykitAmount::sats(5_000_000);
+        assert!(matches!(route(paid), PaykitRoute::None { .. }));
+        let mut usdt_short = request(&published, 20_000, 20_000, vec![]);
+        usdt_short.amount = usdt(20_000);
+        assert!(matches!(route(usdt_short), PaykitRoute::None { .. }));
+    }
+
+    #[test]
+    fn pays_usdt_through_a_leg_debiting_sats() {
+        let mut to_usdt = leg("usdt-arbitrum-address", 0, 9_000, 0);
+        to_usdt.delivered = usdt(5_000_000);
+        let mut dearer = to_usdt.clone();
+        dearer.debit = PaykitAmount::sats(9_500);
+        let mut short = to_usdt.clone();
+        short.delivered = usdt(4_999_999);
+        let mut request = request(
+            &["usdt-arbitrum-address"],
+            20_000,
+            0,
+            vec![dearer, short, to_usdt],
+        );
+        request.amount = usdt(5_000_000);
+        let PaykitRoute::Service { leg } = route(request) else {
+            panic!("expected a service route");
+        };
+        assert_eq!(leg.debit, PaykitAmount::sats(9_000));
+    }
+
+    #[test]
+    fn refuses_amounts_it_cannot_compare_or_read() {
+        let refused = |change: &dyn Fn(&mut PaykitRouteRequest)| {
+            let mut request = request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![]);
+            change(&mut request);
+            route_payment(&request, bitcoin::Network::Regtest, NOW).is_err()
+        };
+        assert!(refused(&|r| r.amount.decimals = 6));
+        assert!(refused(&|r| r.amount.asset = "usdc".into()));
+        assert!(refused(&|r| r.balances.push(r.balances[0].clone())));
+        assert!(refused(&|r| {
+            let mut free = leg("usdt-arbitrum-address", 0, 0, 0);
+            free.delivered = usdt(1);
+            r.service_legs = vec![free];
+        }));
+        assert!(refused(&|r| {
+            let mut usdt_debit = leg("btc-regtest-p2wpkh", 20_000, 0, 0);
+            usdt_debit.debit = usdt(30_000_000);
+            r.service_legs = vec![leg("btc-regtest-p2wpkh", 20_000, 20_100, 0), usdt_debit];
+        }));
+        assert!(!refused(&|_| {}));
+    }
+
+    #[test]
+    fn refuses_balances_on_rails_that_cannot_pay_their_asset() {
+        let refused = |change: &dyn Fn(&mut PaykitRouteRequest)| {
+            let mut request = request(&["btc-regtest-p2wpkh"], 0, 20_000, vec![]);
+            change(&mut request);
+            route_payment(&request, bitcoin::Network::Regtest, NOW).is_err()
+        };
+        assert!(refused(&|r| r.balances = balances(0, "bitcoin", 20_000)));
+        assert!(refused(&|r| r.balances = balances(0, "onchain", 20_000)));
+        assert!(refused(&|r| r.balances.push(PaykitBalance {
+            rail: "lightning".into(),
+            amount: usdt(1),
+        })));
+        assert!(!refused(&|r| r.balances.push(PaykitBalance {
+            rail: "arbitrum".into(),
+            amount: usdt(1),
+        })));
     }
 }
