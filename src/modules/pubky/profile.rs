@@ -607,6 +607,7 @@ async fn read_own(
     path: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
+    super::session::renew_grant(session).await?;
     match session.storage().get(path).await {
         Ok(response) => read_response(response, max_bytes, "read Pubky file").await,
         Err(e) if is_missing(&e) => Ok(None),
