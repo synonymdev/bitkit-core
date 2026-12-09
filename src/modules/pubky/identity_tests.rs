@@ -416,16 +416,15 @@ async fn a_cut_off_relay_answer_leaves_a_grant_request_retryable() {
         "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\nabcd",
     ))
     .await;
-    let request = pubky_start_grant_auth(
-        "/pub/paykit.app/:rw".into(),
-        "bitkit.to".into(),
-        None,
-        None,
-    )
-    .await
-    .unwrap();
+    let request =
+        pubky_start_grant_auth("/pub/paykit.app/:rw".into(), "bitkit.to".into(), None, None)
+            .await
+            .unwrap();
     let result = pubky_await_grant_auth(request.request_id.clone(), 30).await;
-    assert!(matches!(result, Err(PubkyError::Transport { .. })), "{result:?}");
+    assert!(
+        matches!(result, Err(PubkyError::Transport { .. })),
+        "{result:?}"
+    );
     pubky_cancel_grant_auth(request.request_id).await;
     default_relay(relay).await;
 }
