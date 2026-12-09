@@ -60,6 +60,8 @@ struct Request {
     capabilities: pubky::Capabilities,
     state: Arc<watch::Sender<State>>,
     outcome: Arc<std::sync::Mutex<Option<Outcome>>>,
+    /// Turns true once the request stopped reading its relay inbox.
+    listening_done: watch::Receiver<bool>,
 }
 
 fn is_entry(
@@ -115,7 +117,8 @@ impl fmt::Debug for PubkyGrantAuthRequest {
 /// Start a grant auth request for `capabilities` under `client_id`.
 ///
 /// The request waits for the signer's approval from here on, in the
-/// background for up to an hour, then keeps its result for ten minutes, for
+/// background for an hour, plus up to three request timeouts to complete an
+/// approval the relay was handing out at the hour, then keeps its result for ten minutes, for
 /// every [`pubky_await_grant_auth`] in that time, unless
 /// [`pubky_cancel_grant_auth`] ends it. Pass the `client_secret_key` and
 /// `auth_secret` of an earlier request to start that same request again, for
@@ -222,6 +225,7 @@ pub async fn pubky_start_grant_auth(
     let ack_grace = request_timeout()?
         .saturating_mul(3)
         .min(MAX_REQUEST_LIFETIME);
+    let (listening, listening_done) = watch::channel(false);
     tokio::spawn(async move {
         let result = complete(
             flow,
@@ -232,6 +236,8 @@ pub async fn pubky_start_grant_auth(
             ack_grace,
         )
         .await;
+        // `complete` took the flow, whose drop stopped its relay listener.
+        listening.send_replace(true);
         let unclaimed = {
             let requests = REQUESTS.lock().await;
             if is_entry(&requests, &id, &slot) {
@@ -276,6 +282,7 @@ pub async fn pubky_start_grant_auth(
             capabilities: caps,
             state,
             outcome,
+            listening_done,
         },
     );
     Ok(request)
@@ -349,10 +356,14 @@ async fn complete(
     };
     // SECURITY: the signer chose what to grant; take only exactly what was asked.
     let held = session_capabilities(&session);
+    // The relay no longer holds the approval, so the app starts a new request.
     if !same_permissions(&held, capabilities) {
-        return Err(PubkyError::identity(format!(
-            "Pubky session capabilities `{held}` did not match requested `{capabilities}`"
-        )));
+        return Err(PubkyError::AuthFailed {
+            reason: format!(
+                "Pubky session capabilities `{held}` did not match requested \
+                 `{capabilities}`; start a new request"
+            ),
+        });
     }
     validate_grant_client(&session, client_id).await?;
     grant_result(session, client_id, held).await
@@ -428,13 +439,16 @@ pub async fn pubky_await_grant_auth(
 /// itself, or the relay channel expiring, leaves the approval unread. An HTTP
 /// error answer carries no URL, so a relay's and a homeserver's look alike;
 /// every one counts here, since reading a relay error as a received approval
-/// would make the user approve twice.
+/// would make the user approve twice. So does a transport error without a URL,
+/// such as a connection cut while reading the relay's answer.
 pub(super) fn is_relay_failure(err: &pubky::Error, relay: Option<&url::Url>) -> bool {
     use pubky::errors::RequestError;
     match err {
-        pubky::Error::Request(RequestError::Transport(e)) => {
-            matches!((e.url(), relay), (Some(url), Some(relay)) if is_under_relay(url, relay))
-        }
+        pubky::Error::Request(RequestError::Transport(e)) => match (e.url(), relay) {
+            (Some(url), Some(relay)) => is_under_relay(url, relay),
+            (Some(_), None) => false,
+            (None, _) => true,
+        },
         pubky::Error::Request(RequestError::Server { .. }) => true,
         pubky::Error::Authentication(pubky::errors::AuthError::RequestExpired) => true,
         _ => false,
@@ -457,17 +471,26 @@ pub(super) fn is_under_relay(url: &url::Url, relay: &url::Url) -> bool {
 /// End a started request, including one an await is waiting on (that await
 /// returns [`PubkyError::Refused`]) and one keeping its result for later
 /// awaits, whose session then leaves the cache unless a call is using it.
-/// Returns whether the request was still known.
+/// Returns once the request stopped reading its relay inbox, with whether the
+/// request was still known.
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
-    let taken = {
+    let (taken, mut listening_done) = {
         let mut requests = REQUESTS.lock().await;
         let Some(request) = requests.remove(&request_id) else {
             return false;
         };
         request.state.send_replace(State::Cancelled);
         let taken = lock(&request.outcome).take();
-        taken
+        (taken, request.listening_done)
     };
+    // The relay listener stops before cancel returns, so a request started
+    // again with the same secrets is the only one reading the inbox. A
+    // delivery already under way finishes first, within three request
+    // timeouts.
+    let limit = request_timeout()
+        .map(|timeout| timeout.saturating_mul(3))
+        .unwrap_or(Duration::from_secs(90));
+    let _ = tokio::time::timeout(limit, listening_done.wait_for(|done| *done)).await;
     // The session leaves the cache, even after an await returned it, unless a
     // call is using it: that await's caller may be gone, and an app that holds
     // the session restores it on its next call. One still completing is

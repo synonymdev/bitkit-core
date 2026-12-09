@@ -2580,8 +2580,9 @@ pub async fn pubky_await_grant_auth(
     .await
 }
 
-/// Drop a started grant auth request. Returns whether the request was still
-/// known: waiting, or keeping its result for later awaits.
+/// Drop a started grant auth request, once it stopped reading its relay inbox.
+/// Returns whether the request was still known: waiting, or keeping its result
+/// for later awaits.
 #[uniffi::export]
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
     ensure_runtime()
