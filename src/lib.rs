@@ -33,10 +33,7 @@ use crate::activity::{
     DEFAULT_WALLET_ID,
 };
 use crate::modules::blocktank::{
-    BlocktankDB, BlocktankError, BtOrderState2, CJitStateEnum, ChannelLiquidityOptions,
-    ChannelLiquidityParams, CreateCjitOptions, CreateOrderOptions, DefaultLspBalanceParams,
-    IBt0ConfMinTxFeeWindow, IBtBolt11Invoice, IBtEstimateFeeResponse, IBtEstimateFeeResponse2,
-    IBtInfo, IBtOrder, ICJitEntry, IGift,
+    BlocktankDB, BlocktankError, BtOrderState2, CJitStateEnum, IBtInfo, IBtOrder, ICJitEntry,
 };
 pub use crate::modules::hardware_wallet::{
     get_supported_hardware_wallets, HardwareWalletTransport, HardwareWalletVendor,
@@ -1142,77 +1139,14 @@ pub async fn get_info(refresh: Option<bool>) -> Result<Option<IBtInfo>, Blocktan
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
 
-        if refresh.unwrap_or(false) {
-            Ok(Some(db.fetch_and_store_info().await?.into()))
+        let onchain = if refresh.unwrap_or(false) {
+            Some(db.fetch_and_store_info().await?)
         } else {
-            let info = db.get_info().await?;
-            Ok(info.map(|info| info.into()))
-        }
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn create_order(
-    lsp_balance_sat: u64,
-    channel_expiry_weeks: u32,
-    options: Option<CreateOrderOptions>,
-) -> Result<IBtOrder, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        // Convert the options to the external type using .into()
-        let external_options = options.map(|opt| opt.into());
-
-        // Convert the result to our local IBtOrder type
-        db.create_and_store_order(lsp_balance_sat, channel_expiry_weeks, external_options)
-            .await
-            .map(|order| order.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn open_channel(
-    order_id: String,
-    connection_string: String,
-) -> Result<IBtOrder, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.open_channel(order_id, connection_string)
-            .await
-            .map(|order| order.into())
+            db.get_info().await?
+        };
+        Ok(onchain.map(|onchain| IBtInfo {
+            onchain: onchain.into(),
+        }))
     })
     .await
     .unwrap_or_else(|e| {
@@ -1226,7 +1160,6 @@ pub async fn open_channel(
 pub async fn get_orders(
     order_ids: Option<Vec<String>>,
     filter: Option<BtOrderState2>,
-    refresh: bool,
 ) -> Result<Vec<IBtOrder>, BlocktankError> {
     let rt = ensure_runtime();
     rt.spawn(async move {
@@ -1241,183 +1174,9 @@ pub async fn get_orders(
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
 
-        // If refresh is true and we have order_ids, refresh those specific orders
-        if refresh && order_ids.is_some() {
-            let ids = order_ids.unwrap();
-            db.refresh_orders(&ids)
-                .await
-                .map(|orders| orders.into_iter().map(|order| order.into()).collect())
-        } else {
-            // Otherwise get orders from the database
-            db.get_orders(order_ids.as_deref(), filter.map(|f| f.into()))
-                .await
-                .map(|orders| orders.into_iter().map(|order| order.into()).collect())
-        }
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// Refresh all active orders in the database with latest data from the LSP
-#[uniffi::export]
-pub async fn refresh_active_orders() -> Result<Vec<IBtOrder>, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-        db.refresh_active_orders()
+        db.get_orders(order_ids.as_deref(), filter.map(|f| f.into()))
             .await
             .map(|orders| orders.into_iter().map(|order| order.into()).collect())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn get_min_zero_conf_tx_fee(
-    order_id: String,
-) -> Result<IBt0ConfMinTxFeeWindow, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.get_min_zero_conf_tx_fee(order_id)
-            .await
-            .map(|fee| fee.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn estimate_order_fee(
-    lsp_balance_sat: u64,
-    channel_expiry_weeks: u32,
-    options: Option<CreateOrderOptions>,
-) -> Result<IBtEstimateFeeResponse, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        let external_options = options.map(|opt| opt.into());
-
-        db.estimate_order_fee(lsp_balance_sat, channel_expiry_weeks, external_options)
-            .await
-            .map(|response| response.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn estimate_order_fee_full(
-    lsp_balance_sat: u64,
-    channel_expiry_weeks: u32,
-    options: Option<CreateOrderOptions>,
-) -> Result<IBtEstimateFeeResponse2, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        let external_options = options.map(|opt| opt.into());
-
-        db.estimate_order_fee_full(lsp_balance_sat, channel_expiry_weeks, external_options)
-            .await
-            .map(|response| response.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn create_cjit_entry(
-    channel_size_sat: u64,
-    invoice_sat: u64,
-    invoice_description: String,
-    node_id: String,
-    channel_expiry_weeks: u32,
-    options: Option<CreateCjitOptions>,
-) -> Result<ICJitEntry, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        let external_options = options.map(|opt| opt.into());
-
-        db.create_cjit_entry(
-            channel_size_sat,
-            invoice_sat,
-            &invoice_description,
-            &node_id,
-            channel_expiry_weeks,
-            external_options,
-        )
-        .await
-        .map(|entry| entry.into())
     })
     .await
     .unwrap_or_else(|e| {
@@ -1431,7 +1190,6 @@ pub async fn create_cjit_entry(
 pub async fn get_cjit_entries(
     entry_ids: Option<Vec<String>>,
     filter: Option<CJitStateEnum>,
-    refresh: bool,
 ) -> Result<Vec<ICJitEntry>, BlocktankError> {
     let rt = ensure_runtime();
     rt.spawn(async move {
@@ -1446,383 +1204,9 @@ pub async fn get_cjit_entries(
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
 
-        // If refresh is true and we have entry_ids, refresh those specific entries
-        if refresh && entry_ids.is_some() {
-            let entries = entry_ids.unwrap();
-            // Since we don't have a bulk refresh method for CJIT entries,
-            // we'll refresh them one by one
-            let mut results = Vec::new();
-            for entry_id in entries {
-                if let Ok(entry) = db.refresh_cjit_entry(&entry_id).await {
-                    results.push(entry);
-                }
-            }
-            Ok(results.into_iter().map(|entry| entry.into()).collect())
-        } else {
-            // Otherwise get entries from the database
-            db.get_cjit_entries(entry_ids.as_deref(), filter.map(|f| f.into()))
-                .await
-                .map(|entries| entries.into_iter().map(|entry| entry.into()).collect())
-        }
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// Refresh all active CJIT entries in the database with latest data from the LSP
-#[uniffi::export]
-pub async fn refresh_active_cjit_entries() -> Result<Vec<ICJitEntry>, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-        db.refresh_active_cjit_entries()
+        db.get_cjit_entries(entry_ids.as_deref(), filter.map(|f| f.into()))
             .await
             .map(|entries| entries.into_iter().map(|entry| entry.into()).collect())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn register_device(
-    device_token: String,
-    public_key: String,
-    features: Vec<String>,
-    node_id: String,
-    iso_timestamp: String,
-    signature: String,
-    is_production: Option<bool>,
-    custom_url: Option<String>,
-) -> Result<String, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.register_device(
-            &device_token,
-            &public_key,
-            &features,
-            &node_id,
-            &iso_timestamp,
-            &signature,
-            is_production,
-            custom_url.as_deref(),
-        )
-        .await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn test_notification(
-    device_token: String,
-    secret_message: String,
-    notification_type: Option<String>,
-    custom_url: Option<String>,
-) -> Result<String, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.test_notification(
-            &device_token,
-            &secret_message,
-            notification_type.as_deref(),
-            custom_url.as_deref(),
-        )
-        .await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn gift_pay(invoice: String) -> Result<IGift, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.gift_pay(&invoice).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn gift_order(client_node_id: String, code: String) -> Result<IGift, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.gift_order(&client_node_id, &code).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn get_gift(gift_id: String) -> Result<IGift, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.get_gift(&gift_id).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-#[uniffi::export]
-pub async fn get_payment(payment_id: String) -> Result<IBtBolt11Invoice, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.get_payment(&payment_id)
-            .await
-            .map(|payment| payment.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
-#[uniffi::export(default(auth = None))]
-pub async fn regtest_mine(count: Option<u32>, auth: Option<String>) -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.regtest_mine(count, auth.as_deref()).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
-#[uniffi::export(default(auth = None))]
-pub async fn regtest_deposit(
-    address: String,
-    amount_sat: Option<u64>,
-    auth: Option<String>,
-) -> Result<String, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.regtest_deposit(&address, amount_sat, auth.as_deref())
-            .await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
-#[uniffi::export(default(auth = None))]
-pub async fn regtest_pay(
-    invoice: String,
-    amount_sat: Option<u64>,
-    auth: Option<String>,
-) -> Result<String, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.regtest_pay(&invoice, amount_sat, auth.as_deref()).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
-#[uniffi::export(default(auth = None))]
-pub async fn regtest_get_payment(
-    payment_id: String,
-    auth: Option<String>,
-) -> Result<IBtBolt11Invoice, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.regtest_get_payment(&payment_id, auth.as_deref())
-            .await
-            .map(|invoice| invoice.into())
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
-}
-
-/// `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
-#[uniffi::export(default(auth = None))]
-pub async fn regtest_close_channel(
-    funding_tx_id: String,
-    vout: u32,
-    force_close_after_s: Option<u64>,
-    auth: Option<String>,
-) -> Result<String, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-
-        db.regtest_close_channel(&funding_tx_id, vout, force_close_after_s, auth.as_deref())
-            .await
     })
     .await
     .unwrap_or_else(|e| {
@@ -1938,46 +1322,6 @@ pub fn wipe_all_transaction_details() -> Result<(), ActivityError> {
 }
 
 #[uniffi::export]
-pub async fn blocktank_remove_all_orders() -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-        db.remove_all_orders().await
-    })
-    .await
-    .unwrap()
-}
-
-#[uniffi::export]
-pub async fn blocktank_remove_all_cjit_entries() -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
-                error_details: "Database not initialized. Call init_db first.".to_string(),
-            })?;
-        db.remove_all_cjit_entries().await
-    })
-    .await
-    .unwrap()
-}
-
-#[uniffi::export]
 pub async fn blocktank_wipe_all() -> Result<(), BlocktankError> {
     let rt = ensure_runtime();
     rt.spawn(async move {
@@ -2011,8 +1355,8 @@ pub async fn upsert_info(info: IBtInfo) -> Result<(), BlocktankError> {
             .ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        let external_info: rust_blocktank_client::IBtInfo = info.into();
-        db.upsert_info(&external_info).await
+        let onchain: rust_blocktank_client::IBtInfoOnchain = info.onchain.into();
+        db.upsert_info(&onchain).await
     })
     .await
     .unwrap_or_else(|e| {
@@ -2121,18 +1465,6 @@ pub async fn wipe_all_databases() -> Result<String, DbError> {
     .unwrap()?;
 
     Ok("All databases wiped successfully".to_string())
-}
-
-#[uniffi::export]
-pub fn calculate_channel_liquidity_options(
-    params: ChannelLiquidityParams,
-) -> ChannelLiquidityOptions {
-    crate::modules::blocktank::calculate_channel_liquidity_options(params)
-}
-
-#[uniffi::export]
-pub fn get_default_lsp_balance(params: DefaultLspBalanceParams) -> u64 {
-    crate::modules::blocktank::get_default_lsp_balance(params)
 }
 
 // ============================================================================

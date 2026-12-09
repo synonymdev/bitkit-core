@@ -3920,190 +3920,6 @@ public func FfiConverterTypeAddressInfo_lower(_ value: AddressInfo) -> RustBuffe
 }
 
 
-public struct ChannelLiquidityOptions {
-    public var defaultLspBalanceSat: UInt64
-    public var minLspBalanceSat: UInt64
-    public var maxLspBalanceSat: UInt64
-    public var maxClientBalanceSat: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(defaultLspBalanceSat: UInt64, minLspBalanceSat: UInt64, maxLspBalanceSat: UInt64, maxClientBalanceSat: UInt64) {
-        self.defaultLspBalanceSat = defaultLspBalanceSat
-        self.minLspBalanceSat = minLspBalanceSat
-        self.maxLspBalanceSat = maxLspBalanceSat
-        self.maxClientBalanceSat = maxClientBalanceSat
-    }
-}
-
-#if compiler(>=6)
-extension ChannelLiquidityOptions: Sendable {}
-#endif
-
-
-extension ChannelLiquidityOptions: Equatable, Hashable {
-    public static func ==(lhs: ChannelLiquidityOptions, rhs: ChannelLiquidityOptions) -> Bool {
-        if lhs.defaultLspBalanceSat != rhs.defaultLspBalanceSat {
-            return false
-        }
-        if lhs.minLspBalanceSat != rhs.minLspBalanceSat {
-            return false
-        }
-        if lhs.maxLspBalanceSat != rhs.maxLspBalanceSat {
-            return false
-        }
-        if lhs.maxClientBalanceSat != rhs.maxClientBalanceSat {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(defaultLspBalanceSat)
-        hasher.combine(minLspBalanceSat)
-        hasher.combine(maxLspBalanceSat)
-        hasher.combine(maxClientBalanceSat)
-    }
-}
-
-extension ChannelLiquidityOptions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeChannelLiquidityOptions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChannelLiquidityOptions {
-        return
-            try ChannelLiquidityOptions(
-                defaultLspBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                minLspBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                maxLspBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                maxClientBalanceSat: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: ChannelLiquidityOptions, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.defaultLspBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.minLspBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.maxLspBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.maxClientBalanceSat, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeChannelLiquidityOptions_lift(_ buf: RustBuffer) throws -> ChannelLiquidityOptions {
-    return try FfiConverterTypeChannelLiquidityOptions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeChannelLiquidityOptions_lower(_ value: ChannelLiquidityOptions) -> RustBuffer {
-    return FfiConverterTypeChannelLiquidityOptions.lower(value)
-}
-
-
-public struct ChannelLiquidityParams {
-    public var clientBalanceSat: UInt64
-    public var existingChannelsTotalSat: UInt64
-    public var minChannelSizeSat: UInt64
-    public var maxChannelSizeSat: UInt64
-    public var satsPerEur: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(clientBalanceSat: UInt64, existingChannelsTotalSat: UInt64, minChannelSizeSat: UInt64, maxChannelSizeSat: UInt64, satsPerEur: UInt64) {
-        self.clientBalanceSat = clientBalanceSat
-        self.existingChannelsTotalSat = existingChannelsTotalSat
-        self.minChannelSizeSat = minChannelSizeSat
-        self.maxChannelSizeSat = maxChannelSizeSat
-        self.satsPerEur = satsPerEur
-    }
-}
-
-#if compiler(>=6)
-extension ChannelLiquidityParams: Sendable {}
-#endif
-
-
-extension ChannelLiquidityParams: Equatable, Hashable {
-    public static func ==(lhs: ChannelLiquidityParams, rhs: ChannelLiquidityParams) -> Bool {
-        if lhs.clientBalanceSat != rhs.clientBalanceSat {
-            return false
-        }
-        if lhs.existingChannelsTotalSat != rhs.existingChannelsTotalSat {
-            return false
-        }
-        if lhs.minChannelSizeSat != rhs.minChannelSizeSat {
-            return false
-        }
-        if lhs.maxChannelSizeSat != rhs.maxChannelSizeSat {
-            return false
-        }
-        if lhs.satsPerEur != rhs.satsPerEur {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(clientBalanceSat)
-        hasher.combine(existingChannelsTotalSat)
-        hasher.combine(minChannelSizeSat)
-        hasher.combine(maxChannelSizeSat)
-        hasher.combine(satsPerEur)
-    }
-}
-
-extension ChannelLiquidityParams: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeChannelLiquidityParams: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> ChannelLiquidityParams {
-        return
-            try ChannelLiquidityParams(
-                clientBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                existingChannelsTotalSat: FfiConverterUInt64.read(from: &buf), 
-                minChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                maxChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                satsPerEur: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: ChannelLiquidityParams, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.clientBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.existingChannelsTotalSat, into: &buf)
-        FfiConverterUInt64.write(value.minChannelSizeSat, into: &buf)
-        FfiConverterUInt64.write(value.maxChannelSizeSat, into: &buf)
-        FfiConverterUInt64.write(value.satsPerEur, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeChannelLiquidityParams_lift(_ buf: RustBuffer) throws -> ChannelLiquidityParams {
-    return try FfiConverterTypeChannelLiquidityParams.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeChannelLiquidityParams_lower(_ value: ChannelLiquidityParams) -> RustBuffer {
-    return FfiConverterTypeChannelLiquidityParams.lower(value)
-}
-
-
 public struct ClosedChannelDetails {
     public var channelId: String
     public var counterpartyNodeId: String
@@ -4575,238 +4391,6 @@ public func FfiConverterTypeComposeParams_lower(_ value: ComposeParams) -> RustB
 }
 
 
-public struct CreateCjitOptions {
-    public var source: String?
-    public var discountCode: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(source: String?, discountCode: String?) {
-        self.source = source
-        self.discountCode = discountCode
-    }
-}
-
-#if compiler(>=6)
-extension CreateCjitOptions: Sendable {}
-#endif
-
-
-extension CreateCjitOptions: Equatable, Hashable {
-    public static func ==(lhs: CreateCjitOptions, rhs: CreateCjitOptions) -> Bool {
-        if lhs.source != rhs.source {
-            return false
-        }
-        if lhs.discountCode != rhs.discountCode {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(source)
-        hasher.combine(discountCode)
-    }
-}
-
-extension CreateCjitOptions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCreateCjitOptions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CreateCjitOptions {
-        return
-            try CreateCjitOptions(
-                source: FfiConverterOptionString.read(from: &buf), 
-                discountCode: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CreateCjitOptions, into buf: inout [UInt8]) {
-        FfiConverterOptionString.write(value.source, into: &buf)
-        FfiConverterOptionString.write(value.discountCode, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCreateCjitOptions_lift(_ buf: RustBuffer) throws -> CreateCjitOptions {
-    return try FfiConverterTypeCreateCjitOptions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCreateCjitOptions_lower(_ value: CreateCjitOptions) -> RustBuffer {
-    return FfiConverterTypeCreateCjitOptions.lower(value)
-}
-
-
-public struct CreateOrderOptions {
-    public var clientBalanceSat: UInt64
-    public var lspNodeId: String?
-    public var couponCode: String
-    public var source: String?
-    public var discountCode: String?
-    public var zeroConf: Bool
-    public var zeroConfPayment: Bool?
-    public var zeroReserve: Bool
-    public var clientNodeId: String?
-    public var signature: String?
-    public var timestamp: String?
-    public var refundOnchainAddress: String?
-    public var announceChannel: Bool
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(clientBalanceSat: UInt64, lspNodeId: String?, couponCode: String, source: String?, discountCode: String?, zeroConf: Bool, zeroConfPayment: Bool?, zeroReserve: Bool, clientNodeId: String?, signature: String?, timestamp: String?, refundOnchainAddress: String?, announceChannel: Bool) {
-        self.clientBalanceSat = clientBalanceSat
-        self.lspNodeId = lspNodeId
-        self.couponCode = couponCode
-        self.source = source
-        self.discountCode = discountCode
-        self.zeroConf = zeroConf
-        self.zeroConfPayment = zeroConfPayment
-        self.zeroReserve = zeroReserve
-        self.clientNodeId = clientNodeId
-        self.signature = signature
-        self.timestamp = timestamp
-        self.refundOnchainAddress = refundOnchainAddress
-        self.announceChannel = announceChannel
-    }
-}
-
-#if compiler(>=6)
-extension CreateOrderOptions: Sendable {}
-#endif
-
-
-extension CreateOrderOptions: Equatable, Hashable {
-    public static func ==(lhs: CreateOrderOptions, rhs: CreateOrderOptions) -> Bool {
-        if lhs.clientBalanceSat != rhs.clientBalanceSat {
-            return false
-        }
-        if lhs.lspNodeId != rhs.lspNodeId {
-            return false
-        }
-        if lhs.couponCode != rhs.couponCode {
-            return false
-        }
-        if lhs.source != rhs.source {
-            return false
-        }
-        if lhs.discountCode != rhs.discountCode {
-            return false
-        }
-        if lhs.zeroConf != rhs.zeroConf {
-            return false
-        }
-        if lhs.zeroConfPayment != rhs.zeroConfPayment {
-            return false
-        }
-        if lhs.zeroReserve != rhs.zeroReserve {
-            return false
-        }
-        if lhs.clientNodeId != rhs.clientNodeId {
-            return false
-        }
-        if lhs.signature != rhs.signature {
-            return false
-        }
-        if lhs.timestamp != rhs.timestamp {
-            return false
-        }
-        if lhs.refundOnchainAddress != rhs.refundOnchainAddress {
-            return false
-        }
-        if lhs.announceChannel != rhs.announceChannel {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(clientBalanceSat)
-        hasher.combine(lspNodeId)
-        hasher.combine(couponCode)
-        hasher.combine(source)
-        hasher.combine(discountCode)
-        hasher.combine(zeroConf)
-        hasher.combine(zeroConfPayment)
-        hasher.combine(zeroReserve)
-        hasher.combine(clientNodeId)
-        hasher.combine(signature)
-        hasher.combine(timestamp)
-        hasher.combine(refundOnchainAddress)
-        hasher.combine(announceChannel)
-    }
-}
-
-extension CreateOrderOptions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeCreateOrderOptions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CreateOrderOptions {
-        return
-            try CreateOrderOptions(
-                clientBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                lspNodeId: FfiConverterOptionString.read(from: &buf), 
-                couponCode: FfiConverterString.read(from: &buf), 
-                source: FfiConverterOptionString.read(from: &buf), 
-                discountCode: FfiConverterOptionString.read(from: &buf), 
-                zeroConf: FfiConverterBool.read(from: &buf), 
-                zeroConfPayment: FfiConverterOptionBool.read(from: &buf), 
-                zeroReserve: FfiConverterBool.read(from: &buf), 
-                clientNodeId: FfiConverterOptionString.read(from: &buf), 
-                signature: FfiConverterOptionString.read(from: &buf), 
-                timestamp: FfiConverterOptionString.read(from: &buf), 
-                refundOnchainAddress: FfiConverterOptionString.read(from: &buf), 
-                announceChannel: FfiConverterBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: CreateOrderOptions, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.clientBalanceSat, into: &buf)
-        FfiConverterOptionString.write(value.lspNodeId, into: &buf)
-        FfiConverterString.write(value.couponCode, into: &buf)
-        FfiConverterOptionString.write(value.source, into: &buf)
-        FfiConverterOptionString.write(value.discountCode, into: &buf)
-        FfiConverterBool.write(value.zeroConf, into: &buf)
-        FfiConverterOptionBool.write(value.zeroConfPayment, into: &buf)
-        FfiConverterBool.write(value.zeroReserve, into: &buf)
-        FfiConverterOptionString.write(value.clientNodeId, into: &buf)
-        FfiConverterOptionString.write(value.signature, into: &buf)
-        FfiConverterOptionString.write(value.timestamp, into: &buf)
-        FfiConverterOptionString.write(value.refundOnchainAddress, into: &buf)
-        FfiConverterBool.write(value.announceChannel, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCreateOrderOptions_lift(_ buf: RustBuffer) throws -> CreateOrderOptions {
-    return try FfiConverterTypeCreateOrderOptions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeCreateOrderOptions_lower(_ value: CreateOrderOptions) -> RustBuffer {
-    return FfiConverterTypeCreateOrderOptions.lower(value)
-}
-
-
 /**
  * A Lightning activity's delivery on another chain, as its cross-chain provider reports it.
  * Amounts are in the asset's base units (`asset_decimals`), as decimal strings.
@@ -5032,86 +4616,6 @@ public func FfiConverterTypeCrossChainTransfer_lift(_ buf: RustBuffer) throws ->
 #endif
 public func FfiConverterTypeCrossChainTransfer_lower(_ value: CrossChainTransfer) -> RustBuffer {
     return FfiConverterTypeCrossChainTransfer.lower(value)
-}
-
-
-public struct DefaultLspBalanceParams {
-    public var clientBalanceSat: UInt64
-    public var maxChannelSizeSat: UInt64
-    public var satsPerEur: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(clientBalanceSat: UInt64, maxChannelSizeSat: UInt64, satsPerEur: UInt64) {
-        self.clientBalanceSat = clientBalanceSat
-        self.maxChannelSizeSat = maxChannelSizeSat
-        self.satsPerEur = satsPerEur
-    }
-}
-
-#if compiler(>=6)
-extension DefaultLspBalanceParams: Sendable {}
-#endif
-
-
-extension DefaultLspBalanceParams: Equatable, Hashable {
-    public static func ==(lhs: DefaultLspBalanceParams, rhs: DefaultLspBalanceParams) -> Bool {
-        if lhs.clientBalanceSat != rhs.clientBalanceSat {
-            return false
-        }
-        if lhs.maxChannelSizeSat != rhs.maxChannelSizeSat {
-            return false
-        }
-        if lhs.satsPerEur != rhs.satsPerEur {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(clientBalanceSat)
-        hasher.combine(maxChannelSizeSat)
-        hasher.combine(satsPerEur)
-    }
-}
-
-extension DefaultLspBalanceParams: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeDefaultLspBalanceParams: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> DefaultLspBalanceParams {
-        return
-            try DefaultLspBalanceParams(
-                clientBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                maxChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                satsPerEur: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: DefaultLspBalanceParams, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.clientBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.maxChannelSizeSat, into: &buf)
-        FfiConverterUInt64.write(value.satsPerEur, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDefaultLspBalanceParams_lift(_ buf: RustBuffer) throws -> DefaultLspBalanceParams {
-    return try FfiConverterTypeDefaultLspBalanceParams.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeDefaultLspBalanceParams_lower(_ value: DefaultLspBalanceParams) -> RustBuffer {
-    return FfiConverterTypeDefaultLspBalanceParams.lower(value)
 }
 
 
@@ -5718,78 +5222,6 @@ public func FfiConverterTypeHistoryTransaction_lower(_ value: HistoryTransaction
 }
 
 
-public struct IBt0ConfMinTxFeeWindow {
-    public var satPerVbyte: Double
-    public var validityEndsAt: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(satPerVbyte: Double, validityEndsAt: String) {
-        self.satPerVbyte = satPerVbyte
-        self.validityEndsAt = validityEndsAt
-    }
-}
-
-#if compiler(>=6)
-extension IBt0ConfMinTxFeeWindow: Sendable {}
-#endif
-
-
-extension IBt0ConfMinTxFeeWindow: Equatable, Hashable {
-    public static func ==(lhs: IBt0ConfMinTxFeeWindow, rhs: IBt0ConfMinTxFeeWindow) -> Bool {
-        if lhs.satPerVbyte != rhs.satPerVbyte {
-            return false
-        }
-        if lhs.validityEndsAt != rhs.validityEndsAt {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(satPerVbyte)
-        hasher.combine(validityEndsAt)
-    }
-}
-
-extension IBt0ConfMinTxFeeWindow: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBt0ConfMinTxFeeWindow: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBt0ConfMinTxFeeWindow {
-        return
-            try IBt0ConfMinTxFeeWindow(
-                satPerVbyte: FfiConverterDouble.read(from: &buf), 
-                validityEndsAt: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBt0ConfMinTxFeeWindow, into buf: inout [UInt8]) {
-        FfiConverterDouble.write(value.satPerVbyte, into: &buf)
-        FfiConverterString.write(value.validityEndsAt, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBt0ConfMinTxFeeWindow_lift(_ buf: RustBuffer) throws -> IBt0ConfMinTxFeeWindow {
-    return try FfiConverterTypeIBt0ConfMinTxFeeWindow.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBt0ConfMinTxFeeWindow_lower(_ value: IBt0ConfMinTxFeeWindow) -> RustBuffer {
-    return FfiConverterTypeIBt0ConfMinTxFeeWindow.lower(value)
-}
-
-
 public struct IBtBolt11Invoice {
     public var request: String
     public var state: BtBolt11InvoiceState
@@ -6086,180 +5518,15 @@ public func FfiConverterTypeIBtChannelClose_lower(_ value: IBtChannelClose) -> R
 }
 
 
-public struct IBtEstimateFeeResponse {
-    public var feeSat: UInt64
-    public var min0ConfTxFee: IBt0ConfMinTxFeeWindow
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(feeSat: UInt64, min0ConfTxFee: IBt0ConfMinTxFeeWindow) {
-        self.feeSat = feeSat
-        self.min0ConfTxFee = min0ConfTxFee
-    }
-}
-
-#if compiler(>=6)
-extension IBtEstimateFeeResponse: Sendable {}
-#endif
-
-
-extension IBtEstimateFeeResponse: Equatable, Hashable {
-    public static func ==(lhs: IBtEstimateFeeResponse, rhs: IBtEstimateFeeResponse) -> Bool {
-        if lhs.feeSat != rhs.feeSat {
-            return false
-        }
-        if lhs.min0ConfTxFee != rhs.min0ConfTxFee {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(feeSat)
-        hasher.combine(min0ConfTxFee)
-    }
-}
-
-extension IBtEstimateFeeResponse: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtEstimateFeeResponse: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtEstimateFeeResponse {
-        return
-            try IBtEstimateFeeResponse(
-                feeSat: FfiConverterUInt64.read(from: &buf), 
-                min0ConfTxFee: FfiConverterTypeIBt0ConfMinTxFeeWindow.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtEstimateFeeResponse, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.feeSat, into: &buf)
-        FfiConverterTypeIBt0ConfMinTxFeeWindow.write(value.min0ConfTxFee, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtEstimateFeeResponse_lift(_ buf: RustBuffer) throws -> IBtEstimateFeeResponse {
-    return try FfiConverterTypeIBtEstimateFeeResponse.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtEstimateFeeResponse_lower(_ value: IBtEstimateFeeResponse) -> RustBuffer {
-    return FfiConverterTypeIBtEstimateFeeResponse.lower(value)
-}
-
-
-public struct IBtEstimateFeeResponse2 {
-    public var feeSat: UInt64
-    public var networkFeeSat: UInt64
-    public var serviceFeeSat: UInt64
-    public var min0ConfTxFee: IBt0ConfMinTxFeeWindow
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(feeSat: UInt64, networkFeeSat: UInt64, serviceFeeSat: UInt64, min0ConfTxFee: IBt0ConfMinTxFeeWindow) {
-        self.feeSat = feeSat
-        self.networkFeeSat = networkFeeSat
-        self.serviceFeeSat = serviceFeeSat
-        self.min0ConfTxFee = min0ConfTxFee
-    }
-}
-
-#if compiler(>=6)
-extension IBtEstimateFeeResponse2: Sendable {}
-#endif
-
-
-extension IBtEstimateFeeResponse2: Equatable, Hashable {
-    public static func ==(lhs: IBtEstimateFeeResponse2, rhs: IBtEstimateFeeResponse2) -> Bool {
-        if lhs.feeSat != rhs.feeSat {
-            return false
-        }
-        if lhs.networkFeeSat != rhs.networkFeeSat {
-            return false
-        }
-        if lhs.serviceFeeSat != rhs.serviceFeeSat {
-            return false
-        }
-        if lhs.min0ConfTxFee != rhs.min0ConfTxFee {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(feeSat)
-        hasher.combine(networkFeeSat)
-        hasher.combine(serviceFeeSat)
-        hasher.combine(min0ConfTxFee)
-    }
-}
-
-extension IBtEstimateFeeResponse2: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtEstimateFeeResponse2: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtEstimateFeeResponse2 {
-        return
-            try IBtEstimateFeeResponse2(
-                feeSat: FfiConverterUInt64.read(from: &buf), 
-                networkFeeSat: FfiConverterUInt64.read(from: &buf), 
-                serviceFeeSat: FfiConverterUInt64.read(from: &buf), 
-                min0ConfTxFee: FfiConverterTypeIBt0ConfMinTxFeeWindow.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtEstimateFeeResponse2, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.feeSat, into: &buf)
-        FfiConverterUInt64.write(value.networkFeeSat, into: &buf)
-        FfiConverterUInt64.write(value.serviceFeeSat, into: &buf)
-        FfiConverterTypeIBt0ConfMinTxFeeWindow.write(value.min0ConfTxFee, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtEstimateFeeResponse2_lift(_ buf: RustBuffer) throws -> IBtEstimateFeeResponse2 {
-    return try FfiConverterTypeIBtEstimateFeeResponse2.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtEstimateFeeResponse2_lower(_ value: IBtEstimateFeeResponse2) -> RustBuffer {
-    return FfiConverterTypeIBtEstimateFeeResponse2.lower(value)
-}
-
-
+/**
+ * What Bitkit reads from the fee service's `/info`: only the on-chain fee rates.
+ */
 public struct IBtInfo {
-    public var version: UInt32
-    public var nodes: [ILspNode]
-    public var options: IBtInfoOptions
-    public var versions: IBtInfoVersions
     public var onchain: IBtInfoOnchain
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(version: UInt32, nodes: [ILspNode], options: IBtInfoOptions, versions: IBtInfoVersions, onchain: IBtInfoOnchain) {
-        self.version = version
-        self.nodes = nodes
-        self.options = options
-        self.versions = versions
+    public init(onchain: IBtInfoOnchain) {
         self.onchain = onchain
     }
 }
@@ -6271,18 +5538,6 @@ extension IBtInfo: Sendable {}
 
 extension IBtInfo: Equatable, Hashable {
     public static func ==(lhs: IBtInfo, rhs: IBtInfo) -> Bool {
-        if lhs.version != rhs.version {
-            return false
-        }
-        if lhs.nodes != rhs.nodes {
-            return false
-        }
-        if lhs.options != rhs.options {
-            return false
-        }
-        if lhs.versions != rhs.versions {
-            return false
-        }
         if lhs.onchain != rhs.onchain {
             return false
         }
@@ -6290,10 +5545,6 @@ extension IBtInfo: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(version)
-        hasher.combine(nodes)
-        hasher.combine(options)
-        hasher.combine(versions)
         hasher.combine(onchain)
     }
 }
@@ -6309,19 +5560,11 @@ public struct FfiConverterTypeIBtInfo: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfo {
         return
             try IBtInfo(
-                version: FfiConverterUInt32.read(from: &buf), 
-                nodes: FfiConverterSequenceTypeILspNode.read(from: &buf), 
-                options: FfiConverterTypeIBtInfoOptions.read(from: &buf), 
-                versions: FfiConverterTypeIBtInfoVersions.read(from: &buf), 
                 onchain: FfiConverterTypeIBtInfoOnchain.read(from: &buf)
         )
     }
 
     public static func write(_ value: IBtInfo, into buf: inout [UInt8]) {
-        FfiConverterUInt32.write(value.version, into: &buf)
-        FfiConverterSequenceTypeILspNode.write(value.nodes, into: &buf)
-        FfiConverterTypeIBtInfoOptions.write(value.options, into: &buf)
-        FfiConverterTypeIBtInfoVersions.write(value.versions, into: &buf)
         FfiConverterTypeIBtInfoOnchain.write(value.onchain, into: &buf)
     }
 }
@@ -6411,206 +5654,6 @@ public func FfiConverterTypeIBtInfoOnchain_lift(_ buf: RustBuffer) throws -> IBt
 #endif
 public func FfiConverterTypeIBtInfoOnchain_lower(_ value: IBtInfoOnchain) -> RustBuffer {
     return FfiConverterTypeIBtInfoOnchain.lower(value)
-}
-
-
-public struct IBtInfoOptions {
-    public var minChannelSizeSat: UInt64
-    public var maxChannelSizeSat: UInt64
-    public var minExpiryWeeks: UInt32
-    public var maxExpiryWeeks: UInt32
-    public var minPaymentConfirmations: UInt32
-    public var minHighRiskPaymentConfirmations: UInt32
-    public var max0ConfClientBalanceSat: UInt64
-    public var maxClientBalanceSat: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(minChannelSizeSat: UInt64, maxChannelSizeSat: UInt64, minExpiryWeeks: UInt32, maxExpiryWeeks: UInt32, minPaymentConfirmations: UInt32, minHighRiskPaymentConfirmations: UInt32, max0ConfClientBalanceSat: UInt64, maxClientBalanceSat: UInt64) {
-        self.minChannelSizeSat = minChannelSizeSat
-        self.maxChannelSizeSat = maxChannelSizeSat
-        self.minExpiryWeeks = minExpiryWeeks
-        self.maxExpiryWeeks = maxExpiryWeeks
-        self.minPaymentConfirmations = minPaymentConfirmations
-        self.minHighRiskPaymentConfirmations = minHighRiskPaymentConfirmations
-        self.max0ConfClientBalanceSat = max0ConfClientBalanceSat
-        self.maxClientBalanceSat = maxClientBalanceSat
-    }
-}
-
-#if compiler(>=6)
-extension IBtInfoOptions: Sendable {}
-#endif
-
-
-extension IBtInfoOptions: Equatable, Hashable {
-    public static func ==(lhs: IBtInfoOptions, rhs: IBtInfoOptions) -> Bool {
-        if lhs.minChannelSizeSat != rhs.minChannelSizeSat {
-            return false
-        }
-        if lhs.maxChannelSizeSat != rhs.maxChannelSizeSat {
-            return false
-        }
-        if lhs.minExpiryWeeks != rhs.minExpiryWeeks {
-            return false
-        }
-        if lhs.maxExpiryWeeks != rhs.maxExpiryWeeks {
-            return false
-        }
-        if lhs.minPaymentConfirmations != rhs.minPaymentConfirmations {
-            return false
-        }
-        if lhs.minHighRiskPaymentConfirmations != rhs.minHighRiskPaymentConfirmations {
-            return false
-        }
-        if lhs.max0ConfClientBalanceSat != rhs.max0ConfClientBalanceSat {
-            return false
-        }
-        if lhs.maxClientBalanceSat != rhs.maxClientBalanceSat {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(minChannelSizeSat)
-        hasher.combine(maxChannelSizeSat)
-        hasher.combine(minExpiryWeeks)
-        hasher.combine(maxExpiryWeeks)
-        hasher.combine(minPaymentConfirmations)
-        hasher.combine(minHighRiskPaymentConfirmations)
-        hasher.combine(max0ConfClientBalanceSat)
-        hasher.combine(maxClientBalanceSat)
-    }
-}
-
-extension IBtInfoOptions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtInfoOptions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfoOptions {
-        return
-            try IBtInfoOptions(
-                minChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                maxChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                minExpiryWeeks: FfiConverterUInt32.read(from: &buf), 
-                maxExpiryWeeks: FfiConverterUInt32.read(from: &buf), 
-                minPaymentConfirmations: FfiConverterUInt32.read(from: &buf), 
-                minHighRiskPaymentConfirmations: FfiConverterUInt32.read(from: &buf), 
-                max0ConfClientBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                maxClientBalanceSat: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtInfoOptions, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.minChannelSizeSat, into: &buf)
-        FfiConverterUInt64.write(value.maxChannelSizeSat, into: &buf)
-        FfiConverterUInt32.write(value.minExpiryWeeks, into: &buf)
-        FfiConverterUInt32.write(value.maxExpiryWeeks, into: &buf)
-        FfiConverterUInt32.write(value.minPaymentConfirmations, into: &buf)
-        FfiConverterUInt32.write(value.minHighRiskPaymentConfirmations, into: &buf)
-        FfiConverterUInt64.write(value.max0ConfClientBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.maxClientBalanceSat, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoOptions_lift(_ buf: RustBuffer) throws -> IBtInfoOptions {
-    return try FfiConverterTypeIBtInfoOptions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoOptions_lower(_ value: IBtInfoOptions) -> RustBuffer {
-    return FfiConverterTypeIBtInfoOptions.lower(value)
-}
-
-
-public struct IBtInfoVersions {
-    public var http: String
-    public var btc: String
-    public var ln2: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(http: String, btc: String, ln2: String) {
-        self.http = http
-        self.btc = btc
-        self.ln2 = ln2
-    }
-}
-
-#if compiler(>=6)
-extension IBtInfoVersions: Sendable {}
-#endif
-
-
-extension IBtInfoVersions: Equatable, Hashable {
-    public static func ==(lhs: IBtInfoVersions, rhs: IBtInfoVersions) -> Bool {
-        if lhs.http != rhs.http {
-            return false
-        }
-        if lhs.btc != rhs.btc {
-            return false
-        }
-        if lhs.ln2 != rhs.ln2 {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(http)
-        hasher.combine(btc)
-        hasher.combine(ln2)
-    }
-}
-
-extension IBtInfoVersions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtInfoVersions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfoVersions {
-        return
-            try IBtInfoVersions(
-                http: FfiConverterString.read(from: &buf), 
-                btc: FfiConverterString.read(from: &buf), 
-                ln2: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtInfoVersions, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.http, into: &buf)
-        FfiConverterString.write(value.btc, into: &buf)
-        FfiConverterString.write(value.ln2, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoVersions_lift(_ buf: RustBuffer) throws -> IBtInfoVersions {
-    return try FfiConverterTypeIBtInfoVersions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoVersions_lower(_ value: IBtInfoVersions) -> RustBuffer {
-    return FfiConverterTypeIBtInfoVersions.lower(value)
 }
 
 
@@ -7459,1062 +6502,6 @@ public func FfiConverterTypeIDiscount_lift(_ buf: RustBuffer) throws -> IDiscoun
 #endif
 public func FfiConverterTypeIDiscount_lower(_ value: IDiscount) -> RustBuffer {
     return FfiConverterTypeIDiscount.lower(value)
-}
-
-
-public struct IGift {
-    public var id: String
-    public var nodeId: String
-    public var orderId: String?
-    public var order: IGiftOrder?
-    public var bolt11PaymentId: String?
-    public var bolt11Payment: IGiftPayment?
-    public var appliedGiftCodeId: String?
-    public var appliedGiftCode: IGiftCode?
-    public var createdAt: String?
-    public var updatedAt: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, nodeId: String, orderId: String?, order: IGiftOrder?, bolt11PaymentId: String?, bolt11Payment: IGiftPayment?, appliedGiftCodeId: String?, appliedGiftCode: IGiftCode?, createdAt: String?, updatedAt: String?) {
-        self.id = id
-        self.nodeId = nodeId
-        self.orderId = orderId
-        self.order = order
-        self.bolt11PaymentId = bolt11PaymentId
-        self.bolt11Payment = bolt11Payment
-        self.appliedGiftCodeId = appliedGiftCodeId
-        self.appliedGiftCode = appliedGiftCode
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-    }
-}
-
-#if compiler(>=6)
-extension IGift: Sendable {}
-#endif
-
-
-extension IGift: Equatable, Hashable {
-    public static func ==(lhs: IGift, rhs: IGift) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.nodeId != rhs.nodeId {
-            return false
-        }
-        if lhs.orderId != rhs.orderId {
-            return false
-        }
-        if lhs.order != rhs.order {
-            return false
-        }
-        if lhs.bolt11PaymentId != rhs.bolt11PaymentId {
-            return false
-        }
-        if lhs.bolt11Payment != rhs.bolt11Payment {
-            return false
-        }
-        if lhs.appliedGiftCodeId != rhs.appliedGiftCodeId {
-            return false
-        }
-        if lhs.appliedGiftCode != rhs.appliedGiftCode {
-            return false
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(nodeId)
-        hasher.combine(orderId)
-        hasher.combine(order)
-        hasher.combine(bolt11PaymentId)
-        hasher.combine(bolt11Payment)
-        hasher.combine(appliedGiftCodeId)
-        hasher.combine(appliedGiftCode)
-        hasher.combine(createdAt)
-        hasher.combine(updatedAt)
-    }
-}
-
-extension IGift: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGift: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGift {
-        return
-            try IGift(
-                id: FfiConverterString.read(from: &buf), 
-                nodeId: FfiConverterString.read(from: &buf), 
-                orderId: FfiConverterOptionString.read(from: &buf), 
-                order: FfiConverterOptionTypeIGiftOrder.read(from: &buf), 
-                bolt11PaymentId: FfiConverterOptionString.read(from: &buf), 
-                bolt11Payment: FfiConverterOptionTypeIGiftPayment.read(from: &buf), 
-                appliedGiftCodeId: FfiConverterOptionString.read(from: &buf), 
-                appliedGiftCode: FfiConverterOptionTypeIGiftCode.read(from: &buf), 
-                createdAt: FfiConverterOptionString.read(from: &buf), 
-                updatedAt: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGift, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.nodeId, into: &buf)
-        FfiConverterOptionString.write(value.orderId, into: &buf)
-        FfiConverterOptionTypeIGiftOrder.write(value.order, into: &buf)
-        FfiConverterOptionString.write(value.bolt11PaymentId, into: &buf)
-        FfiConverterOptionTypeIGiftPayment.write(value.bolt11Payment, into: &buf)
-        FfiConverterOptionString.write(value.appliedGiftCodeId, into: &buf)
-        FfiConverterOptionTypeIGiftCode.write(value.appliedGiftCode, into: &buf)
-        FfiConverterOptionString.write(value.createdAt, into: &buf)
-        FfiConverterOptionString.write(value.updatedAt, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGift_lift(_ buf: RustBuffer) throws -> IGift {
-    return try FfiConverterTypeIGift.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGift_lower(_ value: IGift) -> RustBuffer {
-    return FfiConverterTypeIGift.lower(value)
-}
-
-
-public struct IGiftBolt11Invoice {
-    public var id: String
-    public var request: String
-    public var state: String
-    public var isHodlInvoice: Bool?
-    public var paymentHash: String?
-    public var amountSat: UInt64?
-    public var amountMsat: String?
-    public var internalNodePubkey: String?
-    public var updatedAt: String?
-    public var createdAt: String?
-    public var expiresAt: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, request: String, state: String, isHodlInvoice: Bool?, paymentHash: String?, amountSat: UInt64?, amountMsat: String?, internalNodePubkey: String?, updatedAt: String?, createdAt: String?, expiresAt: String?) {
-        self.id = id
-        self.request = request
-        self.state = state
-        self.isHodlInvoice = isHodlInvoice
-        self.paymentHash = paymentHash
-        self.amountSat = amountSat
-        self.amountMsat = amountMsat
-        self.internalNodePubkey = internalNodePubkey
-        self.updatedAt = updatedAt
-        self.createdAt = createdAt
-        self.expiresAt = expiresAt
-    }
-}
-
-#if compiler(>=6)
-extension IGiftBolt11Invoice: Sendable {}
-#endif
-
-
-extension IGiftBolt11Invoice: Equatable, Hashable {
-    public static func ==(lhs: IGiftBolt11Invoice, rhs: IGiftBolt11Invoice) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.request != rhs.request {
-            return false
-        }
-        if lhs.state != rhs.state {
-            return false
-        }
-        if lhs.isHodlInvoice != rhs.isHodlInvoice {
-            return false
-        }
-        if lhs.paymentHash != rhs.paymentHash {
-            return false
-        }
-        if lhs.amountSat != rhs.amountSat {
-            return false
-        }
-        if lhs.amountMsat != rhs.amountMsat {
-            return false
-        }
-        if lhs.internalNodePubkey != rhs.internalNodePubkey {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return false
-        }
-        if lhs.expiresAt != rhs.expiresAt {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(request)
-        hasher.combine(state)
-        hasher.combine(isHodlInvoice)
-        hasher.combine(paymentHash)
-        hasher.combine(amountSat)
-        hasher.combine(amountMsat)
-        hasher.combine(internalNodePubkey)
-        hasher.combine(updatedAt)
-        hasher.combine(createdAt)
-        hasher.combine(expiresAt)
-    }
-}
-
-extension IGiftBolt11Invoice: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftBolt11Invoice: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftBolt11Invoice {
-        return
-            try IGiftBolt11Invoice(
-                id: FfiConverterString.read(from: &buf), 
-                request: FfiConverterString.read(from: &buf), 
-                state: FfiConverterString.read(from: &buf), 
-                isHodlInvoice: FfiConverterOptionBool.read(from: &buf), 
-                paymentHash: FfiConverterOptionString.read(from: &buf), 
-                amountSat: FfiConverterOptionUInt64.read(from: &buf), 
-                amountMsat: FfiConverterOptionString.read(from: &buf), 
-                internalNodePubkey: FfiConverterOptionString.read(from: &buf), 
-                updatedAt: FfiConverterOptionString.read(from: &buf), 
-                createdAt: FfiConverterOptionString.read(from: &buf), 
-                expiresAt: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftBolt11Invoice, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.request, into: &buf)
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionBool.write(value.isHodlInvoice, into: &buf)
-        FfiConverterOptionString.write(value.paymentHash, into: &buf)
-        FfiConverterOptionUInt64.write(value.amountSat, into: &buf)
-        FfiConverterOptionString.write(value.amountMsat, into: &buf)
-        FfiConverterOptionString.write(value.internalNodePubkey, into: &buf)
-        FfiConverterOptionString.write(value.updatedAt, into: &buf)
-        FfiConverterOptionString.write(value.createdAt, into: &buf)
-        FfiConverterOptionString.write(value.expiresAt, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftBolt11Invoice_lift(_ buf: RustBuffer) throws -> IGiftBolt11Invoice {
-    return try FfiConverterTypeIGiftBolt11Invoice.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftBolt11Invoice_lower(_ value: IGiftBolt11Invoice) -> RustBuffer {
-    return FfiConverterTypeIGiftBolt11Invoice.lower(value)
-}
-
-
-public struct IGiftBtcAddress {
-    public var id: String
-    public var address: String
-    public var transactions: [String]
-    public var allTransactions: [String]
-    public var isBlacklisted: Bool?
-    public var watchUntil: String?
-    public var watchForBlockConfirmations: UInt32?
-    public var updatedAt: String?
-    public var createdAt: String?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, address: String, transactions: [String], allTransactions: [String], isBlacklisted: Bool?, watchUntil: String?, watchForBlockConfirmations: UInt32?, updatedAt: String?, createdAt: String?) {
-        self.id = id
-        self.address = address
-        self.transactions = transactions
-        self.allTransactions = allTransactions
-        self.isBlacklisted = isBlacklisted
-        self.watchUntil = watchUntil
-        self.watchForBlockConfirmations = watchForBlockConfirmations
-        self.updatedAt = updatedAt
-        self.createdAt = createdAt
-    }
-}
-
-#if compiler(>=6)
-extension IGiftBtcAddress: Sendable {}
-#endif
-
-
-extension IGiftBtcAddress: Equatable, Hashable {
-    public static func ==(lhs: IGiftBtcAddress, rhs: IGiftBtcAddress) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.address != rhs.address {
-            return false
-        }
-        if lhs.transactions != rhs.transactions {
-            return false
-        }
-        if lhs.allTransactions != rhs.allTransactions {
-            return false
-        }
-        if lhs.isBlacklisted != rhs.isBlacklisted {
-            return false
-        }
-        if lhs.watchUntil != rhs.watchUntil {
-            return false
-        }
-        if lhs.watchForBlockConfirmations != rhs.watchForBlockConfirmations {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(address)
-        hasher.combine(transactions)
-        hasher.combine(allTransactions)
-        hasher.combine(isBlacklisted)
-        hasher.combine(watchUntil)
-        hasher.combine(watchForBlockConfirmations)
-        hasher.combine(updatedAt)
-        hasher.combine(createdAt)
-    }
-}
-
-extension IGiftBtcAddress: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftBtcAddress: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftBtcAddress {
-        return
-            try IGiftBtcAddress(
-                id: FfiConverterString.read(from: &buf), 
-                address: FfiConverterString.read(from: &buf), 
-                transactions: FfiConverterSequenceString.read(from: &buf), 
-                allTransactions: FfiConverterSequenceString.read(from: &buf), 
-                isBlacklisted: FfiConverterOptionBool.read(from: &buf), 
-                watchUntil: FfiConverterOptionString.read(from: &buf), 
-                watchForBlockConfirmations: FfiConverterOptionUInt32.read(from: &buf), 
-                updatedAt: FfiConverterOptionString.read(from: &buf), 
-                createdAt: FfiConverterOptionString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftBtcAddress, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.address, into: &buf)
-        FfiConverterSequenceString.write(value.transactions, into: &buf)
-        FfiConverterSequenceString.write(value.allTransactions, into: &buf)
-        FfiConverterOptionBool.write(value.isBlacklisted, into: &buf)
-        FfiConverterOptionString.write(value.watchUntil, into: &buf)
-        FfiConverterOptionUInt32.write(value.watchForBlockConfirmations, into: &buf)
-        FfiConverterOptionString.write(value.updatedAt, into: &buf)
-        FfiConverterOptionString.write(value.createdAt, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftBtcAddress_lift(_ buf: RustBuffer) throws -> IGiftBtcAddress {
-    return try FfiConverterTypeIGiftBtcAddress.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftBtcAddress_lower(_ value: IGiftBtcAddress) -> RustBuffer {
-    return FfiConverterTypeIGiftBtcAddress.lower(value)
-}
-
-
-public struct IGiftCode {
-    public var id: String
-    public var code: String
-    public var createdAt: String
-    public var updatedAt: String
-    public var expiresAt: String
-    public var giftSat: UInt64?
-    public var scope: String?
-    public var maxCount: UInt32?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, code: String, createdAt: String, updatedAt: String, expiresAt: String, giftSat: UInt64?, scope: String?, maxCount: UInt32?) {
-        self.id = id
-        self.code = code
-        self.createdAt = createdAt
-        self.updatedAt = updatedAt
-        self.expiresAt = expiresAt
-        self.giftSat = giftSat
-        self.scope = scope
-        self.maxCount = maxCount
-    }
-}
-
-#if compiler(>=6)
-extension IGiftCode: Sendable {}
-#endif
-
-
-extension IGiftCode: Equatable, Hashable {
-    public static func ==(lhs: IGiftCode, rhs: IGiftCode) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.code != rhs.code {
-            return false
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        if lhs.expiresAt != rhs.expiresAt {
-            return false
-        }
-        if lhs.giftSat != rhs.giftSat {
-            return false
-        }
-        if lhs.scope != rhs.scope {
-            return false
-        }
-        if lhs.maxCount != rhs.maxCount {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(code)
-        hasher.combine(createdAt)
-        hasher.combine(updatedAt)
-        hasher.combine(expiresAt)
-        hasher.combine(giftSat)
-        hasher.combine(scope)
-        hasher.combine(maxCount)
-    }
-}
-
-extension IGiftCode: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftCode: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftCode {
-        return
-            try IGiftCode(
-                id: FfiConverterString.read(from: &buf), 
-                code: FfiConverterString.read(from: &buf), 
-                createdAt: FfiConverterString.read(from: &buf), 
-                updatedAt: FfiConverterString.read(from: &buf), 
-                expiresAt: FfiConverterString.read(from: &buf), 
-                giftSat: FfiConverterOptionUInt64.read(from: &buf), 
-                scope: FfiConverterOptionString.read(from: &buf), 
-                maxCount: FfiConverterOptionUInt32.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftCode, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.code, into: &buf)
-        FfiConverterString.write(value.createdAt, into: &buf)
-        FfiConverterString.write(value.updatedAt, into: &buf)
-        FfiConverterString.write(value.expiresAt, into: &buf)
-        FfiConverterOptionUInt64.write(value.giftSat, into: &buf)
-        FfiConverterOptionString.write(value.scope, into: &buf)
-        FfiConverterOptionUInt32.write(value.maxCount, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftCode_lift(_ buf: RustBuffer) throws -> IGiftCode {
-    return try FfiConverterTypeIGiftCode.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftCode_lower(_ value: IGiftCode) -> RustBuffer {
-    return FfiConverterTypeIGiftCode.lower(value)
-}
-
-
-public struct IGiftLspNode {
-    public var alias: String
-    public var pubkey: String
-    public var connectionStrings: [String]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(alias: String, pubkey: String, connectionStrings: [String]) {
-        self.alias = alias
-        self.pubkey = pubkey
-        self.connectionStrings = connectionStrings
-    }
-}
-
-#if compiler(>=6)
-extension IGiftLspNode: Sendable {}
-#endif
-
-
-extension IGiftLspNode: Equatable, Hashable {
-    public static func ==(lhs: IGiftLspNode, rhs: IGiftLspNode) -> Bool {
-        if lhs.alias != rhs.alias {
-            return false
-        }
-        if lhs.pubkey != rhs.pubkey {
-            return false
-        }
-        if lhs.connectionStrings != rhs.connectionStrings {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(alias)
-        hasher.combine(pubkey)
-        hasher.combine(connectionStrings)
-    }
-}
-
-extension IGiftLspNode: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftLspNode: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftLspNode {
-        return
-            try IGiftLspNode(
-                alias: FfiConverterString.read(from: &buf), 
-                pubkey: FfiConverterString.read(from: &buf), 
-                connectionStrings: FfiConverterSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftLspNode, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.alias, into: &buf)
-        FfiConverterString.write(value.pubkey, into: &buf)
-        FfiConverterSequenceString.write(value.connectionStrings, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftLspNode_lift(_ buf: RustBuffer) throws -> IGiftLspNode {
-    return try FfiConverterTypeIGiftLspNode.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftLspNode_lower(_ value: IGiftLspNode) -> RustBuffer {
-    return FfiConverterTypeIGiftLspNode.lower(value)
-}
-
-
-public struct IGiftOrder {
-    public var id: String
-    public var state: String
-    public var oldState: String?
-    public var isChannelExpired: Bool?
-    public var isOrderExpired: Bool?
-    public var lspBalanceSat: UInt64?
-    public var clientBalanceSat: UInt64?
-    public var channelExpiryWeeks: UInt32?
-    public var zeroConf: Bool?
-    public var zeroReserve: Bool?
-    public var announced: Bool?
-    public var clientNodeId: String?
-    public var channelExpiresAt: String?
-    public var orderExpiresAt: String?
-    public var feeSat: UInt64?
-    public var networkFeeSat: UInt64?
-    public var serviceFeeSat: UInt64?
-    public var payment: IGiftPayment?
-    public var lspNode: IGiftLspNode?
-    public var updatedAt: String?
-    public var createdAt: String?
-    public var nodeIdVerified: Bool?
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, state: String, oldState: String?, isChannelExpired: Bool?, isOrderExpired: Bool?, lspBalanceSat: UInt64?, clientBalanceSat: UInt64?, channelExpiryWeeks: UInt32?, zeroConf: Bool?, zeroReserve: Bool?, announced: Bool?, clientNodeId: String?, channelExpiresAt: String?, orderExpiresAt: String?, feeSat: UInt64?, networkFeeSat: UInt64?, serviceFeeSat: UInt64?, payment: IGiftPayment?, lspNode: IGiftLspNode?, updatedAt: String?, createdAt: String?, nodeIdVerified: Bool?) {
-        self.id = id
-        self.state = state
-        self.oldState = oldState
-        self.isChannelExpired = isChannelExpired
-        self.isOrderExpired = isOrderExpired
-        self.lspBalanceSat = lspBalanceSat
-        self.clientBalanceSat = clientBalanceSat
-        self.channelExpiryWeeks = channelExpiryWeeks
-        self.zeroConf = zeroConf
-        self.zeroReserve = zeroReserve
-        self.announced = announced
-        self.clientNodeId = clientNodeId
-        self.channelExpiresAt = channelExpiresAt
-        self.orderExpiresAt = orderExpiresAt
-        self.feeSat = feeSat
-        self.networkFeeSat = networkFeeSat
-        self.serviceFeeSat = serviceFeeSat
-        self.payment = payment
-        self.lspNode = lspNode
-        self.updatedAt = updatedAt
-        self.createdAt = createdAt
-        self.nodeIdVerified = nodeIdVerified
-    }
-}
-
-#if compiler(>=6)
-extension IGiftOrder: Sendable {}
-#endif
-
-
-extension IGiftOrder: Equatable, Hashable {
-    public static func ==(lhs: IGiftOrder, rhs: IGiftOrder) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.state != rhs.state {
-            return false
-        }
-        if lhs.oldState != rhs.oldState {
-            return false
-        }
-        if lhs.isChannelExpired != rhs.isChannelExpired {
-            return false
-        }
-        if lhs.isOrderExpired != rhs.isOrderExpired {
-            return false
-        }
-        if lhs.lspBalanceSat != rhs.lspBalanceSat {
-            return false
-        }
-        if lhs.clientBalanceSat != rhs.clientBalanceSat {
-            return false
-        }
-        if lhs.channelExpiryWeeks != rhs.channelExpiryWeeks {
-            return false
-        }
-        if lhs.zeroConf != rhs.zeroConf {
-            return false
-        }
-        if lhs.zeroReserve != rhs.zeroReserve {
-            return false
-        }
-        if lhs.announced != rhs.announced {
-            return false
-        }
-        if lhs.clientNodeId != rhs.clientNodeId {
-            return false
-        }
-        if lhs.channelExpiresAt != rhs.channelExpiresAt {
-            return false
-        }
-        if lhs.orderExpiresAt != rhs.orderExpiresAt {
-            return false
-        }
-        if lhs.feeSat != rhs.feeSat {
-            return false
-        }
-        if lhs.networkFeeSat != rhs.networkFeeSat {
-            return false
-        }
-        if lhs.serviceFeeSat != rhs.serviceFeeSat {
-            return false
-        }
-        if lhs.payment != rhs.payment {
-            return false
-        }
-        if lhs.lspNode != rhs.lspNode {
-            return false
-        }
-        if lhs.updatedAt != rhs.updatedAt {
-            return false
-        }
-        if lhs.createdAt != rhs.createdAt {
-            return false
-        }
-        if lhs.nodeIdVerified != rhs.nodeIdVerified {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(state)
-        hasher.combine(oldState)
-        hasher.combine(isChannelExpired)
-        hasher.combine(isOrderExpired)
-        hasher.combine(lspBalanceSat)
-        hasher.combine(clientBalanceSat)
-        hasher.combine(channelExpiryWeeks)
-        hasher.combine(zeroConf)
-        hasher.combine(zeroReserve)
-        hasher.combine(announced)
-        hasher.combine(clientNodeId)
-        hasher.combine(channelExpiresAt)
-        hasher.combine(orderExpiresAt)
-        hasher.combine(feeSat)
-        hasher.combine(networkFeeSat)
-        hasher.combine(serviceFeeSat)
-        hasher.combine(payment)
-        hasher.combine(lspNode)
-        hasher.combine(updatedAt)
-        hasher.combine(createdAt)
-        hasher.combine(nodeIdVerified)
-    }
-}
-
-extension IGiftOrder: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftOrder: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftOrder {
-        return
-            try IGiftOrder(
-                id: FfiConverterString.read(from: &buf), 
-                state: FfiConverterString.read(from: &buf), 
-                oldState: FfiConverterOptionString.read(from: &buf), 
-                isChannelExpired: FfiConverterOptionBool.read(from: &buf), 
-                isOrderExpired: FfiConverterOptionBool.read(from: &buf), 
-                lspBalanceSat: FfiConverterOptionUInt64.read(from: &buf), 
-                clientBalanceSat: FfiConverterOptionUInt64.read(from: &buf), 
-                channelExpiryWeeks: FfiConverterOptionUInt32.read(from: &buf), 
-                zeroConf: FfiConverterOptionBool.read(from: &buf), 
-                zeroReserve: FfiConverterOptionBool.read(from: &buf), 
-                announced: FfiConverterOptionBool.read(from: &buf), 
-                clientNodeId: FfiConverterOptionString.read(from: &buf), 
-                channelExpiresAt: FfiConverterOptionString.read(from: &buf), 
-                orderExpiresAt: FfiConverterOptionString.read(from: &buf), 
-                feeSat: FfiConverterOptionUInt64.read(from: &buf), 
-                networkFeeSat: FfiConverterOptionUInt64.read(from: &buf), 
-                serviceFeeSat: FfiConverterOptionUInt64.read(from: &buf), 
-                payment: FfiConverterOptionTypeIGiftPayment.read(from: &buf), 
-                lspNode: FfiConverterOptionTypeIGiftLspNode.read(from: &buf), 
-                updatedAt: FfiConverterOptionString.read(from: &buf), 
-                createdAt: FfiConverterOptionString.read(from: &buf), 
-                nodeIdVerified: FfiConverterOptionBool.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftOrder, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionString.write(value.oldState, into: &buf)
-        FfiConverterOptionBool.write(value.isChannelExpired, into: &buf)
-        FfiConverterOptionBool.write(value.isOrderExpired, into: &buf)
-        FfiConverterOptionUInt64.write(value.lspBalanceSat, into: &buf)
-        FfiConverterOptionUInt64.write(value.clientBalanceSat, into: &buf)
-        FfiConverterOptionUInt32.write(value.channelExpiryWeeks, into: &buf)
-        FfiConverterOptionBool.write(value.zeroConf, into: &buf)
-        FfiConverterOptionBool.write(value.zeroReserve, into: &buf)
-        FfiConverterOptionBool.write(value.announced, into: &buf)
-        FfiConverterOptionString.write(value.clientNodeId, into: &buf)
-        FfiConverterOptionString.write(value.channelExpiresAt, into: &buf)
-        FfiConverterOptionString.write(value.orderExpiresAt, into: &buf)
-        FfiConverterOptionUInt64.write(value.feeSat, into: &buf)
-        FfiConverterOptionUInt64.write(value.networkFeeSat, into: &buf)
-        FfiConverterOptionUInt64.write(value.serviceFeeSat, into: &buf)
-        FfiConverterOptionTypeIGiftPayment.write(value.payment, into: &buf)
-        FfiConverterOptionTypeIGiftLspNode.write(value.lspNode, into: &buf)
-        FfiConverterOptionString.write(value.updatedAt, into: &buf)
-        FfiConverterOptionString.write(value.createdAt, into: &buf)
-        FfiConverterOptionBool.write(value.nodeIdVerified, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftOrder_lift(_ buf: RustBuffer) throws -> IGiftOrder {
-    return try FfiConverterTypeIGiftOrder.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftOrder_lower(_ value: IGiftOrder) -> RustBuffer {
-    return FfiConverterTypeIGiftOrder.lower(value)
-}
-
-
-public struct IGiftPayment {
-    public var id: String
-    public var state: String
-    public var oldState: String?
-    public var onchainState: String?
-    public var lnState: String?
-    public var paidOnchainSat: UInt64?
-    public var paidLnSat: UInt64?
-    public var paidSat: UInt64?
-    public var isOverpaid: Bool?
-    public var isRefunded: Bool?
-    public var overpaidAmountSat: UInt64?
-    public var requiredOnchainConfirmations: UInt32?
-    public var settlementState: String?
-    public var expectedAmountSat: UInt64?
-    public var isManuallyPaid: Bool?
-    public var btcAddress: IGiftBtcAddress?
-    public var btcAddressId: String?
-    public var bolt11Invoice: IGiftBolt11Invoice?
-    public var bolt11InvoiceId: String?
-    public var manualRefunds: [String]
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(id: String, state: String, oldState: String?, onchainState: String?, lnState: String?, paidOnchainSat: UInt64?, paidLnSat: UInt64?, paidSat: UInt64?, isOverpaid: Bool?, isRefunded: Bool?, overpaidAmountSat: UInt64?, requiredOnchainConfirmations: UInt32?, settlementState: String?, expectedAmountSat: UInt64?, isManuallyPaid: Bool?, btcAddress: IGiftBtcAddress?, btcAddressId: String?, bolt11Invoice: IGiftBolt11Invoice?, bolt11InvoiceId: String?, manualRefunds: [String]) {
-        self.id = id
-        self.state = state
-        self.oldState = oldState
-        self.onchainState = onchainState
-        self.lnState = lnState
-        self.paidOnchainSat = paidOnchainSat
-        self.paidLnSat = paidLnSat
-        self.paidSat = paidSat
-        self.isOverpaid = isOverpaid
-        self.isRefunded = isRefunded
-        self.overpaidAmountSat = overpaidAmountSat
-        self.requiredOnchainConfirmations = requiredOnchainConfirmations
-        self.settlementState = settlementState
-        self.expectedAmountSat = expectedAmountSat
-        self.isManuallyPaid = isManuallyPaid
-        self.btcAddress = btcAddress
-        self.btcAddressId = btcAddressId
-        self.bolt11Invoice = bolt11Invoice
-        self.bolt11InvoiceId = bolt11InvoiceId
-        self.manualRefunds = manualRefunds
-    }
-}
-
-#if compiler(>=6)
-extension IGiftPayment: Sendable {}
-#endif
-
-
-extension IGiftPayment: Equatable, Hashable {
-    public static func ==(lhs: IGiftPayment, rhs: IGiftPayment) -> Bool {
-        if lhs.id != rhs.id {
-            return false
-        }
-        if lhs.state != rhs.state {
-            return false
-        }
-        if lhs.oldState != rhs.oldState {
-            return false
-        }
-        if lhs.onchainState != rhs.onchainState {
-            return false
-        }
-        if lhs.lnState != rhs.lnState {
-            return false
-        }
-        if lhs.paidOnchainSat != rhs.paidOnchainSat {
-            return false
-        }
-        if lhs.paidLnSat != rhs.paidLnSat {
-            return false
-        }
-        if lhs.paidSat != rhs.paidSat {
-            return false
-        }
-        if lhs.isOverpaid != rhs.isOverpaid {
-            return false
-        }
-        if lhs.isRefunded != rhs.isRefunded {
-            return false
-        }
-        if lhs.overpaidAmountSat != rhs.overpaidAmountSat {
-            return false
-        }
-        if lhs.requiredOnchainConfirmations != rhs.requiredOnchainConfirmations {
-            return false
-        }
-        if lhs.settlementState != rhs.settlementState {
-            return false
-        }
-        if lhs.expectedAmountSat != rhs.expectedAmountSat {
-            return false
-        }
-        if lhs.isManuallyPaid != rhs.isManuallyPaid {
-            return false
-        }
-        if lhs.btcAddress != rhs.btcAddress {
-            return false
-        }
-        if lhs.btcAddressId != rhs.btcAddressId {
-            return false
-        }
-        if lhs.bolt11Invoice != rhs.bolt11Invoice {
-            return false
-        }
-        if lhs.bolt11InvoiceId != rhs.bolt11InvoiceId {
-            return false
-        }
-        if lhs.manualRefunds != rhs.manualRefunds {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(id)
-        hasher.combine(state)
-        hasher.combine(oldState)
-        hasher.combine(onchainState)
-        hasher.combine(lnState)
-        hasher.combine(paidOnchainSat)
-        hasher.combine(paidLnSat)
-        hasher.combine(paidSat)
-        hasher.combine(isOverpaid)
-        hasher.combine(isRefunded)
-        hasher.combine(overpaidAmountSat)
-        hasher.combine(requiredOnchainConfirmations)
-        hasher.combine(settlementState)
-        hasher.combine(expectedAmountSat)
-        hasher.combine(isManuallyPaid)
-        hasher.combine(btcAddress)
-        hasher.combine(btcAddressId)
-        hasher.combine(bolt11Invoice)
-        hasher.combine(bolt11InvoiceId)
-        hasher.combine(manualRefunds)
-    }
-}
-
-extension IGiftPayment: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIGiftPayment: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IGiftPayment {
-        return
-            try IGiftPayment(
-                id: FfiConverterString.read(from: &buf), 
-                state: FfiConverterString.read(from: &buf), 
-                oldState: FfiConverterOptionString.read(from: &buf), 
-                onchainState: FfiConverterOptionString.read(from: &buf), 
-                lnState: FfiConverterOptionString.read(from: &buf), 
-                paidOnchainSat: FfiConverterOptionUInt64.read(from: &buf), 
-                paidLnSat: FfiConverterOptionUInt64.read(from: &buf), 
-                paidSat: FfiConverterOptionUInt64.read(from: &buf), 
-                isOverpaid: FfiConverterOptionBool.read(from: &buf), 
-                isRefunded: FfiConverterOptionBool.read(from: &buf), 
-                overpaidAmountSat: FfiConverterOptionUInt64.read(from: &buf), 
-                requiredOnchainConfirmations: FfiConverterOptionUInt32.read(from: &buf), 
-                settlementState: FfiConverterOptionString.read(from: &buf), 
-                expectedAmountSat: FfiConverterOptionUInt64.read(from: &buf), 
-                isManuallyPaid: FfiConverterOptionBool.read(from: &buf), 
-                btcAddress: FfiConverterOptionTypeIGiftBtcAddress.read(from: &buf), 
-                btcAddressId: FfiConverterOptionString.read(from: &buf), 
-                bolt11Invoice: FfiConverterOptionTypeIGiftBolt11Invoice.read(from: &buf), 
-                bolt11InvoiceId: FfiConverterOptionString.read(from: &buf), 
-                manualRefunds: FfiConverterSequenceString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IGiftPayment, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.id, into: &buf)
-        FfiConverterString.write(value.state, into: &buf)
-        FfiConverterOptionString.write(value.oldState, into: &buf)
-        FfiConverterOptionString.write(value.onchainState, into: &buf)
-        FfiConverterOptionString.write(value.lnState, into: &buf)
-        FfiConverterOptionUInt64.write(value.paidOnchainSat, into: &buf)
-        FfiConverterOptionUInt64.write(value.paidLnSat, into: &buf)
-        FfiConverterOptionUInt64.write(value.paidSat, into: &buf)
-        FfiConverterOptionBool.write(value.isOverpaid, into: &buf)
-        FfiConverterOptionBool.write(value.isRefunded, into: &buf)
-        FfiConverterOptionUInt64.write(value.overpaidAmountSat, into: &buf)
-        FfiConverterOptionUInt32.write(value.requiredOnchainConfirmations, into: &buf)
-        FfiConverterOptionString.write(value.settlementState, into: &buf)
-        FfiConverterOptionUInt64.write(value.expectedAmountSat, into: &buf)
-        FfiConverterOptionBool.write(value.isManuallyPaid, into: &buf)
-        FfiConverterOptionTypeIGiftBtcAddress.write(value.btcAddress, into: &buf)
-        FfiConverterOptionString.write(value.btcAddressId, into: &buf)
-        FfiConverterOptionTypeIGiftBolt11Invoice.write(value.bolt11Invoice, into: &buf)
-        FfiConverterOptionString.write(value.bolt11InvoiceId, into: &buf)
-        FfiConverterSequenceString.write(value.manualRefunds, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftPayment_lift(_ buf: RustBuffer) throws -> IGiftPayment {
-    return try FfiConverterTypeIGiftPayment.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIGiftPayment_lower(_ value: IGiftPayment) -> RustBuffer {
-    return FfiConverterTypeIGiftPayment.lower(value)
 }
 
 
@@ -26301,8 +24288,6 @@ public enum Scanner {
     )
     case nodeId(url: String, network: NetworkType
     )
-    case gift(code: String, amount: UInt64
-    )
 }
 
 
@@ -26345,9 +24330,6 @@ public struct FfiConverterTypeScanner: FfiConverterRustBuffer {
         )
         
         case 9: return .nodeId(url: try FfiConverterString.read(from: &buf), network: try FfiConverterTypeNetworkType.read(from: &buf)
-        )
-        
-        case 10: return .gift(code: try FfiConverterString.read(from: &buf), amount: try FfiConverterUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -26402,12 +24384,6 @@ public struct FfiConverterTypeScanner: FfiConverterRustBuffer {
             writeInt(&buf, Int32(9))
             FfiConverterString.write(url, into: &buf)
             FfiConverterTypeNetworkType.write(network, into: &buf)
-            
-        
-        case let .gift(code,amount):
-            writeInt(&buf, Int32(10))
-            FfiConverterString.write(code, into: &buf)
-            FfiConverterUInt64.write(amount, into: &buf)
             
         }
     }
@@ -29288,54 +27264,6 @@ fileprivate struct FfiConverterOptionTypeClosedChannelDetails: FfiConverterRustB
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
-fileprivate struct FfiConverterOptionTypeCreateCjitOptions: FfiConverterRustBuffer {
-    typealias SwiftType = CreateCjitOptions?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeCreateCjitOptions.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeCreateCjitOptions.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeCreateOrderOptions: FfiConverterRustBuffer {
-    typealias SwiftType = CreateOrderOptions?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeCreateOrderOptions.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeCreateOrderOptions.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
 fileprivate struct FfiConverterOptionTypeCrossChainTransfer: FfiConverterRustBuffer {
     typealias SwiftType = CrossChainTransfer?
 
@@ -29520,150 +27448,6 @@ fileprivate struct FfiConverterOptionTypeIDiscount: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeIDiscount.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftBolt11Invoice: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftBolt11Invoice?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftBolt11Invoice.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftBolt11Invoice.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftBtcAddress: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftBtcAddress?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftBtcAddress.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftBtcAddress.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftCode: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftCode?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftCode.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftCode.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftLspNode: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftLspNode?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftLspNode.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftLspNode.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftOrder: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftOrder?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftOrder.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftOrder.read(from: &buf)
-        default: throw UniffiInternalError.unexpectedOptionalTag
-        }
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterOptionTypeIGiftPayment: FfiConverterRustBuffer {
-    typealias SwiftType = IGiftPayment?
-
-    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
-        guard let value = value else {
-            writeInt(&buf, Int8(0))
-            return
-        }
-        writeInt(&buf, Int8(1))
-        FfiConverterTypeIGiftPayment.write(value, into: &buf)
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
-        switch try readInt(&buf) as Int8 {
-        case 0: return nil
-        case 1: return try FfiConverterTypeIGiftPayment.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -30779,31 +28563,6 @@ fileprivate struct FfiConverterSequenceTypeICJitEntry: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeICJitEntry.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeILspNode: FfiConverterRustBuffer {
-    typealias SwiftType = [ILspNode]
-
-    public static func write(_ value: [ILspNode], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeILspNode.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ILspNode] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [ILspNode]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeILspNode.read(from: &buf))
         }
         return seq
     }
@@ -32046,34 +29805,6 @@ public func approvePubkyAuth(authUrl: String, secretKeyHex: String)async throws 
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
-public func blocktankRemoveAllCjitEntries()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_blocktank_remove_all_cjit_entries(
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_void,
-            completeFunc: ffi_bitkitcore_rust_future_complete_void,
-            freeFunc: ffi_bitkitcore_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func blocktankRemoveAllOrders()async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_blocktank_remove_all_orders(
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_void,
-            completeFunc: ffi_bitkitcore_rust_future_complete_void,
-            freeFunc: ffi_bitkitcore_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
 public func blocktankWipeAll()async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -32101,13 +29832,6 @@ public func broadcastSweepTransaction(psbt: String, mnemonicPhrase: String, netw
             liftFunc: FfiConverterTypeSweepResult_lift,
             errorHandler: FfiConverterTypeSweepError_lift
         )
-}
-public func calculateChannelLiquidityOptions(params: ChannelLiquidityParams) -> ChannelLiquidityOptions  {
-    return try!  FfiConverterTypeChannelLiquidityOptions_lift(try! rustCall() {
-    uniffi_bitkitcore_fn_func_calculate_channel_liquidity_options(
-        FfiConverterTypeChannelLiquidityParams_lower(params),$0
-    )
-})
 }
 public func cancelPubkyAuth()async throws   {
     return
@@ -32182,34 +29906,6 @@ public func createChannelRequestUrl(k1: String, callback: String, localNodeId: S
         FfiConverterBool.lower(cancel),$0
     )
 })
-}
-public func createCjitEntry(channelSizeSat: UInt64, invoiceSat: UInt64, invoiceDescription: String, nodeId: String, channelExpiryWeeks: UInt32, options: CreateCjitOptions?)async throws  -> IcJitEntry  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_create_cjit_entry(FfiConverterUInt64.lower(channelSizeSat),FfiConverterUInt64.lower(invoiceSat),FfiConverterString.lower(invoiceDescription),FfiConverterString.lower(nodeId),FfiConverterUInt32.lower(channelExpiryWeeks),FfiConverterOptionTypeCreateCjitOptions.lower(options)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeICJitEntry_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func createOrder(lspBalanceSat: UInt64, channelExpiryWeeks: UInt32, options: CreateOrderOptions?)async throws  -> IBtOrder  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_create_order(FfiConverterUInt64.lower(lspBalanceSat),FfiConverterUInt32.lower(channelExpiryWeeks),FfiConverterOptionTypeCreateOrderOptions.lower(options)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtOrder_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
 }
 public func createWithdrawCallbackUrl(k1: String, callback: String, paymentRequest: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeLnurlError_lift) {
@@ -32349,34 +30045,6 @@ public func entropyToMnemonic(entropy: Data)throws  -> String  {
         FfiConverterData.lower(entropy),$0
     )
 })
-}
-public func estimateOrderFee(lspBalanceSat: UInt64, channelExpiryWeeks: UInt32, options: CreateOrderOptions?)async throws  -> IBtEstimateFeeResponse  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_estimate_order_fee(FfiConverterUInt64.lower(lspBalanceSat),FfiConverterUInt32.lower(channelExpiryWeeks),FfiConverterOptionTypeCreateOrderOptions.lower(options)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtEstimateFeeResponse_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func estimateOrderFeeFull(lspBalanceSat: UInt64, channelExpiryWeeks: UInt32, options: CreateOrderOptions?)async throws  -> IBtEstimateFeeResponse2  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_estimate_order_fee_full(FfiConverterUInt64.lower(lspBalanceSat),FfiConverterUInt32.lower(channelExpiryWeeks),FfiConverterOptionTypeCreateOrderOptions.lower(options)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtEstimateFeeResponse2_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
 }
 public func fetchPubkyContacts(publicKey: String)async throws  -> [String]  {
     return
@@ -32548,11 +30216,11 @@ public func getBip39Wordlist() -> [String]  {
     )
 })
 }
-public func getCjitEntries(entryIds: [String]?, filter: CJitStateEnum?, refresh: Bool)async throws  -> [IcJitEntry]  {
+public func getCjitEntries(entryIds: [String]?, filter: CJitStateEnum?)async throws  -> [IcJitEntry]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_get_cjit_entries(FfiConverterOptionSequenceString.lower(entryIds),FfiConverterOptionTypeCJitStateEnum.lower(filter),FfiConverterBool.lower(refresh)
+                uniffi_bitkitcore_fn_func_get_cjit_entries(FfiConverterOptionSequenceString.lower(entryIds),FfiConverterOptionTypeCJitStateEnum.lower(filter)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -32579,32 +30247,11 @@ public func getDefaultGapLimit() -> UInt32  {
     )
 })
 }
-public func getDefaultLspBalance(params: DefaultLspBalanceParams) -> UInt64  {
-    return try!  FfiConverterUInt64.lift(try! rustCall() {
-    uniffi_bitkitcore_fn_func_get_default_lsp_balance(
-        FfiConverterTypeDefaultLspBalanceParams_lower(params),$0
-    )
-})
-}
 public func getDefaultWalletId() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_bitkitcore_fn_func_get_default_wallet_id($0
     )
 })
-}
-public func getGift(giftId: String)async throws  -> IGift  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_get_gift(FfiConverterString.lower(giftId)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIGift_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
 }
 public func getInfo(refresh: Bool?)async throws  -> IBtInfo?  {
     return
@@ -32648,45 +30295,17 @@ public func getLnurlInvoiceForPayData(data: LnurlPayData, amountMsats: UInt64, c
             errorHandler: FfiConverterTypeLnurlError_lift
         )
 }
-public func getMinZeroConfTxFee(orderId: String)async throws  -> IBt0ConfMinTxFeeWindow  {
+public func getOrders(orderIds: [String]?, filter: BtOrderState2?)async throws  -> [IBtOrder]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_get_min_zero_conf_tx_fee(FfiConverterString.lower(orderId)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBt0ConfMinTxFeeWindow_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func getOrders(orderIds: [String]?, filter: BtOrderState2?, refresh: Bool)async throws  -> [IBtOrder]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_get_orders(FfiConverterOptionSequenceString.lower(orderIds),FfiConverterOptionTypeBtOrderState2.lower(filter),FfiConverterBool.lower(refresh)
+                uniffi_bitkitcore_fn_func_get_orders(FfiConverterOptionSequenceString.lower(orderIds),FfiConverterOptionTypeBtOrderState2.lower(filter)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeIBtOrder.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func getPayment(paymentId: String)async throws  -> IBtBolt11Invoice  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_get_payment(FfiConverterString.lower(paymentId)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtBolt11Invoice_lift,
             errorHandler: FfiConverterTypeBlocktankError_lift
         )
 }
@@ -32733,34 +30352,6 @@ public func getTransactionDetails(walletId: String, txId: String)throws  -> Tran
         FfiConverterString.lower(txId),$0
     )
 })
-}
-public func giftOrder(clientNodeId: String, code: String)async throws  -> IGift  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_gift_order(FfiConverterString.lower(clientNodeId),FfiConverterString.lower(code)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIGift_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func giftPay(invoice: String)async throws  -> IGift  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_gift_pay(FfiConverterString.lower(invoice)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIGift_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
 }
 public func initDb(basePath: String)throws  -> String  {
     return try  FfiConverterString.lift(try rustCallWithError(FfiConverterTypeDbError_lift) {
@@ -33398,20 +30989,6 @@ public func onchainStopWatcher(watcherId: String)throws   {try rustCallWithError
     )
 }
 }
-public func openChannel(orderId: String, connectionString: String)async throws  -> IBtOrder  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_open_channel(FfiConverterString.lower(orderId),FfiConverterString.lower(connectionString)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtOrder_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
 public func parsePubkyAuthUrl(authUrl: String)throws  -> PubkyAuthDetails  {
     return try  FfiConverterTypePubkyAuthDetails_lift(try rustCallWithError(FfiConverterTypePubkyError_lift) {
     uniffi_bitkitcore_fn_func_parse_pubky_auth_url(
@@ -33737,139 +31314,6 @@ public func recordRbfBoost(walletId: String, originalActivityId: String, replace
     )
 }
 }
-/**
- * Refresh all active CJIT entries in the database with latest data from the LSP
- */
-public func refreshActiveCjitEntries()async throws  -> [IcJitEntry]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_refresh_active_cjit_entries(
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeICJitEntry.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * Refresh all active orders in the database with latest data from the LSP
- */
-public func refreshActiveOrders()async throws  -> [IBtOrder]  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_refresh_active_orders(
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterSequenceTypeIBtOrder.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-public func registerDevice(deviceToken: String, publicKey: String, features: [String], nodeId: String, isoTimestamp: String, signature: String, isProduction: Bool?, customUrl: String?)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_register_device(FfiConverterString.lower(deviceToken),FfiConverterString.lower(publicKey),FfiConverterSequenceString.lower(features),FfiConverterString.lower(nodeId),FfiConverterString.lower(isoTimestamp),FfiConverterString.lower(signature),FfiConverterOptionBool.lower(isProduction),FfiConverterOptionString.lower(customUrl)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
- */
-public func regtestCloseChannel(fundingTxId: String, vout: UInt32, forceCloseAfterS: UInt64?, auth: String? = nil)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_regtest_close_channel(FfiConverterString.lower(fundingTxId),FfiConverterUInt32.lower(vout),FfiConverterOptionUInt64.lower(forceCloseAfterS),FfiConverterOptionString.lower(auth)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
- */
-public func regtestDeposit(address: String, amountSat: UInt64?, auth: String? = nil)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_regtest_deposit(FfiConverterString.lower(address),FfiConverterOptionUInt64.lower(amountSat),FfiConverterOptionString.lower(auth)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
- */
-public func regtestGetPayment(paymentId: String, auth: String? = nil)async throws  -> IBtBolt11Invoice  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_regtest_get_payment(FfiConverterString.lower(paymentId),FfiConverterOptionString.lower(auth)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeIBtBolt11Invoice_lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
- */
-public func regtestMine(count: UInt32?, auth: String? = nil)async throws   {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_regtest_mine(FfiConverterOptionUInt32.lower(count),FfiConverterOptionString.lower(auth)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_void,
-            completeFunc: ffi_bitkitcore_rust_future_complete_void,
-            freeFunc: ffi_bitkitcore_rust_future_free_void,
-            liftFunc: { $0 },
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
-/**
- * `auth` is the `user:password` basic auth for Blocktank servers that protect the regtest routes.
- */
-public func regtestPay(invoice: String, amountSat: UInt64?, auth: String? = nil)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_regtest_pay(FfiConverterString.lower(invoice),FfiConverterOptionUInt64.lower(amountSat),FfiConverterOptionString.lower(auth)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
-        )
-}
 public func removeClosedChannelById(channelId: String)throws  -> Bool  {
     return try  FfiConverterBool.lift(try rustCallWithError(FfiConverterTypeActivityError_lift) {
     uniffi_bitkitcore_fn_func_remove_closed_channel_by_id(
@@ -33940,20 +31384,6 @@ public func startPubkyAuth(caps: String)async throws  -> String  {
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypePubkyError_lift
-        )
-}
-public func testNotification(deviceToken: String, secretMessage: String, notificationType: String?, customUrl: String?)async throws  -> String  {
-    return
-        try  await uniffiRustCallAsync(
-            rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_test_notification(FfiConverterString.lower(deviceToken),FfiConverterString.lower(secretMessage),FfiConverterOptionString.lower(notificationType),FfiConverterOptionString.lower(customUrl)
-                )
-            },
-            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
-            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
-            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterString.lift,
-            errorHandler: FfiConverterTypeBlocktankError_lift
         )
 }
 /**
@@ -34978,19 +32408,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 22222) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_blocktank_remove_all_cjit_entries() != 40127) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_blocktank_remove_all_orders() != 38913) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_bitkitcore_checksum_func_blocktank_wipe_all() != 41797) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_broadcast_sweep_transaction() != 43422) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_calculate_channel_liquidity_options() != 51013) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_cancel_pubky_auth() != 61962) {
@@ -35009,12 +32430,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_create_channel_request_url() != 9305) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_create_cjit_entry() != 51504) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_create_order() != 33461) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_create_withdraw_callback_url() != 39350) {
@@ -35060,12 +32475,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_entropy_to_mnemonic() != 26123) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_estimate_order_fee() != 9548) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_estimate_order_fee_full() != 13361) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_fetch_pubky_contacts() != 18744) {
@@ -35122,7 +32531,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_get_bip39_wordlist() != 30814) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_get_cjit_entries() != 29342) {
+    if (uniffi_bitkitcore_checksum_func_get_cjit_entries() != 1365) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_get_closed_channel_by_id() != 19736) {
@@ -35131,13 +32540,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_get_default_gap_limit() != 24024) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_get_default_lsp_balance() != 35903) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_bitkitcore_checksum_func_get_default_wallet_id() != 19552) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_get_gift() != 386) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_get_info() != 43607) {
@@ -35149,13 +32552,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_get_lnurl_invoice_for_pay_data() != 50807) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_get_min_zero_conf_tx_fee() != 6427) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_get_orders() != 47460) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_get_payment() != 29170) {
+    if (uniffi_bitkitcore_checksum_func_get_orders() != 29169) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_get_pre_activity_metadata() != 24738) {
@@ -35171,12 +32568,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_get_transaction_details() != 4810) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_gift_order() != 22040) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_gift_pay() != 22142) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_init_db() != 9643) {
@@ -35305,9 +32696,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_onchain_stop_watcher() != 2426) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_open_channel() != 21402) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_bitkitcore_checksum_func_parse_pubky_auth_url() != 56972) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -35374,30 +32762,6 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_record_rbf_boost() != 15433) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_refresh_active_cjit_entries() != 5324) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_refresh_active_orders() != 50661) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_register_device() != 14576) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_regtest_close_channel() != 42948) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_regtest_deposit() != 51209) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_regtest_get_payment() != 14511) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_regtest_mine() != 28435) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_regtest_pay() != 21171) {
-        return InitializationResult.apiChecksumMismatch
-    }
     if (uniffi_bitkitcore_checksum_func_remove_closed_channel_by_id() != 17150) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -35420,9 +32784,6 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_start_pubky_auth() != 18158) {
-        return InitializationResult.apiChecksumMismatch
-    }
-    if (uniffi_bitkitcore_checksum_func_test_notification() != 32857) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_transaction_details_from_json() != 54361) {
