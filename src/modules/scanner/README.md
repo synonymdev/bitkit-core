@@ -17,7 +17,6 @@ The Scanner module is the core component for decoding and parsing various types 
     - LNURL-channel
   - Node connection string parsing
 - Pubky authentication string handling
-- Gift code decoding (format: bitkit://gift-<code>-<amount>)
 
 ## Usage Examples
 
@@ -111,11 +110,6 @@ func decodeInvoice() async {
             print("Node Connection:")
             print("URL: \(url)")
             print("Network: \(network)")
-            
-        case .gift(let code, let amount):
-            print("Gift Code:")
-            print("Code: \(code)")
-            print("Amount: \(amount) sats")
             
         case .pubkyAuth(let auth):
             print("pubky Auth:")
@@ -237,12 +231,6 @@ suspend fun decodeInvoice() {
                 println("Network: ${result.network}")
             }
             
-            is Scanner.Gift -> {
-                println("Gift Code:")
-                println("Code: ${result.code}")
-                println("Amount: ${result.amount} sats")
-            }
-            
             is Scanner.PubkyAuth -> {
                 println("pubky Auth:")
                 println("Data: ${result.auth.data}")
@@ -350,11 +338,6 @@ try:
     print(f"URL: {result.url}")
     print(f"Network: {result.network}")
 
-  elif isinstance(result, Scanner.Gift):
-    print("Gift Code:")
-    print(f"Code: {result.code}")
-    print(f"Amount: {result.amount} sats")
-
   elif isinstance(result, Scanner.PubkyAuth):
     print("pubky Auth:")
     print(f"Data: {result.auth.data}")
@@ -399,7 +382,6 @@ The Scanner can decode:
 - Lightning Addresses
 - BIP21 Bitcoin URIs
 - Pubky authentication strings
-- Gift codes (format: bitkit://gift-<code>-<amount>)
 
 ## Error Handling
 
