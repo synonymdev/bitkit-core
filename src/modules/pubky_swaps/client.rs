@@ -718,13 +718,18 @@ fn snapshot_claimable(reply: SwapMessage, swap_id: Uuid) -> Result<bool, PubkySw
     }
 }
 
-fn status_of(record: &SwapRecord, state: PubkySwapRouteState) -> PubkySwapRouteStatus {
+fn status_of(
+    record: &SwapRecord,
+    keys: &keys::SwapKeys,
+    state: PubkySwapRouteState,
+) -> PubkySwapRouteStatus {
     PubkySwapRouteStatus {
         swap_id: record.swap_id.clone(),
         state,
         provider_pubky: record.provider_pubky.clone(),
         delivered_sat: record.delivered_sat,
         destination_address: record.destination_address.clone(),
+        payment_hash_hex: hex::encode(keys.payment_hash),
     }
 }
 
@@ -736,11 +741,7 @@ fn advance_blocking(
     mnemonic: &str,
     passphrase: Option<&str>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
-    let index: [u8; 32] = hex::decode(&record.key_index)
-        .ok()
-        .and_then(|index| index.try_into().ok())
-        .ok_or_else(|| PubkySwapError::storage("invalid key index"))?;
-    let keys = keys::swap_keys(mnemonic, passphrase, &index)?;
+    let keys = record_keys(&record, mnemonic, passphrase)?;
     let provider = record
         .accept
         .provider_pubkey_hex
@@ -809,7 +810,7 @@ fn advance_blocking(
             claim_state(&record, confirmations, required)
         }
     };
-    Ok(status_of(&record, state))
+    Ok(status_of(&record, &keys, state))
 }
 
 /// Whether the saved claim spends `outpoint`. An unreadable one does not.
@@ -1079,13 +1080,22 @@ fn record_payment_hash(
     mnemonic: &str,
     passphrase: Option<&str>,
 ) -> Result<String, PubkySwapError> {
+    Ok(hex::encode(
+        record_keys(record, mnemonic, passphrase)?.payment_hash,
+    ))
+}
+
+/// The keys of `record`, from the seed and the record's key index.
+fn record_keys(
+    record: &SwapRecord,
+    mnemonic: &str,
+    passphrase: Option<&str>,
+) -> Result<keys::SwapKeys, PubkySwapError> {
     let index: [u8; 32] = hex::decode(&record.key_index)
         .ok()
         .and_then(|index| index.try_into().ok())
         .ok_or_else(|| PubkySwapError::storage("invalid key index"))?;
-    Ok(hex::encode(
-        keys::swap_keys(mnemonic, passphrase, &index)?.payment_hash,
-    ))
+    keys::swap_keys(mnemonic, passphrase, &index)
 }
 
 /// A provider's list of this wallet's swaps, and whether it was read to the end.
@@ -1383,6 +1393,15 @@ mod tests {
         assert_eq!(record.delivered_sat, 20_000);
         assert_eq!(record.required_confirmations, 1);
         assert!(record.quote.is_none() && record.claim_txid.is_none());
+    }
+
+    #[test]
+    fn a_restored_swaps_status_names_its_hold_payment() {
+        let snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
+        let record = restore(&snapshot).expect("restored");
+        let keys = record_keys(&record, SEED, None).unwrap();
+        let status = status_of(&record, &keys, PubkySwapRouteState::AwaitingPayment);
+        assert_eq!(status.payment_hash_hex, snapshot.payment_hash_hex);
     }
 
     #[test]
