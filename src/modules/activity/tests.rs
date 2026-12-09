@@ -6384,6 +6384,18 @@ mod tests {
             .unwrap()
             .is_some());
 
+        // With the tx row gone, the address-only row is the only candidate, and an update still leaves it.
+        db.update_onchain_activity_by_id("hw_activity_upd", &activity)
+            .unwrap();
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_address_only", false)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_upd").unwrap(),
+            vec!["hw_tx_row-tag".to_string()]
+        );
+
         cleanup(&db_path);
     }
 
