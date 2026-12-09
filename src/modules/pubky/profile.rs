@@ -337,10 +337,24 @@ async fn delete_profile_with(
             };
             let current =
                 read_own(session, version.profile_path(), MAX_PUBKY_PROFILE_BYTES).await?;
-            if let Some(raw) = &current {
-                if content_revision(raw) != expected_revision {
+            match &current {
+                Some(raw) if content_revision(raw) != expected_revision => {
                     return Err(profile_changed());
                 }
+                Some(_) => {}
+                // With no social v1 profile, readers fall back to the pubky.app
+                // (v0) copy, so that copy is the one the revision names.
+                None if copy_lock.is_some() => {
+                    let copy =
+                        read_own(session, PUBKY_PROFILE_PATH, MAX_PUBKY_PROFILE_BYTES).await?;
+                    if copy
+                        .as_deref()
+                        .is_some_and(|raw| content_revision(raw) != expected_revision)
+                    {
+                        return Err(profile_changed());
+                    }
+                }
+                None => {}
             }
             let storage = session.storage();
             if let Some(copy_lock) = copy_lock {
