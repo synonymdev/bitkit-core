@@ -258,14 +258,22 @@ async fn proof_logout(
     // A grant the homeserver already ended counts as signed out. Only these
     // known bodies are matched; the homeserver's text stays out of the error.
     if status.as_u16() == 401 {
+        // Matched only when the whole body arrived within the limit.
         let mut body = Vec::new();
+        let mut complete = false;
         while body.len() <= 256 {
             match response.chunk().await.map_err(transport)? {
                 Some(chunk) => body.extend_from_slice(&chunk),
-                None => break,
+                None => {
+                    complete = true;
+                    break;
+                }
             }
         }
-        if INACTIVE_GRANT_MESSAGES.contains(&String::from_utf8_lossy(&body).trim()) {
+        if complete
+            && body.len() <= 256
+            && INACTIVE_GRANT_MESSAGES.contains(&String::from_utf8_lossy(&body).trim())
+        {
             return Ok(());
         }
     }
