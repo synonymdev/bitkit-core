@@ -38,14 +38,16 @@ impl BlocktankDB {
             .await
             .map_err(|e| format!("Request failed: {}", e))?;
         let status = response.status();
+        if !status.is_success() {
+            // The apps match this prefix to fall back to saved fee rates on a 502 or 503,
+            // so the status is reported even when the body can't be read.
+            let body = response.text().await.unwrap_or_default();
+            return Err(format!("Request failed with status {}: {}", status, body));
+        }
         let body = response
             .text()
             .await
             .map_err(|e| format!("Failed to read response: {}", e))?;
-        if !status.is_success() {
-            // The apps match this prefix to fall back to saved fee rates on a 502 or 503.
-            return Err(format!("Request failed with status {}: {}", status, body));
-        }
         serde_json::from_str::<InfoResponse>(&body)
             .map(|info| info.onchain)
             .map_err(|e| format!("Failed to decode response: {}. Response: {}", e, body))

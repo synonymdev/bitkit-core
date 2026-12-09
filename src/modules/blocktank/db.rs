@@ -42,11 +42,12 @@ impl BlocktankDB {
 
     /// Parses the service URL, adding the trailing slash `join` needs to keep its path.
     fn parse_base_url(url: &str) -> Result<reqwest::Url, url::ParseError> {
-        if url.ends_with('/') {
-            reqwest::Url::parse(url)
-        } else {
-            reqwest::Url::parse(&format!("{}/", url))
+        let mut base_url = reqwest::Url::parse(url)?;
+        if !base_url.path().ends_with('/') {
+            let path = format!("{}/", base_url.path());
+            base_url.set_path(&path);
         }
+        Ok(base_url)
     }
 
     async fn initialize(&self) -> Result<(), BlocktankError> {

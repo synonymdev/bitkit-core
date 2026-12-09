@@ -14,7 +14,8 @@ mod tests {
     const BITKIT_RATES_INFO: &str =
         r#"{"onchain":{"network":"mainnet","feeRates":{"fast":12,"mid":5,"slow":4}}}"#;
 
-    /// Serves one HTTP response on a local port and returns the base URL to reach it.
+    /// Serves one HTTP response to `GET /api/info` on a local port (any other request gets a 404)
+    /// and returns the base URL to reach it.
     async fn serve_once(status_line: &'static str, body: &'static str) -> String {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -22,7 +23,13 @@ mod tests {
         tokio::spawn(async move {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0u8; 1024];
-            let _ = stream.read(&mut request).await.unwrap();
+            let read = stream.read(&mut request).await.unwrap();
+            let (status_line, body) = if request[..read].starts_with(b"GET /api/info HTTP/1.1\r\n")
+            {
+                (status_line, body)
+            } else {
+                ("404 Not Found", "")
+            };
             let response = format!(
                 "HTTP/1.1 {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
                 status_line,
@@ -52,6 +59,20 @@ mod tests {
 
         let stored = db.get_info().await.unwrap().unwrap();
         assert_eq!(stored.fee_rates.fast, 12);
+    }
+
+    #[tokio::test]
+    async fn test_fetch_and_store_info_ignores_blocktank_fields() {
+        // Blocktank's full `/api/info`, as api1.blocktank.to serves it.
+        const BLOCKTANK_INFO: &str = r#"{"version":2,"nodes":[{"alias":"lsp","pubkey":"02aa","connectionStrings":[],"readonly":false}],"options":{"minChannelSizeSat":0,"maxChannelSizeSat":0,"minExpiryWeeks":2,"maxExpiryWeeks":12,"minPaymentConfirmations":1,"minHighRiskPaymentConfirmations":1,"max0ConfClientBalanceSat":0,"maxClientBalanceSat":0},"versions":{"http":"1","btc":"1","ln2":"1"},"onchain":{"network":"mainnet","feeRates":{"fast":20,"mid":10,"slow":3}}}"#;
+        let url = serve_once("200 OK", BLOCKTANK_INFO).await;
+        let mut db = BlocktankDB::new(":memory:", Some("http://invalid-url"))
+            .await
+            .unwrap();
+        db.update_blocktank_url(&format!("{}/", url)).await.unwrap();
+
+        let fetched = db.fetch_and_store_info().await.unwrap();
+        assert_eq!(fetched.fee_rates.fast, 20);
     }
 
     #[tokio::test]
