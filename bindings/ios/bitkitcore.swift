@@ -34875,6 +34875,25 @@ public func pubkySessionDelete(sessionSecret: String, path: String)async throws 
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
+/**
+ * Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
+ * session, `/priv/` paths included. `None` only for a missing file; a refusal
+ * is an error.
+ */
+public func pubkySessionGet(sessionSecret: String, path: String, maxBytes: UInt64)async throws  -> Data?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_session_get(FfiConverterString.lower(sessionSecret),FfiConverterString.lower(path),FfiConverterUInt64.lower(maxBytes)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionData.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
 public func pubkySessionList(sessionSecret: String, dirPath: String)async throws  -> [String]  {
     return
         try  await uniffiRustCallAsync(
@@ -36807,6 +36826,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_delete() != 39070) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_session_get() != 3767) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_list() != 7225) {
