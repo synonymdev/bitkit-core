@@ -28,6 +28,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_gift_link_is_not_decoded() {
+        for link in [
+            "bitkit://gift-ABC123XYZ-50000",
+            "bitkit://gift-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+            "bitkit://GIFT-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+            "bitkit:// gift-039b8b4dd1d88c2c5db374290cda397a8f5d79f312d6ea5d5bfdfc7c6ff363eae3@34.65.111.104:9735",
+        ] {
+            let result = Scanner::decode(link.to_string()).await;
+            assert!(
+                matches!(result, Err(DecodingError::UnsupportedType)),
+                "{link} decoded as {result:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn test_lightning_invoice_decode() {
         let invoice = "lightning:lnbc543210n1pnjdrvfpp5s720f4z6wzvjwpdnrlpffgct375l46yu9c6cpe7gdvvdfay47cnsdqqcqzzsxqrrsssp53uty4kfw8k3wmw4ga802udavz7e64tc7dmaz2cmtkj9srfxaq3ps9p4gqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqpqysgqwl2tdhzm9e6mtedt7a4263yw7dqxehdwjnjk23r4g8tuppk6rs994f6scunwsev3w207tjldwkpdt32rcegzphgk05c0lctv8he7smgqyfn5xq".to_string();
         let decoded = Scanner::decode(invoice).await.unwrap();

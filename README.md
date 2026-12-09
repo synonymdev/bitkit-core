@@ -20,10 +20,8 @@
 - Activity Module
   - Store and manage transaction/activity history for both Bitcoin and Lightning Network payments
 - Blocktank Module
-  - Create and manage Lightning Service Provider (LSP) orders
-  - Channel opening and management
-  - Just-in-time channel creation
-  - Gift code payments and redemption
+  - Keeps the orders and CJIT entries saved before Blocktank stopped selling channels, read locally for past activity and restored from older backups
+  - Blocktank service information
 - [USDT Module](src/modules/usdt/README.md)
   - Seed-derived Arbitrum EIP-7702 accounts and USDT-only payment fees
   - Quotes, signing, payment recovery and persistent activity
@@ -244,150 +242,35 @@
     ```rust
     fn delete_transaction_details(wallet_id: String, tx_id: String) -> Result<bool, ActivityError>
     ```
-- Blocktank:
-  - [init_db](src/modules/blocktank/README.md#usage-examples): Initialize database
+- Blocktank (read only: Blocktank no longer sells channels):
+  - [init_db](src/modules/blocktank/README.md): Initialize database
     ```rust
     fn init_db(base_path: String) -> Result<String, DbError>
     ```
-    - [update_blocktank_url](src/modules/blocktank/README.md#usage-examples): Update the Blocktank URL
+    - [update_blocktank_url](src/modules/blocktank/README.md): Update the Blocktank URL
         ```rust
         async fn update_blocktank_url(new_url: String) -> Result<(), BlocktankError>
         ```
-    - [get_info](src/modules/blocktank/README.md#usage-examples): Get service information with optional refresh
+    - [get_info](src/modules/blocktank/README.md): Get the on-chain fee rates, fetched again when `refresh` is true
         ```rust
         async fn get_info(refresh: Option<bool>) -> Result<Option<IBtInfo>, BlocktankError>
         ```
-    - [create_order](src/modules/blocktank/README.md#usage-examples): Create a new order
-        ```rust
-        async fn create_order(
-            lsp_balance_sat: u64,
-            channel_expiry_weeks: u32,
-            options: Option<CreateOrderOptions>,
-        ) -> Result<IBtOrder, BlocktankError>
-        ```
-    - [open_channel](src/modules/blocktank/README.md#usage-examples): Open a channel for an order
-        ```rust
-        async fn open_channel(
-            order_id: String,
-            connection_string: String,
-        ) -> Result<IBtOrder, BlocktankError>
-        ```
-    - [get_orders](src/modules/blocktank/README.md#usage-examples): Get orders with optional filtering
+    - [get_orders](src/modules/blocktank/README.md): Saved orders, with optional filtering
         ```rust
         async fn get_orders(
-            order_ids: Option<Vec<String>>,
-            filter: Option<BtOrderState2>,
-            refresh: bool,
+          order_ids: Option<Vec<String>>,
+          filter: Option<BtOrderState2>,
         ) -> Result<Vec<IBtOrder>, BlocktankError>
         ```
-    - [refresh_active_orders](src/modules/blocktank/README.md#usage-examples): Refresh all active orders
-        ```rust
-        async fn refresh_active_orders() -> Result<Vec<IBtOrder>, BlocktankError>
-        ```
-    - [get_min_zero_conf_tx_fee](src/modules/blocktank/README.md#usage-examples): Get minimum zero-conf transaction fee for an order
-        ```rust
-        async fn get_min_zero_conf_tx_fee(
-            order_id: String,
-        ) -> Result<IBt0ConfMinTxFeeWindow, BlocktankError>
-        ```
-    - [estimate_order_fee](src/modules/blocktank/README.md#usage-examples): Estimate order fee
-        ```rust
-        async fn estimate_order_fee(
-            lsp_balance_sat: u64,
-            channel_expiry_weeks: u32,
-            options: Option<CreateOrderOptions>,
-        ) -> Result<IBtEstimateFeeResponse, BlocktankError>
-        ```
-    - [estimate_order_fee_full](src/modules/blocktank/README.md#usage-examples): Estimate order fee with full breakdown
-        ```rust
-        async fn estimate_order_fee_full(
-            lsp_balance_sat: u64,
-            channel_expiry_weeks: u32,
-            options: Option<CreateOrderOptions>,
-        ) -> Result<IBtEstimateFeeResponse2, BlocktankError>
-        ```
-    - [create_cjit_entry](src/modules/blocktank/README.md#usage-examples): Create a CJIT entry
-        ```rust
-        async fn create_cjit_entry(
-            channel_size_sat: u64,
-            invoice_sat: u64,
-            invoice_description: String,
-            node_id: String,
-            channel_expiry_weeks: u32,
-            options: Option<CreateCjitOptions>,
-        ) -> Result<ICJitEntry, BlocktankError>
-        ```
-    - [get_cjit_entries](src/modules/blocktank/README.md#usage-examples): Get CJIT entries with optional filtering
+    - [get_cjit_entries](src/modules/blocktank/README.md): Saved CJIT entries, with optional filtering
         ```rust
         async fn get_cjit_entries(
-            entry_ids: Option<Vec<String>>,
-            filter: Option<CJitStateEnum>,
-            refresh: bool,
+          entry_ids: Option<Vec<String>>,
+          filter: Option<CJitStateEnum>,
         ) -> Result<Vec<ICJitEntry>, BlocktankError>
         ```
-    - [refresh_active_cjit_entries](src/modules/blocktank/README.md#usage-examples): Refresh all active CJIT entries
-        ```rust
-        async fn refresh_active_cjit_entries() -> Result<Vec<ICJitEntry>, BlocktankError>
-        ```
-    - [register_device](src/modules/blocktank/README.md#usage-examples): Register a device for notifications
-        ```rust
-        async fn register_device(
-          device_token: String,
-          public_key: String,
-          features: Vec<String>,
-          node_id: String,
-          iso_timestamp: String,
-          signature: String,
-          is_production: Option<bool>,
-          custom_url: Option<String>
-        ) -> Result<String, BlocktankError>
-        ```
-    - [test_notification](src/modules/blocktank/README.md#usage-examples): Send a test notification to a registered device
-        ```rust
-        async fn test_notification(
-          device_token: String,
-          secret_message: String,
-          notification_type: Option<String>,
-          custom_url: Option<String>
-        ) -> Result<String, BlocktankError>
-        ```
-    - The regtest functions take an optional `auth` (`user:password`), sent as basic auth to the regtest routes; staging Blocktank requires it.
-    - [regtest_mine](src/modules/blocktank/README.md#usage-examples): Mine blocks in regtest mode
-        ```rust
-        async fn regtest_mine(count: Option<u32>, auth: Option<String>) -> Result<(), BlocktankError>
-        ```
-    - [regtest_deposit](src/modules/blocktank/README.md#usage-examples): Deposit funds to an address in regtest mode
-        ```rust
-        async fn regtest_deposit(
-          address: String,
-          amount_sat: Option<u64>,
-          auth: Option<String>,
-        ) -> Result<String, BlocktankError>
-        ```
-    - [regtest_pay](src/modules/blocktank/README.md#usage-examples): Pay an invoice in regtest mode
-        ```rust
-        async fn regtest_pay(
-          invoice: String,
-          amount_sat: Option<u64>,
-          auth: Option<String>,
-        ) -> Result<String, BlocktankError>
-        ```
-    - [regtest_get_payment](src/modules/blocktank/README.md#usage-examples): Get payment information in regtest mode
-        ```rust
-        async fn regtest_get_payment(
-          payment_id: String,
-          auth: Option<String>,
-        ) -> Result<IBtBolt11Invoice, BlocktankError>
-        ```
-    - [regtest_close_channel](src/modules/blocktank/README.md#usage-examples): Close a channel in regtest mode
-        ```rust
-        async fn regtest_close_channel(
-          funding_tx_id: String,
-          vout: u32,
-          force_close_after_s: Option<u64>,
-          auth: Option<String>,
-        ) -> Result<String, BlocktankError>        
-        ```
+    - `upsert_info`, `upsert_orders`, `upsert_cjit_entries`: save records restored from a backup
+    - `blocktank_wipe_all`: delete all saved Blocktank records
 - Trezor:
   - [trezor_get_features](src/modules/trezor/README.md#usage-examples): Get device features and capabilities
     ```rust
