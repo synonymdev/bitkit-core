@@ -192,12 +192,11 @@ pub async fn pubky_revoke_grant_session(
     ))
 }
 
-/// Sign out a grant this device's clock says has expired. pubky signs such a
-/// grant out with a proof of the grant, which needs no bearer, only on a
-/// homeserver that offers proof logout; elsewhere it sends an empty bearer,
-/// which the homeserver accepts without ending anything. So this signs out
-/// only once the homeserver says it offers proof logout, and otherwise fails,
-/// naming the device clock.
+/// Sign out a grant this device's clock says has expired, with a proof of the
+/// grant, since no bearer can be minted for it. A homeserver without proof
+/// logout ignores the proof and ends nothing, so this signs out only once the
+/// homeserver says it offers proof logout, and otherwise fails, naming the
+/// device clock.
 async fn revoke_expired_grant(
     session_secret: &str,
     client_id: &ClientId,
@@ -219,11 +218,74 @@ async fn revoke_expired_grant(
              cannot confirm a sign-out without a live session; check the device clock",
         ));
     }
-    match session.signout().await {
-        Ok(()) => Ok(()),
-        Err((e, _)) if is_inactive_grant(&e) => Ok(()),
-        Err((e, _)) => Err(retryable_or_identity("revoke expired Pubky grant", e)),
+    // Sent here rather than through pubky's sign-out, which checks proof
+    // logout again on its own and, when that check fails, sends an empty
+    // bearer that the homeserver answers with 200 without ending anything.
+    proof_logout(&client, &homeserver, session_secret).await
+}
+
+/// Sign the grant in `session_secret` out with a proof of it, as pubky 0.16.2
+/// does on a homeserver that offers proof logout.
+async fn proof_logout(
+    client: &pubky::PubkyHttpClient,
+    homeserver: &PublicKey,
+    session_secret: &str,
+) -> Result<(), PubkyError> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    const CONTEXT: &str = "revoke expired Pubky grant";
+    let invalid = || PubkyError::identity(format!("{CONTEXT}: invalid stored grant"));
+    // `<version>:<homeserver>:<client secret>:<grant>[:<approval>]`
+    let mut parts = session_secret.split(':').skip(2);
+    let (Some(client_secret), Some(grant_jws)) = (parts.next(), parts.next()) else {
+        return Err(invalid());
+    };
+    let client_secret: [u8; 32] = URL_SAFE_NO_PAD
+        .decode(client_secret)
+        .ok()
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(invalid)?;
+    let grant = pubky::GrantClaims::decode(grant_jws).map_err(|_| invalid())?;
+    let pop = pubky_common::auth::jws::sign_jws(
+        &pubky::Keypair::from_secret(&client_secret),
+        pubky::POP_JWS_TYP,
+        &pubky::PopProofClaims {
+            aud: homeserver.clone(),
+            gid: grant.jti,
+            nonce: pubky::PopNonce::generate(),
+            iat: chrono::Utc::now().timestamp().max(0) as u64,
+        },
+    );
+    let url = url::Url::parse(&format!("https://{}/auth/grant/session", homeserver.z32()))
+        .map_err(|e| PubkyError::identity(format!("{CONTEXT}: {e}")))?;
+    let mut response = client
+        .request_async(pubky::Method::DELETE, url)
+        .await
+        .map_err(|e| retryable_or_identity(CONTEXT, e))?
+        .header("pubky-host", grant.iss.z32())
+        .json(&serde_json::json!({ "grant": grant_jws, "pop": pop }))
+        .send()
+        .await
+        .map_err(|e| PubkyError::transport(format!("{CONTEXT}: {}", e.without_url())))?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
     }
+    // A grant the homeserver already ended counts as signed out. Only these
+    // known bodies are matched; the homeserver's text stays out of the error.
+    if status.as_u16() == 401 {
+        let mut body = Vec::new();
+        while let Ok(Some(chunk)) = response.chunk().await {
+            body.extend_from_slice(&chunk);
+            if body.len() > 256 {
+                break;
+            }
+        }
+        let message = String::from_utf8_lossy(&body);
+        if INACTIVE_GRANT_MESSAGES.contains(&message.trim()) {
+            return Ok(());
+        }
+    }
+    Err(PubkyError::identity(format!("{CONTEXT}: HTTP {status}")))
 }
 
 /// Whether `homeserver` offers sign-out with a proof of the grant.
@@ -390,20 +452,29 @@ pub(super) async fn check_auth_approval(
         return Ok(None);
     };
     let identity = signer.public_key();
-    let mut published = published_homeserver(signer).await?;
-    if published.is_none() {
-        // SECURITY: read the caches before the network is asked; the network
-        // can return an older record that names no homeserver, which this
-        // client then caches and which hides relay caches.
-        ensure_homeserver_record_absent(&identity).await?;
-        // SECURITY: the lookup answers from this client's cache while the
-        // cached record is fresh; "no record" only counts once the network
-        // was asked.
-        if refresh_identity_record(&identity).await? {
-            published = published_homeserver(signer).await?;
-        }
-    }
     let requested = &signup.params().homeserver;
+    let mut published = published_homeserver(signer).await?;
+    if published.is_some() {
+        // SECURITY: the lookup answers from this client's cache while it is
+        // fresh, so a move made from another device would go unseen; the
+        // newest record of the network and the caches decides, as for signup.
+        return match ensure_newest_record_names(&identity, requested).await? {
+            Some(_) => Ok(None),
+            None => Err(PubkyError::identity(
+                "Pubky identity record names no homeserver; sign up with a trusted homeserver instead of approving a signup request",
+            )),
+        };
+    }
+    // SECURITY: read the caches before the network is asked; the network
+    // can return an older record that names no homeserver, which this
+    // client then caches and which hides relay caches.
+    ensure_homeserver_record_absent(&identity).await?;
+    // SECURITY: the lookup answers from this client's cache while the
+    // cached record is fresh; "no record" only counts once the network
+    // was asked.
+    if refresh_identity_record(&identity).await? {
+        published = published_homeserver(signer).await?;
+    }
     match published {
         Some(published) if published == *requested => Ok(None),
         Some(published) => Err(PubkyError::refused(format!(
@@ -753,17 +824,18 @@ fn validate_local_key(session: &PubkySession, secret_key_hex: &str) -> Result<()
     Ok(())
 }
 
+/// pubky-homeserver 0.16.2's answers for a grant it already ended.
+const INACTIVE_GRANT_MESSAGES: [&str; 3] = [
+    "Grant has been revoked",
+    "Grant has expired",
+    "Invalid grant: grant has expired",
+];
+
 /// Whether the homeserver reports the grant revoked or expired.
 pub(super) fn is_inactive_grant(err: &pubky::Error) -> bool {
     match err {
         pubky::Error::Request(pubky::errors::RequestError::Server { status, message }) => {
-            status.as_u16() == 401
-                && matches!(
-                    message.trim(),
-                    "Grant has been revoked"
-                        | "Grant has expired"
-                        | "Invalid grant: grant has expired"
-                )
+            status.as_u16() == 401 && INACTIVE_GRANT_MESSAGES.contains(&message.trim())
         }
         _ => false,
     }

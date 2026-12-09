@@ -1034,6 +1034,7 @@ dependencies = [
  "prost",
  "pubky 0.16.2",
  "pubky-app-specs",
+ "pubky-common 0.16.2",
  "r2d2",
  "r2d2_sqlite",
  "rand 0.8.5",
