@@ -2382,6 +2382,26 @@ where
         .unwrap_or_else(|e| Err(runtime_error(format!("Runtime error: {e}"))))
 }
 
+/// Run a Pubky read on the shared runtime, stopped when the caller drops the
+/// call (a cancelled Swift or Kotlin task), so it issues no more requests.
+/// Writes and grant requests use [`spawn_pubky`] and run to the end.
+async fn read_pubky<T, F>(future: F) -> Result<T, PubkyError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, PubkyError>> + Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(ensure_runtime().spawn(future));
+    (&mut task.0)
+        .await
+        .unwrap_or_else(|e| Err(pubky_runtime_error(format!("Runtime error: {e}"))))
+}
+
 fn pubky_runtime_error(reason: String) -> PubkyError {
     PubkyError::Transport { reason }
 }
@@ -2630,10 +2650,10 @@ pub async fn fetch_pubky_profile_with_revision(
     public_key: String,
     session_secret: Option<String>,
 ) -> Result<Option<PubkyProfileSnapshot>, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::fetch_pubky_profile_with_revision(public_key, session_secret),
-        pubky_runtime_error,
-    )
+    read_pubky(crate::modules::pubky::fetch_pubky_profile_with_revision(
+        public_key,
+        session_secret,
+    ))
     .await
 }
 
@@ -2686,10 +2706,11 @@ pub async fn fetch_pubky_follows(
     max_entries: u32,
     session_secret: Option<String>,
 ) -> Result<Vec<String>, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::fetch_pubky_follows(public_key, max_entries, session_secret),
-        pubky_runtime_error,
-    )
+    read_pubky(crate::modules::pubky::fetch_pubky_follows(
+        public_key,
+        max_entries,
+        session_secret,
+    ))
     .await
 }
 
@@ -2700,10 +2721,9 @@ pub async fn fetch_pubky_file_bounded(
     uri: String,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::fetch_pubky_file_bounded(uri, max_bytes),
-        pubky_runtime_error,
-    )
+    read_pubky(crate::modules::pubky::fetch_pubky_file_bounded(
+        uri, max_bytes,
+    ))
     .await
 }
 
@@ -2714,10 +2734,9 @@ pub async fn list_pubky_directory_page(
     cursor: Option<String>,
     limit: u16,
 ) -> Result<Vec<String>, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::list_pubky_directory_page(uri, cursor, limit),
-        pubky_runtime_error,
-    )
+    read_pubky(crate::modules::pubky::list_pubky_directory_page(
+        uri, cursor, limit,
+    ))
     .await
 }
 
@@ -4190,5 +4209,33 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&base_path).ok();
+    }
+}
+
+#[cfg(test)]
+mod read_pubky_tests {
+    use super::read_pubky;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_dropped_read_stops() {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counted = steps.clone();
+        let read = read_pubky(async move {
+            loop {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), crate::PubkyError>(())
+        });
+        // The caller gives up on the read.
+        let _ = tokio::time::timeout(Duration::from_millis(50), read).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let after_drop = steps.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(steps.load(Ordering::SeqCst), after_drop);
     }
 }
