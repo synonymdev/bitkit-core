@@ -272,8 +272,19 @@ where
         Ok(value) => return Ok(value),
         Err(err) => err,
     };
-    if !may_be_dead_session(&err) || !matches!(session.revalidate().await, Ok(None)) {
+    if !may_be_dead_session(&err) {
         return Err(err);
+    }
+    match session.revalidate().await {
+        Ok(None) => {}
+        // Whether the session is dead is still unknown: worth a retry.
+        Err(e) if super::errors::is_retryable(&e) => {
+            return Err(PubkyError::transport(super::errors::describe(
+                "check Pubky session",
+                &e,
+            )))
+        }
+        _ => return Err(err),
     }
     let fresh = replace_dead_session(session_secret, &session).await?;
     op((*fresh).clone()).await

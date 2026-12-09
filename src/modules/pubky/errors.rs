@@ -114,14 +114,16 @@ pub(crate) fn describe(context: &str, err: &pubky::Error) -> String {
     format!("{context} ({category})")
 }
 
-/// Whether the same request may succeed later: a transport failure, a 5xx or
-/// 429 answer, or a retryable PKARR failure.
+/// Whether the same request may succeed later: a transport failure, a 5xx,
+/// 408 or 429 answer, or a retryable PKARR failure.
 pub(crate) fn is_retryable(err: &pubky::Error) -> bool {
     use pubky::errors::RequestError;
     match err {
         pubky::Error::Request(RequestError::Transport(_)) => true,
         pubky::Error::Request(RequestError::Server { status, .. }) => {
-            status.is_server_error() || *status == pubky::StatusCode::TOO_MANY_REQUESTS
+            status.is_server_error()
+                || *status == pubky::StatusCode::TOO_MANY_REQUESTS
+                || *status == pubky::StatusCode::REQUEST_TIMEOUT
         }
         pubky::Error::Pkarr(e) => e.is_retryable(),
         _ => false,

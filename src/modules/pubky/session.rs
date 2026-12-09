@@ -1,7 +1,7 @@
 //! Legacy cookie-session helpers. Grant sessions live in `grant.rs`.
 #![allow(deprecated)]
 
-use pubky::{PubkySession, PublicKey};
+use pubky::{PubkySession, PublicKey, ResourcePath};
 
 use super::client::{get_pubky, with_session};
 use super::errors::{is_not_found, PubkyError};
@@ -84,8 +84,9 @@ pub async fn pubky_session_put(
 /// session, so `/priv/` paths can be read too.
 ///
 /// Returns `None` only when the homeserver answers that the file is missing; a
-/// refused session or path is an error. Accepts cookie and grant session
-/// secrets.
+/// refused session or path is an error. A path with characters that need
+/// percent-encoding is refused: pubky 0.16.2 encodes session paths twice, so it
+/// would read another file. Accepts cookie and grant session secrets.
 pub async fn pubky_session_get(
     session_secret: String,
     path: String,
@@ -93,8 +94,16 @@ pub async fn pubky_session_get(
 ) -> Result<Option<Vec<u8>>, PubkyError> {
     const CONTEXT: &str = "read Pubky file";
     let max_bytes = max_bytes.min(MAX_PUBKY_FILE_BYTES) as usize;
+    plain_session_path(&path)?;
     let path = &path;
     with_session(&session_secret, |session| async move {
+        // Renew the grant's bearer first, so a 404 below is the file's own.
+        if let Some(grant) = session.as_grant() {
+            grant
+                .refresh_if_needed()
+                .await
+                .map_err(grant_refresh_error)?;
+        }
         match session.storage().get(path.as_str()).await {
             Ok(response) => read_response(response, max_bytes, CONTEXT).await,
             Err(e) if is_not_found(&e) => Ok(None),
@@ -102,6 +111,30 @@ pub async fn pubky_session_get(
         }
     })
     .await
+}
+
+/// Refuse a session path pubky 0.16.2 would change by encoding it twice.
+pub(super) fn plain_session_path(path: &str) -> Result<(), PubkyError> {
+    let invalid = |e: pubky::Error| PubkyError::invalid(format!("Pubky path: {e}"));
+    let once = ResourcePath::parse(path).map_err(invalid)?;
+    if ResourcePath::parse(once.as_str()).map_err(invalid)? != once {
+        return Err(PubkyError::invalid(
+            "Pubky path must hold only characters that need no percent-encoding",
+        ));
+    }
+    Ok(())
+}
+
+/// A failed grant renewal: a rejection or an unknown user (404) as a refused
+/// session, a failure worth retrying as [`PubkyError::Transport`].
+pub(super) fn grant_refresh_error(err: pubky::Error) -> PubkyError {
+    const CONTEXT: &str = "renew Pubky grant session";
+    let describe = || super::errors::describe(CONTEXT, &err);
+    match super::errors::server_status(&err) {
+        Some(401 | 403 | 404) => PubkyError::identity(describe()),
+        _ if super::errors::is_retryable(&err) => PubkyError::transport(describe()),
+        _ => PubkyError::FetchFailed { reason: describe() },
+    }
 }
 
 /// Delete a resource at path on the user's homeserver.
