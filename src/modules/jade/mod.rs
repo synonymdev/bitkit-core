@@ -14,6 +14,7 @@ mod callbacks;
 mod implementation;
 #[cfg(test)]
 mod lifecycle_tests;
+mod qr_pin;
 #[cfg(test)]
 mod tests;
 mod types;
@@ -23,6 +24,7 @@ pub use callbacks::{
     JadeTransportResult,
 };
 pub use implementation::JadeManager;
+pub use qr_pin::qr_pin_reply;
 pub(crate) use types::account_type_to_variant;
 pub use types::{
     JadeAccount, JadeAccountExport, JadeAddressVariant, JadeDeviceInfo, JadeError, JadeNetwork,

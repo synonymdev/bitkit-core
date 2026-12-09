@@ -3045,6 +3045,12 @@ mod tests {
                 .expect("input carries a BIP32 derivation");
             assert_eq!(origin.0.to_string(), TREZOR_ALL_FINGERPRINT);
             assert_eq!(origin.1.to_string(), "m/84'/1'/0'/0/0");
+            // QR signers such as Jade verify input amounts from the full
+            // previous transaction, and warn when only the output is given.
+            assert!(psbt
+                .inputs
+                .iter()
+                .all(|input| input.non_witness_utxo.is_some()));
 
             // Change goes to the next internal index and is marked as ours.
             let change_paths: Vec<String> = psbt
