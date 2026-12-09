@@ -6119,6 +6119,307 @@ mod tests {
         cleanup(&db_path);
     }
 
+    fn receive_row(
+        wallet_id: &str,
+        payment_id: &str,
+        tx_id: &str,
+        address: &str,
+    ) -> PreActivityMetadata {
+        PreActivityMetadata {
+            wallet_id: wallet_id.to_string(),
+            payment_id: payment_id.to_string(),
+            tags: vec![format!("{}-tag", payment_id)],
+            payment_hash: None,
+            tx_id: Some(tx_id.to_string()),
+            address: Some(address.to_string()),
+            is_receive: true,
+            fee_rate: 0,
+            is_transfer: false,
+            channel_id: None,
+            created_at: 0,
+        }
+    }
+
+    fn hw_received_activity(
+        wallet_id: &str,
+        id: &str,
+        tx_id: &str,
+        address: &str,
+    ) -> OnchainActivity {
+        let mut activity = create_test_onchain_activity();
+        activity.wallet_id = wallet_id.to_string();
+        activity.id = id.to_string();
+        activity.tx_id = tx_id.to_string();
+        activity.address = address.to_string();
+        activity.tx_type = PaymentType::Received;
+        activity
+    }
+
+    #[test]
+    fn test_upsert_pre_activity_metadata_keeps_hardware_receive_rows_per_payment() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwarereused";
+
+        db.upsert_pre_activity_metadata(&[
+            receive_row(wallet_id, "hw_payment_1", "hw_tx_1", address),
+            receive_row(wallet_id, "hw_payment_2", "hw_tx_2", address),
+        ])
+        .unwrap();
+
+        let mut updated = receive_row(wallet_id, "hw_payment_2", "hw_tx_2", address);
+        updated.tags = vec!["edited".to_string()];
+        db.upsert_pre_activity_metadata(&[updated]).unwrap();
+
+        let rows = db.get_pre_activity_metadata_list(Some(wallet_id)).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].payment_id, "hw_payment_1");
+        assert_eq!(rows[0].tags, vec!["hw_payment_1-tag".to_string()]);
+        assert_eq!(rows[1].payment_id, "hw_payment_2");
+        assert_eq!(rows[1].tags, vec!["edited".to_string()]);
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_upsert_pre_activity_metadata_main_wallet_receive_still_replaces_by_address() {
+        let (mut db, db_path) = setup();
+        let address = "bc1qmainreused";
+
+        db.upsert_pre_activity_metadata(&[
+            receive_row(DEFAULT_WALLET_ID, "main_payment_1", "main_tx_1", address),
+            receive_row(DEFAULT_WALLET_ID, "main_payment_2", "main_tx_2", address),
+        ])
+        .unwrap();
+
+        let rows = db
+            .get_pre_activity_metadata_list(Some(DEFAULT_WALLET_ID))
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payment_id, "main_payment_2");
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_hardware_receive_consumes_only_its_own_row_at_shared_address() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwarereused";
+
+        db.upsert_pre_activity_metadata(&[
+            receive_row(wallet_id, "hw_activity_1", "hw_tx_1", address),
+            receive_row(wallet_id, "hw_activity_2", "hw_tx_2", address),
+        ])
+        .unwrap();
+
+        // The second payment arrives first, through the snapshot path.
+        db.upsert_onchain_activities(&[hw_received_activity(
+            wallet_id,
+            "hw_activity_2",
+            "hw_tx_2",
+            address,
+        )])
+        .unwrap();
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_2").unwrap(),
+            vec!["hw_activity_2-tag".to_string()]
+        );
+        let rows = db.get_pre_activity_metadata_list(Some(wallet_id)).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].payment_id, "hw_activity_1");
+
+        // Matched by txid when the activity id differs from the row's payment id.
+        db.insert_onchain_activity(&hw_received_activity(
+            wallet_id,
+            "hw_activity_1_local",
+            "hw_tx_1",
+            address,
+        ))
+        .unwrap();
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_1_local").unwrap(),
+            vec!["hw_activity_1-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata_list(Some(wallet_id))
+            .unwrap()
+            .is_empty());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_hardware_receive_ignores_row_for_another_tx_at_shared_address() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwarereused";
+
+        db.upsert_pre_activity_metadata(&[receive_row(
+            wallet_id,
+            "hw_activity_1",
+            "hw_tx_1",
+            address,
+        )])
+        .unwrap();
+
+        db.upsert_onchain_activity_preserving_fee_rate(&hw_received_activity(
+            wallet_id,
+            "hw_activity_3",
+            "hw_tx_3",
+            address,
+        ))
+        .unwrap();
+
+        assert!(db.get_tags(wallet_id, "hw_activity_3").unwrap().is_empty());
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_activity_1", false)
+            .unwrap()
+            .is_some());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_hardware_receive_takes_the_oldest_address_row_naming_no_tx_once() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareaddressonly";
+        let address_only = |payment_id: &str, created_at: u64| PreActivityMetadata {
+            tx_id: None,
+            created_at,
+            ..receive_row(wallet_id, payment_id, "", address)
+        };
+
+        db.upsert_pre_activity_metadata(&[
+            address_only("hw_later", 2),
+            address_only("hw_earlier", 1),
+        ])
+        .unwrap();
+
+        let activity = hw_received_activity(wallet_id, "hw_activity_new", "hw_tx_new", address);
+        db.upsert_onchain_activity_preserving_fee_rate(&activity)
+            .unwrap();
+        // Refreshes of the same activity must not take the next payment's row at the address.
+        db.upsert_onchain_activity_preserving_fee_rate(&activity)
+            .unwrap();
+        db.upsert_onchain_activities(std::slice::from_ref(&activity))
+            .unwrap();
+
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_new").unwrap(),
+            vec!["hw_earlier-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_later", false)
+            .unwrap()
+            .is_some());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_hardware_receive_insert_takes_one_address_only_row() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareinsert";
+        let address_only = |payment_id: &str, created_at: u64| PreActivityMetadata {
+            tx_id: None,
+            created_at,
+            ..receive_row(wallet_id, payment_id, "", address)
+        };
+        db.upsert_pre_activity_metadata(&[
+            address_only("hw_first", 1),
+            address_only("hw_second", 2),
+        ])
+        .unwrap();
+
+        db.insert_onchain_activity(&hw_received_activity(
+            wallet_id,
+            "hw_activity_ins",
+            "hw_tx_ins",
+            address,
+        ))
+        .unwrap();
+
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_ins").unwrap(),
+            vec!["hw_first-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_second", false)
+            .unwrap()
+            .is_some());
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_hardware_receive_update_by_id_takes_its_tx_row_and_leaves_address_only_rows() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareupdate";
+        let activity = hw_received_activity(wallet_id, "hw_activity_upd", "hw_tx_upd", address);
+        db.upsert_onchain_activities(std::slice::from_ref(&activity))
+            .unwrap();
+
+        db.upsert_pre_activity_metadata(&[
+            receive_row(wallet_id, "hw_tx_row", "hw_tx_upd", address),
+            PreActivityMetadata {
+                tx_id: None,
+                ..receive_row(wallet_id, "hw_address_only", "", address)
+            },
+        ])
+        .unwrap();
+
+        db.update_onchain_activity_by_id("hw_activity_upd", &activity)
+            .unwrap();
+
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_upd").unwrap(),
+            vec!["hw_tx_row-tag".to_string()]
+        );
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_address_only", false)
+            .unwrap()
+            .is_some());
+
+        // With the tx row gone, the address-only row is the only candidate, and an update still leaves it.
+        db.update_onchain_activity_by_id("hw_activity_upd", &activity)
+            .unwrap();
+        assert!(db
+            .get_pre_activity_metadata(wallet_id, "hw_address_only", false)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            db.get_tags(wallet_id, "hw_activity_upd").unwrap(),
+            vec!["hw_tx_row-tag".to_string()]
+        );
+
+        cleanup(&db_path);
+    }
+
+    #[test]
+    fn test_add_pre_activity_metadata_keeps_other_hardware_receive_rows_at_the_address() {
+        let (mut db, db_path) = setup();
+        let wallet_id = "trezor:reused";
+        let address = "bc1qhardwareadd";
+
+        db.add_pre_activity_metadata(&receive_row(wallet_id, "hw_a", "hw_tx_a", address))
+            .unwrap();
+        db.add_pre_activity_metadata(&receive_row(wallet_id, "hw_b", "hw_tx_b", address))
+            .unwrap();
+
+        for payment_id in ["hw_a", "hw_b"] {
+            assert!(db
+                .get_pre_activity_metadata(wallet_id, payment_id, false)
+                .unwrap()
+                .is_some());
+        }
+
+        cleanup(&db_path);
+    }
+
     #[test]
     fn test_upsert_pre_activity_metadata_idempotent() {
         let (mut db, db_path) = setup();
