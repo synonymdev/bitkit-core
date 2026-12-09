@@ -123,4 +123,8 @@ pub struct PubkySwapRouteStatus {
     pub provider_pubky: String,
     pub delivered_sat: u64,
     pub destination_address: String,
+    /// The hash of the swap's hold invoice, so the app can find its payment, also for a swap
+    /// `pubky_swaps_restore` rebuilt. Stop advancing once that payment failed.
+    #[uniffi(default = "")]
+    pub payment_hash_hex: String,
 }
