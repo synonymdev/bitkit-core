@@ -25434,6 +25434,8 @@ public enum UrError: Swift.Error {
     )
     case InvalidPassportExport(reason: String
     )
+    case InvalidJadeExport(reason: String
+    )
 }
 
 
@@ -25463,6 +25465,9 @@ public struct FfiConverterTypeUrError: FfiConverterRustBuffer {
             reason: try FfiConverterString.read(from: &buf)
             )
         case 5: return .InvalidPassportExport(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 6: return .InvalidJadeExport(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -25499,6 +25504,11 @@ public struct FfiConverterTypeUrError: FfiConverterRustBuffer {
         
         case let .InvalidPassportExport(reason):
             writeInt(&buf, Int32(5))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .InvalidJadeExport(reason):
+            writeInt(&buf, Int32(6))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -30614,6 +30624,22 @@ public func jadeNotifyDisconnected(path: String)async   {
         )
 }
 /**
+ * Parse the account a Jade shows under Options > Wallet > Export Xpub.
+ *
+ * Takes the CBOR of a decoded `ur:crypto-account`. Jade's encoding leaves out
+ * the `crypto-output` tag (308) around each descriptor, which strict decoders
+ * reject, so the tag is optional here. Each export carries one single-signature
+ * account; the xpub comes back in the same `xpub`/`tpub` form the Bluetooth
+ * export (`jade_get_account_export`) returns.
+ */
+public func jadeParseAccountExport(cbor: Data)throws  -> JadeAccountExport  {
+    return try  FfiConverterTypeJadeAccountExport_lift(try rustCallWithError(FfiConverterTypeUrError_lift) {
+    uniffi_bitkitcore_fn_func_jade_parse_account_export(
+        FfiConverterData.lower(cbor),$0
+    )
+})
+}
+/**
  * Check whether the device is idle, busy, or waiting on the user.
  */
 public func jadePing()async throws  -> JadePingStatus  {
@@ -30627,6 +30653,28 @@ public func jadePing()async throws  -> JadePingStatus  {
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeJadePingStatus_lift,
+            errorHandler: FfiConverterTypeJadeError_lift
+        )
+}
+/**
+ * Answer the PIN request a locked Jade shows in QR mode.
+ *
+ * `request` is the CBOR of the decoded `ur:jade-pin` QR (a `UrPayload::Cbor`
+ * from `UrDecoder`). Calls Blockstream's PIN server on the Jade's behalf and
+ * returns the reply as one cycle of `ur:jade-pin` frames to loop as an
+ * animated QR for the Jade to scan. Needs no connection to the device.
+ */
+public func jadeQrPinReply(request: Data)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_jade_qr_pin_reply(FfiConverterData.lower(request)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
             errorHandler: FfiConverterTypeJadeError_lift
         )
 }
@@ -32621,7 +32669,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_jade_notify_disconnected() != 17140) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_jade_parse_account_export() != 10371) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_jade_ping() != 45620) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_jade_qr_pin_reply() != 62303) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_jade_refresh_version_info() != 52539) {

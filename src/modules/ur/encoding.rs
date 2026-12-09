@@ -36,7 +36,7 @@ pub fn ur_encode_crypto_psbt(
     )
 }
 
-fn encode_registry_item(
+pub(crate) fn encode_registry_item(
     ur_type: &str,
     cbor: &[u8],
     max_fragment_length: usize,
