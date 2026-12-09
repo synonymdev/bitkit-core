@@ -484,6 +484,25 @@ fn only_a_session_rejection_repeats_a_session_call() {
     assert!(!may_be_dead_session(&PubkyError::transport("lost")));
 }
 
+#[test]
+fn a_failed_session_read_keeps_refusals_apart_and_hides_the_answer() {
+    use super::client::may_be_dead_session;
+    use super::session::session_read_error;
+    let body = "/priv/pubky-dispatch/v1/signer-backup.json secret";
+    for status in [401, 403] {
+        let err = session_read_error("read", server_error(status, body));
+        assert!(matches!(err, PubkyError::Identity { .. }), "{err:?}");
+        assert!(may_be_dead_session(&err));
+    }
+    for status in [429, 500, 503] {
+        let err = session_read_error("read", server_error(status, body));
+        assert!(matches!(err, PubkyError::Transport { .. }), "{err:?}");
+    }
+    let err = session_read_error("read", server_error(400, body));
+    assert!(matches!(err, PubkyError::FetchFailed { .. }), "{err:?}");
+    assert!(!format!("{err:?}").contains("priv"), "{err:?}");
+}
+
 #[tokio::test]
 async fn grant_auth_refuses_encryption_key_capabilities() {
     let result =
