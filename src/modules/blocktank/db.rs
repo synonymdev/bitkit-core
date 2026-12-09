@@ -3,8 +3,12 @@ use crate::modules::blocktank::{BlocktankDB, BlocktankError};
 use rusqlite::{Connection, OptionalExtension};
 use rust_blocktank_client::*;
 use std::result::Result;
+use std::time::Duration;
 use tokio::sync::Mutex;
 pub const DEFAULT_BLOCKTANK_URL: &str = "https://api1.blocktank.to/api";
+const HTTP_TIMEOUT_SECS: u64 = 30;
+/// The `info` table keeps one current row under this key; older rows used Blocktank's version.
+const INFO_ROW_VERSION: u32 = 0;
 
 impl BlocktankDB {
     pub async fn new(
@@ -16,17 +20,33 @@ impl BlocktankDB {
         })?;
 
         let url = blocktank_url.unwrap_or(DEFAULT_BLOCKTANK_URL);
-        let client =
-            BlocktankClient::new(Some(url)).map_err(|e| BlocktankError::InitializationError {
+        let base_url =
+            Self::parse_base_url(url).map_err(|e| BlocktankError::InitializationError {
+                error_details: format!("Failed to initialize Blocktank client: {}", e),
+            })?;
+        let http = reqwest::Client::builder()
+            .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| BlocktankError::InitializationError {
                 error_details: format!("Failed to initialize Blocktank client: {}", e),
             })?;
 
         let db = BlocktankDB {
             conn: Mutex::new(conn),
-            client,
+            base_url,
+            http,
         };
         db.initialize().await?;
         Ok(db)
+    }
+
+    /// Parses the service URL, adding the trailing slash `join` needs to keep its path.
+    fn parse_base_url(url: &str) -> Result<reqwest::Url, url::ParseError> {
+        if url.ends_with('/') {
+            reqwest::Url::parse(url)
+        } else {
+            reqwest::Url::parse(&format!("{}/", url))
+        }
     }
 
     async fn initialize(&self) -> Result<(), BlocktankError> {
@@ -125,46 +145,25 @@ impl BlocktankDB {
             });
         }
 
-        // Attempt to create a new BlocktankClient with the new URL
-        let new_client = BlocktankClient::new(Some(new_url)).map_err(|e| {
-            BlocktankError::InitializationError {
+        self.base_url =
+            Self::parse_base_url(new_url).map_err(|e| BlocktankError::InitializationError {
                 error_details: format!(
                     "Failed to initialize Blocktank client with the new URL: {}",
                     e
                 ),
-            }
-        })?;
-
-        self.client = new_client;
+            })?;
 
         Ok(())
     }
 
-    pub async fn upsert_info(&self, info: &IBtInfo) -> Result<(), BlocktankError> {
+    /// Saves the fee rates as the current info. The order-era columns get empty values.
+    pub async fn upsert_info(&self, onchain: &IBtInfoOnchain) -> Result<(), BlocktankError> {
         let conn = self.conn.lock().await;
 
-        let nodes_json =
-            serde_json::to_string(&info.nodes).map_err(|e| BlocktankError::SerializationError {
-                error_details: format!("Failed to serialize nodes: {}", e),
-            })?;
-
-        let options_json = serde_json::to_string(&info.options).map_err(|e| {
-            BlocktankError::SerializationError {
-                error_details: format!("Failed to serialize options: {}", e),
-            }
-        })?;
-
-        let versions_json = serde_json::to_string(&info.versions).map_err(|e| {
-            BlocktankError::SerializationError {
-                error_details: format!("Failed to serialize versions: {}", e),
-            }
-        })?;
-
-        let onchain_json = serde_json::to_string(&info.onchain).map_err(|e| {
-            BlocktankError::SerializationError {
+        let onchain_json =
+            serde_json::to_string(onchain).map_err(|e| BlocktankError::SerializationError {
                 error_details: format!("Failed to serialize onchain: {}", e),
-            }
-        })?;
+            })?;
 
         conn.execute("UPDATE info SET is_current = 0 WHERE is_current = 1", [])
             .map_err(|e| BlocktankError::DatabaseError {
@@ -175,15 +174,9 @@ impl BlocktankDB {
             "INSERT OR REPLACE INTO info (
             version, nodes, options, versions, onchain, is_current
         ) VALUES (
-            ?1, ?2, ?3, ?4, ?5, 1
+            ?1, '[]', '{}', '{}', ?2, 1
         )",
-            (
-                &info.version,
-                &nodes_json,
-                &options_json,
-                &versions_json,
-                &onchain_json,
-            ),
+            (INFO_ROW_VERSION, &onchain_json),
         )
         .map_err(|e| BlocktankError::InsertError {
             error_details: format!("Failed to insert info: {}", e),
@@ -192,67 +185,21 @@ impl BlocktankDB {
         Ok(())
     }
 
-    /// Retrieves the current service information from the database
-    pub async fn get_info(&self) -> Result<Option<IBtInfo>, BlocktankError> {
+    /// Retrieves the current fee rates from the database
+    pub async fn get_info(&self) -> Result<Option<IBtInfoOnchain>, BlocktankError> {
         let conn = self.conn.lock().await;
 
         let result = conn
-            .query_row(
-                "SELECT version, nodes, options, versions, onchain
-             FROM info
-             WHERE is_current = 1",
-                [],
-                |row| {
-                    let version: u32 = row.get(0)?;
-                    let nodes_json: String = row.get(1)?;
-                    let options_json: String = row.get(2)?;
-                    let versions_json: String = row.get(3)?;
-                    let onchain_json: String = row.get(4)?;
-
-                    let nodes: Vec<ILspNode> = serde_json::from_str(&nodes_json).map_err(|e| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            0,
-                            rusqlite::types::Type::Text,
-                            Box::new(e),
-                        )
-                    })?;
-
-                    let options: IBtInfoOptions =
-                        serde_json::from_str(&options_json).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-
-                    let versions: IBtInfoVersions =
-                        serde_json::from_str(&versions_json).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-
-                    let onchain: IBtInfoOnchain =
-                        serde_json::from_str(&onchain_json).map_err(|e| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                0,
-                                rusqlite::types::Type::Text,
-                                Box::new(e),
-                            )
-                        })?;
-
-                    Ok(IBtInfo {
-                        version,
-                        nodes,
-                        options,
-                        versions,
-                        onchain,
-                    })
-                },
-            )
+            .query_row("SELECT onchain FROM info WHERE is_current = 1", [], |row| {
+                let onchain_json: String = row.get(0)?;
+                serde_json::from_str::<IBtInfoOnchain>(&onchain_json).map_err(|e| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(e),
+                    )
+                })
+            })
             .optional()
             .map_err(|e| BlocktankError::DataError {
                 error_details: format!("Failed to fetch info from database: {}", e),

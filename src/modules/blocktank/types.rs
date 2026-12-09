@@ -7,9 +7,7 @@ use rust_blocktank_client::{
     BtPaymentState2 as ExternalBtPaymentState2, CJitStateEnum as ExternalCJitStateEnum,
     FeeRates as ExternalFeeRates, FundingTx as ExternalFundingTx,
     IBtBolt11Invoice as ExternalIBtBolt11Invoice, IBtChannel as ExternalIBtChannel,
-    IBtChannelClose as ExternalIBtChannelClose, IBtInfo as ExternalIBtInfo,
-    IBtInfoOnchain as ExternalIBtInfoOnchain, IBtInfoOptions as ExternalIBtInfoOptions,
-    IBtInfoVersions as ExternalIBtInfoVersions,
+    IBtChannelClose as ExternalIBtChannelClose, IBtInfoOnchain as ExternalIBtInfoOnchain,
     IBtOnchainTransaction as ExternalIBtOnchainTransaction,
     IBtOnchainTransactions as ExternalIBtOnchainTransactions, IBtOrder as ExternalIBtOrder,
     IBtPayment as ExternalIBtPayment, ICJitEntry as ExternalICJitEntry,
@@ -370,48 +368,6 @@ impl From<ILspNode> for ExternalILspNode {
             pubkey: other.pubkey,
             connection_strings: other.connection_strings,
             readonly: other.readonly,
-        }
-    }
-}
-
-#[derive(uniffi::Record, Deserialize, Serialize)]
-pub struct IBtInfoOptions {
-    pub min_channel_size_sat: u64,
-    pub max_channel_size_sat: u64,
-    pub min_expiry_weeks: u32,
-    pub max_expiry_weeks: u32,
-    pub min_payment_confirmations: u32,
-    pub min_high_risk_payment_confirmations: u32,
-    pub max_0_conf_client_balance_sat: u64,
-    pub max_client_balance_sat: u64,
-}
-
-impl From<ExternalIBtInfoOptions> for IBtInfoOptions {
-    fn from(other: ExternalIBtInfoOptions) -> Self {
-        Self {
-            min_channel_size_sat: other.min_channel_size_sat,
-            max_channel_size_sat: other.max_channel_size_sat,
-            min_expiry_weeks: other.min_expiry_weeks,
-            max_expiry_weeks: other.max_expiry_weeks,
-            min_payment_confirmations: other.min_payment_confirmations,
-            min_high_risk_payment_confirmations: other.min_high_risk_payment_confirmations,
-            max_0_conf_client_balance_sat: other.max_0_conf_client_balance_sat,
-            max_client_balance_sat: other.max_client_balance_sat,
-        }
-    }
-}
-
-impl From<IBtInfoOptions> for ExternalIBtInfoOptions {
-    fn from(other: IBtInfoOptions) -> Self {
-        Self {
-            min_channel_size_sat: other.min_channel_size_sat,
-            max_channel_size_sat: other.max_channel_size_sat,
-            min_expiry_weeks: other.min_expiry_weeks,
-            max_expiry_weeks: other.max_expiry_weeks,
-            min_payment_confirmations: other.min_payment_confirmations,
-            min_high_risk_payment_confirmations: other.min_high_risk_payment_confirmations,
-            max_0_conf_client_balance_sat: other.max_0_conf_client_balance_sat,
-            max_client_balance_sat: other.max_client_balance_sat,
         }
     }
 }
@@ -885,64 +841,10 @@ impl From<ICJitEntry> for ExternalICJitEntry {
     }
 }
 
-#[derive(uniffi::Record, Deserialize, Serialize)]
-pub struct IBtInfoVersions {
-    pub http: String,
-    pub btc: String,
-    pub ln2: String,
-}
-
-impl From<ExternalIBtInfoVersions> for IBtInfoVersions {
-    fn from(other: ExternalIBtInfoVersions) -> Self {
-        Self {
-            http: other.http,
-            btc: other.btc,
-            ln2: other.ln2,
-        }
-    }
-}
-
-impl From<IBtInfoVersions> for ExternalIBtInfoVersions {
-    fn from(other: IBtInfoVersions) -> Self {
-        Self {
-            http: other.http,
-            btc: other.btc,
-            ln2: other.ln2,
-        }
-    }
-}
-
+/// What Bitkit reads from the fee service's `/info`: only the on-chain fee rates.
 #[derive(uniffi::Record, Deserialize, Serialize)]
 pub struct IBtInfo {
-    pub version: u32,
-    pub nodes: Vec<ILspNode>,
-    pub options: IBtInfoOptions,
-    pub versions: IBtInfoVersions,
     pub onchain: IBtInfoOnchain,
-}
-
-impl From<ExternalIBtInfo> for IBtInfo {
-    fn from(other: ExternalIBtInfo) -> Self {
-        Self {
-            version: other.version,
-            nodes: other.nodes.into_iter().map(|node| node.into()).collect(),
-            options: other.options.into(),
-            versions: other.versions.into(),
-            onchain: other.onchain.into(),
-        }
-    }
-}
-
-impl From<IBtInfo> for ExternalIBtInfo {
-    fn from(other: IBtInfo) -> Self {
-        Self {
-            version: other.version,
-            nodes: other.nodes.into_iter().map(|node| node.into()).collect(),
-            options: other.options.into(),
-            versions: other.versions.into(),
-            onchain: other.onchain.into(),
-        }
-    }
 }
 
 #[derive(uniffi::Record, Deserialize, Serialize)]
