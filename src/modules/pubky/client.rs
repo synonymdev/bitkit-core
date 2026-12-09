@@ -196,7 +196,7 @@ async fn cached_session(session_secret: &str) -> Result<Arc<PubkySession>, Pubky
 /// Run `op` on the slot for `session_secret`; when it fails or its caller
 /// drops it (a cancelled read), drop the slot unless it holds a session or
 /// another call holds it.
-async fn in_slot<T, F, Fut>(session_secret: &str, op: F) -> Result<T, PubkyError>
+pub(super) async fn in_slot<T, F, Fut>(session_secret: &str, op: F) -> Result<T, PubkyError>
 where
     F: FnOnce(SessionSlot) -> Fut,
     Fut: Future<Output = Result<T, PubkyError>>,

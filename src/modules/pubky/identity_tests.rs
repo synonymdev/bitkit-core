@@ -599,6 +599,41 @@ fn an_expired_grant_signs_out_with_a_proof_for_its_homeserver() {
     assert!(proof_logout_body("pubky-grant-credential-v1:x", &homeserver).is_err());
 }
 
+#[test]
+fn a_refused_proof_logout_is_retryable_only_for_passing_failures() {
+    use super::grant::proof_logout_failure;
+    for status in [408, 429, 500, 503] {
+        assert!(matches!(
+            proof_logout_failure(status, "revoke"),
+            PubkyError::Transport { .. }
+        ));
+    }
+    for status in [400, 403, 404] {
+        assert!(matches!(
+            proof_logout_failure(status, "revoke"),
+            PubkyError::Identity { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_session_call_leaves_no_slot() {
+    // Configuring the client clears every slot.
+    let _client = CLIENT_CONFIG.lock().await;
+    use super::client::{has_session_slot, in_slot};
+    let secret = "cancelled-session-call-slot-test";
+    let call = in_slot(secret, |_slot| async {
+        std::future::pending::<()>().await;
+        Ok(())
+    });
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), call)
+            .await
+            .is_err()
+    );
+    assert!(!has_session_slot(secret));
+}
+
 #[tokio::test]
 async fn an_ended_grant_request_keeps_a_session_a_call_is_using() {
     // Configuring the client clears every slot.

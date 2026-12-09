@@ -269,11 +269,17 @@ async fn proof_logout(
             return Ok(());
         }
     }
-    let error = format!("{CONTEXT}: HTTP {status}");
-    Err(match status.as_u16() {
+    Err(proof_logout_failure(status.as_u16(), CONTEXT))
+}
+
+/// The error for a proof logout the homeserver refused with `status`: a
+/// timeout, rate limit or server failure is retryable.
+pub(super) fn proof_logout_failure(status: u16, context: &str) -> PubkyError {
+    let error = format!("{context}: HTTP {status}");
+    match status {
         408 | 429 | 500..=599 => PubkyError::transport(error),
         _ => PubkyError::identity(error),
-    })
+    }
 }
 
 /// The grant's owner and the proof logout body for the grant in
