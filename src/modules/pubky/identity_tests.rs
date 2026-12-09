@@ -494,13 +494,41 @@ fn a_failed_session_read_keeps_refusals_apart_and_hides_the_answer() {
         assert!(matches!(err, PubkyError::Identity { .. }), "{err:?}");
         assert!(may_be_dead_session(&err));
     }
-    for status in [429, 500, 503] {
+    for status in [408, 429, 500, 503] {
         let err = session_read_error("read", server_error(status, body));
         assert!(matches!(err, PubkyError::Transport { .. }), "{err:?}");
     }
     let err = session_read_error("read", server_error(400, body));
     assert!(matches!(err, PubkyError::FetchFailed { .. }), "{err:?}");
     assert!(!format!("{err:?}").contains("priv"), "{err:?}");
+}
+
+#[test]
+fn a_session_read_refuses_paths_pubky_would_encode_twice() {
+    use super::session::plain_session_path;
+    assert!(plain_session_path("/priv/pubky-dispatch/v1/signer-backup.json").is_ok());
+    for path in [
+        "/priv/signer backup",
+        "/priv/signer%20backup",
+        "/priv/naïve",
+    ] {
+        let err = plain_session_path(path).unwrap_err();
+        assert!(
+            matches!(err, PubkyError::InvalidInput { .. }),
+            "{path}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_grant_renewal_never_reads_as_a_missing_file() {
+    use super::session::grant_refresh_error;
+    for status in [401, 403, 404] {
+        let err = grant_refresh_error(server_error(status, "UserNotFound"));
+        assert!(matches!(err, PubkyError::Identity { .. }), "{err:?}");
+    }
+    let err = grant_refresh_error(server_error(503, ""));
+    assert!(matches!(err, PubkyError::Transport { .. }), "{err:?}");
 }
 
 #[tokio::test]
