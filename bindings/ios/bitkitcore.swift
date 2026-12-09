@@ -4807,6 +4807,234 @@ public func FfiConverterTypeCreateOrderOptions_lower(_ value: CreateOrderOptions
 }
 
 
+/**
+ * A Lightning activity's delivery on another chain, as its cross-chain provider reports it.
+ * Amounts are in the asset's base units (`asset_decimals`), as decimal strings.
+ */
+public struct CrossChainTransfer {
+    /**
+     * The provider, such as `orchestra`.
+     */
+    public var provider: String
+    /**
+     * The provider's id for the order.
+     */
+    public var orderId: String
+    /**
+     * The provider's id for the quote the order was made from.
+     */
+    public var quoteId: String?
+    /**
+     * The paying wallet's Spark identity public key (hex), the key in the order's source Spark
+     * address, kept so a delivery can still be proven after a wallet restore.
+     */
+    public var sourcePubkey: String?
+    /**
+     * The chain delivered on, such as `arbitrum`.
+     */
+    public var chain: String
+    public var chainId: String?
+    /**
+     * The asset delivered, such as `USDT`.
+     */
+    public var asset: String
+    public var assetDecimals: UInt32
+    public var assetContract: String?
+    public var recipient: String
+    /**
+     * What the recipient was quoted to receive.
+     */
+    public var estimatedAmount: String
+    /**
+     * What the recipient received, once delivered.
+     */
+    public var deliveredAmount: String?
+    /**
+     * The delivery transaction on the destination chain.
+     */
+    public var txHash: String?
+    public var status: CrossChainTransferStatus
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The provider, such as `orchestra`.
+         */provider: String, 
+        /**
+         * The provider's id for the order.
+         */orderId: String, 
+        /**
+         * The provider's id for the quote the order was made from.
+         */quoteId: String?, 
+        /**
+         * The paying wallet's Spark identity public key (hex), the key in the order's source Spark
+         * address, kept so a delivery can still be proven after a wallet restore.
+         */sourcePubkey: String?, 
+        /**
+         * The chain delivered on, such as `arbitrum`.
+         */chain: String, chainId: String?, 
+        /**
+         * The asset delivered, such as `USDT`.
+         */asset: String, assetDecimals: UInt32, assetContract: String?, recipient: String, 
+        /**
+         * What the recipient was quoted to receive.
+         */estimatedAmount: String, 
+        /**
+         * What the recipient received, once delivered.
+         */deliveredAmount: String?, 
+        /**
+         * The delivery transaction on the destination chain.
+         */txHash: String?, status: CrossChainTransferStatus) {
+        self.provider = provider
+        self.orderId = orderId
+        self.quoteId = quoteId
+        self.sourcePubkey = sourcePubkey
+        self.chain = chain
+        self.chainId = chainId
+        self.asset = asset
+        self.assetDecimals = assetDecimals
+        self.assetContract = assetContract
+        self.recipient = recipient
+        self.estimatedAmount = estimatedAmount
+        self.deliveredAmount = deliveredAmount
+        self.txHash = txHash
+        self.status = status
+    }
+}
+
+#if compiler(>=6)
+extension CrossChainTransfer: Sendable {}
+#endif
+
+
+extension CrossChainTransfer: Equatable, Hashable {
+    public static func ==(lhs: CrossChainTransfer, rhs: CrossChainTransfer) -> Bool {
+        if lhs.provider != rhs.provider {
+            return false
+        }
+        if lhs.orderId != rhs.orderId {
+            return false
+        }
+        if lhs.quoteId != rhs.quoteId {
+            return false
+        }
+        if lhs.sourcePubkey != rhs.sourcePubkey {
+            return false
+        }
+        if lhs.chain != rhs.chain {
+            return false
+        }
+        if lhs.chainId != rhs.chainId {
+            return false
+        }
+        if lhs.asset != rhs.asset {
+            return false
+        }
+        if lhs.assetDecimals != rhs.assetDecimals {
+            return false
+        }
+        if lhs.assetContract != rhs.assetContract {
+            return false
+        }
+        if lhs.recipient != rhs.recipient {
+            return false
+        }
+        if lhs.estimatedAmount != rhs.estimatedAmount {
+            return false
+        }
+        if lhs.deliveredAmount != rhs.deliveredAmount {
+            return false
+        }
+        if lhs.txHash != rhs.txHash {
+            return false
+        }
+        if lhs.status != rhs.status {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(provider)
+        hasher.combine(orderId)
+        hasher.combine(quoteId)
+        hasher.combine(sourcePubkey)
+        hasher.combine(chain)
+        hasher.combine(chainId)
+        hasher.combine(asset)
+        hasher.combine(assetDecimals)
+        hasher.combine(assetContract)
+        hasher.combine(recipient)
+        hasher.combine(estimatedAmount)
+        hasher.combine(deliveredAmount)
+        hasher.combine(txHash)
+        hasher.combine(status)
+    }
+}
+
+extension CrossChainTransfer: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCrossChainTransfer: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CrossChainTransfer {
+        return
+            try CrossChainTransfer(
+                provider: FfiConverterString.read(from: &buf), 
+                orderId: FfiConverterString.read(from: &buf), 
+                quoteId: FfiConverterOptionString.read(from: &buf), 
+                sourcePubkey: FfiConverterOptionString.read(from: &buf), 
+                chain: FfiConverterString.read(from: &buf), 
+                chainId: FfiConverterOptionString.read(from: &buf), 
+                asset: FfiConverterString.read(from: &buf), 
+                assetDecimals: FfiConverterUInt32.read(from: &buf), 
+                assetContract: FfiConverterOptionString.read(from: &buf), 
+                recipient: FfiConverterString.read(from: &buf), 
+                estimatedAmount: FfiConverterString.read(from: &buf), 
+                deliveredAmount: FfiConverterOptionString.read(from: &buf), 
+                txHash: FfiConverterOptionString.read(from: &buf), 
+                status: FfiConverterTypeCrossChainTransferStatus.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CrossChainTransfer, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.orderId, into: &buf)
+        FfiConverterOptionString.write(value.quoteId, into: &buf)
+        FfiConverterOptionString.write(value.sourcePubkey, into: &buf)
+        FfiConverterString.write(value.chain, into: &buf)
+        FfiConverterOptionString.write(value.chainId, into: &buf)
+        FfiConverterString.write(value.asset, into: &buf)
+        FfiConverterUInt32.write(value.assetDecimals, into: &buf)
+        FfiConverterOptionString.write(value.assetContract, into: &buf)
+        FfiConverterString.write(value.recipient, into: &buf)
+        FfiConverterString.write(value.estimatedAmount, into: &buf)
+        FfiConverterOptionString.write(value.deliveredAmount, into: &buf)
+        FfiConverterOptionString.write(value.txHash, into: &buf)
+        FfiConverterTypeCrossChainTransferStatus.write(value.status, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransfer_lift(_ buf: RustBuffer) throws -> CrossChainTransfer {
+    return try FfiConverterTypeCrossChainTransfer.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransfer_lower(_ value: CrossChainTransfer) -> RustBuffer {
+    return FfiConverterTypeCrossChainTransfer.lower(value)
+}
+
+
 public struct DefaultLspBalanceParams {
     public var clientBalanceSat: UInt64
     public var maxChannelSizeSat: UInt64
@@ -9614,10 +9842,19 @@ public struct LightningActivity {
     public var createdAt: UInt64?
     public var updatedAt: UInt64?
     public var seenAt: UInt64?
+    /**
+     * Set when the payment paid an address on another chain through a cross-chain provider,
+     * such as a USDT payment from Spark through Orchestra.
+     */
+    public var crossChain: CrossChainTransfer?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(walletId: String, id: String, txType: PaymentType, status: PaymentState, value: UInt64, fee: UInt64?, invoice: String, message: String, timestamp: UInt64, preimage: String?, contact: String?, createdAt: UInt64?, updatedAt: UInt64?, seenAt: UInt64?) {
+    public init(walletId: String, id: String, txType: PaymentType, status: PaymentState, value: UInt64, fee: UInt64?, invoice: String, message: String, timestamp: UInt64, preimage: String?, contact: String?, createdAt: UInt64?, updatedAt: UInt64?, seenAt: UInt64?, 
+        /**
+         * Set when the payment paid an address on another chain through a cross-chain provider,
+         * such as a USDT payment from Spark through Orchestra.
+         */crossChain: CrossChainTransfer? = nil) {
         self.walletId = walletId
         self.id = id
         self.txType = txType
@@ -9632,6 +9869,7 @@ public struct LightningActivity {
         self.createdAt = createdAt
         self.updatedAt = updatedAt
         self.seenAt = seenAt
+        self.crossChain = crossChain
     }
 }
 
@@ -9684,6 +9922,9 @@ extension LightningActivity: Equatable, Hashable {
         if lhs.seenAt != rhs.seenAt {
             return false
         }
+        if lhs.crossChain != rhs.crossChain {
+            return false
+        }
         return true
     }
 
@@ -9702,6 +9943,7 @@ extension LightningActivity: Equatable, Hashable {
         hasher.combine(createdAt)
         hasher.combine(updatedAt)
         hasher.combine(seenAt)
+        hasher.combine(crossChain)
     }
 }
 
@@ -9729,7 +9971,8 @@ public struct FfiConverterTypeLightningActivity: FfiConverterRustBuffer {
                 contact: FfiConverterOptionString.read(from: &buf), 
                 createdAt: FfiConverterOptionUInt64.read(from: &buf), 
                 updatedAt: FfiConverterOptionUInt64.read(from: &buf), 
-                seenAt: FfiConverterOptionUInt64.read(from: &buf)
+                seenAt: FfiConverterOptionUInt64.read(from: &buf), 
+                crossChain: FfiConverterOptionTypeCrossChainTransfer.read(from: &buf)
         )
     }
 
@@ -9748,6 +9991,7 @@ public struct FfiConverterTypeLightningActivity: FfiConverterRustBuffer {
         FfiConverterOptionUInt64.write(value.createdAt, into: &buf)
         FfiConverterOptionUInt64.write(value.updatedAt, into: &buf)
         FfiConverterOptionUInt64.write(value.seenAt, into: &buf)
+        FfiConverterOptionTypeCrossChainTransfer.write(value.crossChain, into: &buf)
     }
 }
 
@@ -11017,8 +11261,197 @@ public func FfiConverterTypePassportAccountExport_lower(_ value: PassportAccount
 
 
 /**
+ * An amount of one asset, in the asset's smallest unit: `btc` in sats (8 decimals), `usdt` in
+ * millionths (6 decimals, as USDT0 on Arbitrum). An asset whose amounts don't fit `u64` atomic
+ * units, such as an 18-decimal token, can't be routed.
+ */
+public struct PaykitAmount {
+    /**
+     * The asset segment of the Payment Endpoint Identifiers it pays, such as `btc` or `usdt`.
+     */
+    public var asset: String
+    /**
+     * Decimals of the asset, which must match the router's identifier table.
+     */
+    public var decimals: UInt8
+    /**
+     * The amount in the asset's smallest unit.
+     */
+    public var atomic: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The asset segment of the Payment Endpoint Identifiers it pays, such as `btc` or `usdt`.
+         */asset: String, 
+        /**
+         * Decimals of the asset, which must match the router's identifier table.
+         */decimals: UInt8, 
+        /**
+         * The amount in the asset's smallest unit.
+         */atomic: UInt64) {
+        self.asset = asset
+        self.decimals = decimals
+        self.atomic = atomic
+    }
+}
+
+#if compiler(>=6)
+extension PaykitAmount: Sendable {}
+#endif
+
+
+extension PaykitAmount: Equatable, Hashable {
+    public static func ==(lhs: PaykitAmount, rhs: PaykitAmount) -> Bool {
+        if lhs.asset != rhs.asset {
+            return false
+        }
+        if lhs.decimals != rhs.decimals {
+            return false
+        }
+        if lhs.atomic != rhs.atomic {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(asset)
+        hasher.combine(decimals)
+        hasher.combine(atomic)
+    }
+}
+
+extension PaykitAmount: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePaykitAmount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitAmount {
+        return
+            try PaykitAmount(
+                asset: FfiConverterString.read(from: &buf), 
+                decimals: FfiConverterUInt8.read(from: &buf), 
+                atomic: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PaykitAmount, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.asset, into: &buf)
+        FfiConverterUInt8.write(value.decimals, into: &buf)
+        FfiConverterUInt64.write(value.atomic, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitAmount_lift(_ buf: RustBuffer) throws -> PaykitAmount {
+    return try FfiConverterTypePaykitAmount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitAmount_lower(_ value: PaykitAmount) -> RustBuffer {
+    return FfiConverterTypePaykitAmount.lower(value)
+}
+
+
+/**
+ * What the wallet can spend on one rail, net of the fees a payment of the request's amount costs.
+ */
+public struct PaykitBalance {
+    /**
+     * The rail segment of the Payment Endpoint Identifiers this balance pays: `lightning` (Spark's
+     * balance included), the wallet network's on-chain rail (`bitcoin`, `testnet`, `signet` or
+     * `regtest`) or `arbitrum`.
+     */
+    public var rail: String
+    public var amount: PaykitAmount
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The rail segment of the Payment Endpoint Identifiers this balance pays: `lightning` (Spark's
+         * balance included), the wallet network's on-chain rail (`bitcoin`, `testnet`, `signet` or
+         * `regtest`) or `arbitrum`.
+         */rail: String, amount: PaykitAmount) {
+        self.rail = rail
+        self.amount = amount
+    }
+}
+
+#if compiler(>=6)
+extension PaykitBalance: Sendable {}
+#endif
+
+
+extension PaykitBalance: Equatable, Hashable {
+    public static func ==(lhs: PaykitBalance, rhs: PaykitBalance) -> Bool {
+        if lhs.rail != rhs.rail {
+            return false
+        }
+        if lhs.amount != rhs.amount {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(rail)
+        hasher.combine(amount)
+    }
+}
+
+extension PaykitBalance: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePaykitBalance: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitBalance {
+        return
+            try PaykitBalance(
+                rail: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterTypePaykitAmount.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PaykitBalance, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.rail, into: &buf)
+        FfiConverterTypePaykitAmount.write(value.amount, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitBalance_lift(_ buf: RustBuffer) throws -> PaykitBalance {
+    return try FfiConverterTypePaykitBalance.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitBalance_lower(_ value: PaykitBalance) -> RustBuffer {
+    return FfiConverterTypePaykitBalance.lower(value)
+}
+
+
+/**
  * A Payment Endpoint the contact published: its Payment Endpoint Identifier, such as
- * `btc-lightning-bolt11` or `btc-bitcoin-p2tr`, and the value a payer pays to.
+ * `btc-lightning-bolt11`, `btc-bitcoin-p2tr` or `usdt-arbitrum-address`, and the value a payer
+ * pays to.
  */
 public struct PaykitEndpoint {
     public var methodId: String
@@ -11093,25 +11526,105 @@ public func FfiConverterTypePaykitEndpoint_lower(_ value: PaykitEndpoint) -> Rus
 
 
 /**
+ * The contact's endpoints split into those the router can pay and those it skips, with why.
+ */
+public struct PaykitEndpointFilter {
+    /**
+     * Endpoints with a known identifier for the wallet's network and a value, in the contact's
+     * order.
+     */
+    public var routable: [PaykitEndpoint]
+    public var skipped: [SkippedPaykitEndpoint]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Endpoints with a known identifier for the wallet's network and a value, in the contact's
+         * order.
+         */routable: [PaykitEndpoint], skipped: [SkippedPaykitEndpoint]) {
+        self.routable = routable
+        self.skipped = skipped
+    }
+}
+
+#if compiler(>=6)
+extension PaykitEndpointFilter: Sendable {}
+#endif
+
+
+extension PaykitEndpointFilter: Equatable, Hashable {
+    public static func ==(lhs: PaykitEndpointFilter, rhs: PaykitEndpointFilter) -> Bool {
+        if lhs.routable != rhs.routable {
+            return false
+        }
+        if lhs.skipped != rhs.skipped {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(routable)
+        hasher.combine(skipped)
+    }
+}
+
+extension PaykitEndpointFilter: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePaykitEndpointFilter: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitEndpointFilter {
+        return
+            try PaykitEndpointFilter(
+                routable: FfiConverterSequenceTypePaykitEndpoint.read(from: &buf), 
+                skipped: FfiConverterSequenceTypeSkippedPaykitEndpoint.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PaykitEndpointFilter, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypePaykitEndpoint.write(value.routable, into: &buf)
+        FfiConverterSequenceTypeSkippedPaykitEndpoint.write(value.skipped, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitEndpointFilter_lift(_ buf: RustBuffer) throws -> PaykitEndpointFilter {
+    return try FfiConverterTypePaykitEndpointFilter.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitEndpointFilter_lower(_ value: PaykitEndpointFilter) -> RustBuffer {
+    return FfiConverterTypePaykitEndpointFilter.lower(value)
+}
+
+
+/**
  * What the wallet knows when it pays a Paykit contact: the amount, the endpoints the contact
  * published and what the wallet can spend on each rail.
  */
 public struct PaykitRouteRequest {
-    public var amountSat: UInt64
+    public var amount: PaykitAmount
     /**
-     * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list:
-     * the router picks the endpoint, checking BOLT11 invoices for network, expiry and amount.
+     * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list,
+     * endpoints of other assets and unknown identifiers included: the router filters them with
+     * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for network,
+     * expiry and amount.
      */
     public var contactEndpoints: [PaykitEndpoint]
     /**
-     * What the wallet can pay over Lightning, its Spark balance included, net of the fees a
-     * payment of `amount_sat` costs.
+     * What the wallet can spend, at most one balance per asset and rail.
      */
-    public var lightningSpendableSat: UInt64
-    /**
-     * What the wallet can pay on chain, net of the miner fee a payment of `amount_sat` costs.
-     */
-    public var onchainSpendableSat: UInt64
+    public var balances: [PaykitBalance]
     /**
      * Legs through services the wallet holds a balance on, such as a Spark withdrawal to the
      * contact's on-chain address, each already quoted by the app's engine for that service.
@@ -11129,18 +11642,16 @@ public struct PaykitRouteRequest {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(amountSat: UInt64, 
+    public init(amount: PaykitAmount, 
         /**
-         * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list:
-         * the router picks the endpoint, checking BOLT11 invoices for network, expiry and amount.
+         * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list,
+         * endpoints of other assets and unknown identifiers included: the router filters them with
+         * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for network,
+         * expiry and amount.
          */contactEndpoints: [PaykitEndpoint], 
         /**
-         * What the wallet can pay over Lightning, its Spark balance included, net of the fees a
-         * payment of `amount_sat` costs.
-         */lightningSpendableSat: UInt64, 
-        /**
-         * What the wallet can pay on chain, net of the miner fee a payment of `amount_sat` costs.
-         */onchainSpendableSat: UInt64, 
+         * What the wallet can spend, at most one balance per asset and rail.
+         */balances: [PaykitBalance], 
         /**
          * Legs through services the wallet holds a balance on, such as a Spark withdrawal to the
          * contact's on-chain address, each already quoted by the app's engine for that service.
@@ -11152,10 +11663,9 @@ public struct PaykitRouteRequest {
         /**
          * Fee rate for the wallet's own claim transaction on a swap route.
          */feeRateSatVb: UInt64) {
-        self.amountSat = amountSat
+        self.amount = amount
         self.contactEndpoints = contactEndpoints
-        self.lightningSpendableSat = lightningSpendableSat
-        self.onchainSpendableSat = onchainSpendableSat
+        self.balances = balances
         self.serviceLegs = serviceLegs
         self.providers = providers
         self.feeRateSatVb = feeRateSatVb
@@ -11169,16 +11679,13 @@ extension PaykitRouteRequest: Sendable {}
 
 extension PaykitRouteRequest: Equatable, Hashable {
     public static func ==(lhs: PaykitRouteRequest, rhs: PaykitRouteRequest) -> Bool {
-        if lhs.amountSat != rhs.amountSat {
+        if lhs.amount != rhs.amount {
             return false
         }
         if lhs.contactEndpoints != rhs.contactEndpoints {
             return false
         }
-        if lhs.lightningSpendableSat != rhs.lightningSpendableSat {
-            return false
-        }
-        if lhs.onchainSpendableSat != rhs.onchainSpendableSat {
+        if lhs.balances != rhs.balances {
             return false
         }
         if lhs.serviceLegs != rhs.serviceLegs {
@@ -11194,10 +11701,9 @@ extension PaykitRouteRequest: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(amountSat)
+        hasher.combine(amount)
         hasher.combine(contactEndpoints)
-        hasher.combine(lightningSpendableSat)
-        hasher.combine(onchainSpendableSat)
+        hasher.combine(balances)
         hasher.combine(serviceLegs)
         hasher.combine(providers)
         hasher.combine(feeRateSatVb)
@@ -11215,10 +11721,9 @@ public struct FfiConverterTypePaykitRouteRequest: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitRouteRequest {
         return
             try PaykitRouteRequest(
-                amountSat: FfiConverterUInt64.read(from: &buf), 
+                amount: FfiConverterTypePaykitAmount.read(from: &buf), 
                 contactEndpoints: FfiConverterSequenceTypePaykitEndpoint.read(from: &buf), 
-                lightningSpendableSat: FfiConverterUInt64.read(from: &buf), 
-                onchainSpendableSat: FfiConverterUInt64.read(from: &buf), 
+                balances: FfiConverterSequenceTypePaykitBalance.read(from: &buf), 
                 serviceLegs: FfiConverterSequenceTypeServiceRouteLeg.read(from: &buf), 
                 providers: FfiConverterSequenceString.read(from: &buf), 
                 feeRateSatVb: FfiConverterUInt64.read(from: &buf)
@@ -11226,10 +11731,9 @@ public struct FfiConverterTypePaykitRouteRequest: FfiConverterRustBuffer {
     }
 
     public static func write(_ value: PaykitRouteRequest, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.amountSat, into: &buf)
+        FfiConverterTypePaykitAmount.write(value.amount, into: &buf)
         FfiConverterSequenceTypePaykitEndpoint.write(value.contactEndpoints, into: &buf)
-        FfiConverterUInt64.write(value.lightningSpendableSat, into: &buf)
-        FfiConverterUInt64.write(value.onchainSpendableSat, into: &buf)
+        FfiConverterSequenceTypePaykitBalance.write(value.balances, into: &buf)
         FfiConverterSequenceTypeServiceRouteLeg.write(value.serviceLegs, into: &buf)
         FfiConverterSequenceString.write(value.providers, into: &buf)
         FfiConverterUInt64.write(value.feeRateSatVb, into: &buf)
@@ -12434,13 +12938,14 @@ public struct ServiceRouteLeg {
      */
     public var endpoint: PaykitEndpoint
     /**
-     * What the contact receives.
+     * What the contact receives, in the endpoint's asset.
      */
-    public var deliveredSat: UInt64
+    public var delivered: PaykitAmount
     /**
-     * What the wallet's balance on the service is debited.
+     * What the wallet's balance on the service is debited, which may be another asset than
+     * `delivered`.
      */
-    public var debitSat: UInt64
+    public var debit: PaykitAmount
     /**
      * Who the wallet trusts to complete the leg: `trusted` for Spark's operators.
      */
@@ -12460,11 +12965,12 @@ public struct ServiceRouteLeg {
          * The contact endpoint the service delivers to. It must be one the contact published.
          */endpoint: PaykitEndpoint, 
         /**
-         * What the contact receives.
-         */deliveredSat: UInt64, 
+         * What the contact receives, in the endpoint's asset.
+         */delivered: PaykitAmount, 
         /**
-         * What the wallet's balance on the service is debited.
-         */debitSat: UInt64, 
+         * What the wallet's balance on the service is debited, which may be another asset than
+         * `delivered`.
+         */debit: PaykitAmount, 
         /**
          * Who the wallet trusts to complete the leg: `trusted` for Spark's operators.
          */atomicity: String, 
@@ -12473,8 +12979,8 @@ public struct ServiceRouteLeg {
          */validUntilUnix: UInt64) {
         self.service = service
         self.endpoint = endpoint
-        self.deliveredSat = deliveredSat
-        self.debitSat = debitSat
+        self.delivered = delivered
+        self.debit = debit
         self.atomicity = atomicity
         self.validUntilUnix = validUntilUnix
     }
@@ -12493,10 +12999,10 @@ extension ServiceRouteLeg: Equatable, Hashable {
         if lhs.endpoint != rhs.endpoint {
             return false
         }
-        if lhs.deliveredSat != rhs.deliveredSat {
+        if lhs.delivered != rhs.delivered {
             return false
         }
-        if lhs.debitSat != rhs.debitSat {
+        if lhs.debit != rhs.debit {
             return false
         }
         if lhs.atomicity != rhs.atomicity {
@@ -12511,8 +13017,8 @@ extension ServiceRouteLeg: Equatable, Hashable {
     public func hash(into hasher: inout Hasher) {
         hasher.combine(service)
         hasher.combine(endpoint)
-        hasher.combine(deliveredSat)
-        hasher.combine(debitSat)
+        hasher.combine(delivered)
+        hasher.combine(debit)
         hasher.combine(atomicity)
         hasher.combine(validUntilUnix)
     }
@@ -12531,8 +13037,8 @@ public struct FfiConverterTypeServiceRouteLeg: FfiConverterRustBuffer {
             try ServiceRouteLeg(
                 service: FfiConverterString.read(from: &buf), 
                 endpoint: FfiConverterTypePaykitEndpoint.read(from: &buf), 
-                deliveredSat: FfiConverterUInt64.read(from: &buf), 
-                debitSat: FfiConverterUInt64.read(from: &buf), 
+                delivered: FfiConverterTypePaykitAmount.read(from: &buf), 
+                debit: FfiConverterTypePaykitAmount.read(from: &buf), 
                 atomicity: FfiConverterString.read(from: &buf), 
                 validUntilUnix: FfiConverterUInt64.read(from: &buf)
         )
@@ -12541,8 +13047,8 @@ public struct FfiConverterTypeServiceRouteLeg: FfiConverterRustBuffer {
     public static func write(_ value: ServiceRouteLeg, into buf: inout [UInt8]) {
         FfiConverterString.write(value.service, into: &buf)
         FfiConverterTypePaykitEndpoint.write(value.endpoint, into: &buf)
-        FfiConverterUInt64.write(value.deliveredSat, into: &buf)
-        FfiConverterUInt64.write(value.debitSat, into: &buf)
+        FfiConverterTypePaykitAmount.write(value.delivered, into: &buf)
+        FfiConverterTypePaykitAmount.write(value.debit, into: &buf)
         FfiConverterString.write(value.atomicity, into: &buf)
         FfiConverterUInt64.write(value.validUntilUnix, into: &buf)
     }
@@ -12690,6 +13196,78 @@ public func FfiConverterTypeSingleAddressInfoResult_lift(_ buf: RustBuffer) thro
 #endif
 public func FfiConverterTypeSingleAddressInfoResult_lower(_ value: SingleAddressInfoResult) -> RustBuffer {
     return FfiConverterTypeSingleAddressInfoResult.lower(value)
+}
+
+
+public struct SkippedPaykitEndpoint {
+    public var endpoint: PaykitEndpoint
+    public var reason: PaykitEndpointSkip
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(endpoint: PaykitEndpoint, reason: PaykitEndpointSkip) {
+        self.endpoint = endpoint
+        self.reason = reason
+    }
+}
+
+#if compiler(>=6)
+extension SkippedPaykitEndpoint: Sendable {}
+#endif
+
+
+extension SkippedPaykitEndpoint: Equatable, Hashable {
+    public static func ==(lhs: SkippedPaykitEndpoint, rhs: SkippedPaykitEndpoint) -> Bool {
+        if lhs.endpoint != rhs.endpoint {
+            return false
+        }
+        if lhs.reason != rhs.reason {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(endpoint)
+        hasher.combine(reason)
+    }
+}
+
+extension SkippedPaykitEndpoint: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeSkippedPaykitEndpoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SkippedPaykitEndpoint {
+        return
+            try SkippedPaykitEndpoint(
+                endpoint: FfiConverterTypePaykitEndpoint.read(from: &buf), 
+                reason: FfiConverterTypePaykitEndpointSkip.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: SkippedPaykitEndpoint, into buf: inout [UInt8]) {
+        FfiConverterTypePaykitEndpoint.write(value.endpoint, into: &buf)
+        FfiConverterTypePaykitEndpointSkip.write(value.reason, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSkippedPaykitEndpoint_lift(_ buf: RustBuffer) throws -> SkippedPaykitEndpoint {
+    return try FfiConverterTypeSkippedPaykitEndpoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeSkippedPaykitEndpoint_lower(_ value: SkippedPaykitEndpoint) -> RustBuffer {
+    return FfiConverterTypeSkippedPaykitEndpoint.lower(value)
 }
 
 
@@ -19553,6 +20131,10 @@ public struct WakeRegistrationRequest {
     public var installId: String
     public var platform: WakePlatform
     public var environment: WakeEnvironment
+    /**
+     * APNs device token (lowercase hex), or on FCM the Firebase
+     * Installation ID (or a registration token from older app versions).
+     */
     public var pushToken: String
     /**
      * Compressed secp256k1 public key, 66 lowercase hex characters.
@@ -19584,7 +20166,11 @@ public struct WakeRegistrationRequest {
     public init(
         /**
          * The gateway's audience, from `wake_server_info`.
-         */audience: String, app: String, installId: String, platform: WakePlatform, environment: WakeEnvironment, pushToken: String, 
+         */audience: String, app: String, installId: String, platform: WakePlatform, environment: WakeEnvironment, 
+        /**
+         * APNs device token (lowercase hex), or on FCM the Firebase
+         * Installation ID (or a registration token from older app versions).
+         */pushToken: String, 
         /**
          * Compressed secp256k1 public key, 66 lowercase hex characters.
          */encryptionPublicKey: String, 
@@ -22766,6 +23352,99 @@ extension ComposeResult: Codable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum CrossChainTransferStatus {
+    
+    case pending
+    case completed
+    case failed
+    case refundNeeded
+    case refunded
+}
+
+
+#if compiler(>=6)
+extension CrossChainTransferStatus: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCrossChainTransferStatus: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainTransferStatus
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CrossChainTransferStatus {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .pending
+        
+        case 2: return .completed
+        
+        case 3: return .failed
+        
+        case 4: return .refundNeeded
+        
+        case 5: return .refunded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: CrossChainTransferStatus, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .pending:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .completed:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .refundNeeded:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .refunded:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransferStatus_lift(_ buf: RustBuffer) throws -> CrossChainTransferStatus {
+    return try FfiConverterTypeCrossChainTransferStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCrossChainTransferStatus_lower(_ value: CrossChainTransferStatus) -> RustBuffer {
+    return FfiConverterTypeCrossChainTransferStatus.lower(value)
+}
+
+
+extension CrossChainTransferStatus: Equatable, Hashable {}
+
+extension CrossChainTransferStatus: Codable {}
+
+
+
+
+
+
 
 public enum DbError: Swift.Error {
 
@@ -24548,6 +25227,97 @@ public func FfiConverterTypePassphraseResponse_lower(_ value: PassphraseResponse
 extension PassphraseResponse: Equatable, Hashable {}
 
 extension PassphraseResponse: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Why the router skips an endpoint.
+ */
+
+public enum PaykitEndpointSkip {
+    
+    /**
+     * The identifier is not in the router's table, so no rail of this wallet pays it.
+     */
+    case unknownIdentifier
+    /**
+     * An on-chain identifier for another network than the wallet's.
+     */
+    case otherNetwork
+    /**
+     * The endpoint has no value to pay to.
+     */
+    case emptyValue
+}
+
+
+#if compiler(>=6)
+extension PaykitEndpointSkip: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePaykitEndpointSkip: FfiConverterRustBuffer {
+    typealias SwiftType = PaykitEndpointSkip
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PaykitEndpointSkip {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknownIdentifier
+        
+        case 2: return .otherNetwork
+        
+        case 3: return .emptyValue
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PaykitEndpointSkip, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknownIdentifier:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .otherNetwork:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .emptyValue:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitEndpointSkip_lift(_ buf: RustBuffer) throws -> PaykitEndpointSkip {
+    return try FfiConverterTypePaykitEndpointSkip.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePaykitEndpointSkip_lower(_ value: PaykitEndpointSkip) -> RustBuffer {
+    return FfiConverterTypePaykitEndpointSkip.lower(value)
+}
+
+
+extension PaykitEndpointSkip: Equatable, Hashable {}
+
+extension PaykitEndpointSkip: Codable {}
 
 
 
@@ -28566,6 +29336,30 @@ fileprivate struct FfiConverterOptionTypeCreateOrderOptions: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCrossChainTransfer: FfiConverterRustBuffer {
+    typealias SwiftType = CrossChainTransfer?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCrossChainTransfer.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCrossChainTransfer.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeIBtBolt11Invoice: FfiConverterRustBuffer {
     typealias SwiftType = IBtBolt11Invoice?
 
@@ -30218,6 +31012,31 @@ fileprivate struct FfiConverterSequenceTypePassportAccount: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypePaykitBalance: FfiConverterRustBuffer {
+    typealias SwiftType = [PaykitBalance]
+
+    public static func write(_ value: [PaykitBalance], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypePaykitBalance.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [PaykitBalance] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [PaykitBalance]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypePaykitBalance.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypePaykitEndpoint: FfiConverterRustBuffer {
     typealias SwiftType = [PaykitEndpoint]
 
@@ -30335,6 +31154,31 @@ fileprivate struct FfiConverterSequenceTypeServiceRouteLeg: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeServiceRouteLeg.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeSkippedPaykitEndpoint: FfiConverterRustBuffer {
+    typealias SwiftType = [SkippedPaykitEndpoint]
+
+    public static func write(_ value: [SkippedPaykitEndpoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeSkippedPaykitEndpoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [SkippedPaykitEndpoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [SkippedPaykitEndpoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeSkippedPaykitEndpoint.read(from: &buf))
         }
         return seq
     }
@@ -32589,8 +33433,22 @@ public func passportParseAccountExport(data: Data)throws  -> PassportAccountExpo
 })
 }
 /**
- * Pick how to pay a Paykit contact: `Direct` when a balance the wallet holds reaches one of the
- * contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
+ * Split a contact's endpoints into those the Paykit router can pay on `network` and those it
+ * skips, with why: an identifier it doesn't know, an on-chain identifier for another network, or
+ * no value. Both apps use it so neither drops an endpoint silently, and the router applies the
+ * same filter.
+ */
+public func paykitRouteFilterEndpoints(endpoints: [PaykitEndpoint], network: Network) -> PaykitEndpointFilter  {
+    return try!  FfiConverterTypePaykitEndpointFilter_lift(try! rustCall() {
+    uniffi_bitkitcore_fn_func_paykit_route_filter_endpoints(
+        FfiConverterSequenceTypePaykitEndpoint.lower(endpoints),
+        FfiConverterTypeNetwork_lower(network),$0
+    )
+})
+}
+/**
+ * Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
+ * the contact's endpoints, otherwise the cheapest of the request's service legs, or `None` with a
  * reason. The user never picks the route.
  */
 public func paykitRoutePayment(request: PaykitRouteRequest, network: Network)throws  -> PaykitRoute  {
@@ -34456,7 +35314,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_passport_parse_account_export() != 62096) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 42294) {
+    if (uniffi_bitkitcore_checksum_func_paykit_route_filter_endpoints() != 62962) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 29845) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pre_activity_metadata_from_json() != 61978) {

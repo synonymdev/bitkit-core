@@ -1,7 +1,7 @@
 use crate::activity::{
-    Activity, ActivityError, ActivityFilter, ActivityTags, ClosedChannelDetails, LightningActivity,
-    OnchainActivity, PaymentState, PaymentType, PreActivityMetadata, SortDirection,
-    TransactionDetails, TxInput, TxOutput,
+    Activity, ActivityError, ActivityFilter, ActivityTags, ClosedChannelDetails,
+    CrossChainTransfer, CrossChainTransferStatus, LightningActivity, OnchainActivity, PaymentState,
+    PaymentType, PreActivityMetadata, SortDirection, TransactionDetails, TxInput, TxOutput,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction};
 use serde_json;
@@ -76,6 +76,7 @@ const CREATE_LIGHTNING_TABLE: &str = "
         preimage TEXT CHECK (
             preimage IS NULL OR length(preimage) > 0
         ),
+        cross_chain TEXT CHECK (cross_chain IS NULL OR length(cross_chain) > 0),
         PRIMARY KEY (wallet_id, id),
         FOREIGN KEY (wallet_id, id) REFERENCES activities(wallet_id, id) ON DELETE CASCADE
     )";
@@ -246,6 +247,13 @@ const ACTIVITY_TABLE_COLUMN_MIGRATIONS: &[(&str, &str)] = &[
     ),
 ];
 
+/// Column-add migrations to apply to the lightning_activity table, run after the wallet primary
+/// key migration, which rebuilds that table without them.
+const LIGHTNING_TABLE_COLUMN_MIGRATIONS: &[(&str, &str)] = &[(
+    "cross_chain",
+    "ALTER TABLE lightning_activity ADD COLUMN cross_chain TEXT CHECK (cross_chain IS NULL OR length(cross_chain) > 0)",
+)];
+
 impl ActivityDB {
     /// Creates a new ActivityDB instance with the specified database path.
     /// Initializes the database schema if it doesn't exist.
@@ -335,6 +343,7 @@ impl ActivityDB {
 
         self.run_activity_table_column_migrations()?;
         self.migrate_activity_tables_to_wallet_primary_keys()?;
+        self.run_lightning_table_column_migrations()?;
         self.migrate_transaction_details_table()?;
         self.migrate_pre_activity_metadata_table()?;
 
@@ -395,6 +404,127 @@ impl ActivityDB {
         })?;
 
         Ok(columns)
+    }
+
+    fn run_lightning_table_column_migrations(&self) -> Result<(), ActivityError> {
+        let columns = self.table_columns("lightning_activity")?;
+        for (column, statement) in LIGHTNING_TABLE_COLUMN_MIGRATIONS {
+            if !columns.iter().any(|info| info.name.as_str() == *column) {
+                self.conn.execute(statement, []).map_err(|e| {
+                    ActivityError::InitializationError {
+                        error_details: format!("Error running lightning table migration: {}", e),
+                    }
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The cross-chain record as stored, JSON in its column.
+    fn cross_chain_to_json(
+        cross_chain: &Option<CrossChainTransfer>,
+    ) -> Result<Option<String>, ActivityError> {
+        cross_chain
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to encode cross-chain transfer: {}", e),
+            })
+    }
+
+    /// Reads the cross-chain column at `index`, JSON or NULL. A value this version cannot parse, such as a status a
+    /// later version added, reads as `None`, so one row can't fail the whole read.
+    fn parse_cross_chain(
+        row: &rusqlite::Row,
+        index: usize,
+    ) -> rusqlite::Result<Option<CrossChainTransfer>> {
+        let json: Option<String> = row.get(index)?;
+        Ok(json.and_then(|json| Self::decode_cross_chain(&json)))
+    }
+
+    fn decode_cross_chain(json: &str) -> Option<CrossChainTransfer> {
+        serde_json::from_str(json)
+            .map_err(|e| {
+                log::warn!(
+                    "Ignoring a cross-chain transfer this version cannot read: {}",
+                    e
+                )
+            })
+            .ok()
+    }
+
+    /// The cross-chain record stored for an activity, read inside the write's transaction: `Err(())` inside the
+    /// result when the stored value is one this version cannot read.
+    fn stored_cross_chain(
+        conn: &Connection,
+        wallet_id: &str,
+        id: &str,
+    ) -> Result<Result<Option<CrossChainTransfer>, ()>, ActivityError> {
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT cross_chain FROM lightning_activity WHERE wallet_id = ?1 AND id = ?2",
+                (wallet_id, id),
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to read cross-chain transfer: {}", e),
+            })?
+            .flatten();
+        Ok(match json {
+            None => Ok(None),
+            Some(json) => Self::decode_cross_chain(&json).map(Some).ok_or(()),
+        })
+    }
+
+    /// Merges an incoming cross-chain record into the stored one, so a stale copy can't undo a delivery: a stored
+    /// optional field stays when the incoming one is unset, and a stored status never moves back to `Pending`, nor
+    /// from `Refunded` back to `RefundNeeded`.
+    fn merge_cross_chain(
+        stored: Option<CrossChainTransfer>,
+        incoming: Option<CrossChainTransfer>,
+    ) -> Option<CrossChainTransfer> {
+        match (stored, incoming) {
+            (Some(stored), Some(mut incoming)) => {
+                incoming.quote_id = incoming.quote_id.or(stored.quote_id);
+                incoming.source_pubkey = incoming.source_pubkey.or(stored.source_pubkey);
+                incoming.chain_id = incoming.chain_id.or(stored.chain_id);
+                incoming.asset_contract = incoming.asset_contract.or(stored.asset_contract);
+                incoming.delivered_amount = incoming.delivered_amount.or(stored.delivered_amount);
+                incoming.tx_hash = incoming.tx_hash.or(stored.tx_hash);
+                let regresses = matches!(
+                    (&incoming.status, &stored.status),
+                    (CrossChainTransferStatus::Pending, _)
+                        | (
+                            CrossChainTransferStatus::RefundNeeded,
+                            CrossChainTransferStatus::Refunded
+                        )
+                );
+                if regresses {
+                    incoming.status = stored.status;
+                }
+                Some(incoming)
+            }
+            (stored, incoming) => incoming.or(stored),
+        }
+    }
+
+    /// What a write stores for the cross-chain column: the incoming record merged into the stored one, or `None`
+    /// to leave the stored record as it is, as for a stored record this version cannot read.
+    fn cross_chain_for_write(
+        conn: &Connection,
+        wallet_id: &str,
+        id: &str,
+        activity: &LightningActivity,
+    ) -> Result<Option<CrossChainTransfer>, ActivityError> {
+        match &activity.cross_chain {
+            Some(_) => Ok(match Self::stored_cross_chain(conn, wallet_id, id)? {
+                Ok(stored) => Self::merge_cross_chain(stored, activity.cross_chain.clone()),
+                Err(()) => None,
+            }),
+            None => Ok(None),
+        }
     }
 
     fn run_activity_table_column_migrations(&self) -> Result<(), ActivityError> {
@@ -982,9 +1112,9 @@ impl ActivityDB {
 
         let lightning_sql = "
             INSERT INTO lightning_activity (
-                wallet_id, id, invoice, value, status, fee, message, preimage
+                wallet_id, id, invoice, value, status, fee, message, preimage, cross_chain
             ) VALUES (
-                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
             )";
 
         tx.execute(
@@ -998,6 +1128,7 @@ impl ActivityDB {
                 activity.fee,
                 &activity.message,
                 &activity.preimage,
+                Self::cross_chain_to_json(&activity.cross_chain)?,
             ),
         )
         .map_err(|e| ActivityError::InsertError {
@@ -1267,9 +1398,9 @@ impl ActivityDB {
             let mut stmt_ln = tx
                 .prepare(
                     "INSERT INTO lightning_activity (
-                    wallet_id, id, invoice, value, status, fee, message, preimage
+                    wallet_id, id, invoice, value, status, fee, message, preimage, cross_chain
                 ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
+                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9
                 )
                 ON CONFLICT(wallet_id, id) DO UPDATE SET
                     invoice = excluded.invoice,
@@ -1277,7 +1408,8 @@ impl ActivityDB {
                     status = excluded.status,
                     fee = excluded.fee,
                     message = excluded.message,
-                    preimage = excluded.preimage",
+                    preimage = excluded.preimage,
+                    cross_chain = COALESCE(excluded.cross_chain, lightning_activity.cross_chain)",
                 )
                 .map_err(|e| ActivityError::DataError {
                     error_details: format!("Failed to prepare lightning statement: {}", e),
@@ -1303,6 +1435,8 @@ impl ActivityDB {
                         error_details: format!("Failed to upsert activities: {}", e),
                     })?;
 
+                let cross_chain =
+                    Self::cross_chain_for_write(&tx, &wallet_id, &activity.id, activity)?;
                 stmt_ln
                     .execute((
                         &wallet_id,
@@ -1313,6 +1447,7 @@ impl ActivityDB {
                         activity.fee,
                         &activity.message,
                         &activity.preimage,
+                        Self::cross_chain_to_json(&cross_chain)?,
                     ))
                     .map_err(|e| ActivityError::InsertError {
                         error_details: format!("Failed to upsert lightning_activity: {}", e),
@@ -1482,7 +1617,8 @@ impl ActivityDB {
             l.message AS ln_message,
             l.preimage AS ln_preimage,
             a.contact AS contact,
-            a.wallet_id AS wallet_id
+            a.wallet_id AS wallet_id,
+            l.cross_chain AS ln_cross_chain
 
         FROM activities a
         INNER JOIN filtered_activities fa ON a.wallet_id = fa.wallet_id AND a.id = fa.id
@@ -1571,6 +1707,7 @@ impl ActivityDB {
                             message: row.get(24)?,
                             preimage: row.get(25)?,
                             contact: row.get(26)?,
+                            cross_chain: Self::parse_cross_chain(row, 28)?,
                         }))
                     }
                     _ => Err(rusqlite::Error::InvalidColumnType(
@@ -1691,7 +1828,7 @@ impl ActivityDB {
                     a.id, a.tx_type, l.status, l.value, l.fee,
                     l.invoice, l.message, a.timestamp,
                     l.preimage, a.created_at, a.updated_at, a.seen_at,
-                    a.contact, a.wallet_id
+                    a.contact, a.wallet_id, l.cross_chain
                 FROM activities a
                 JOIN lightning_activity l ON a.wallet_id = l.wallet_id AND a.id = l.id
                 WHERE a.wallet_id = ?1 AND a.id = ?2";
@@ -1727,6 +1864,7 @@ impl ActivityDB {
                             created_at: created_at.map(|t| t as u64),
                             updated_at: updated_at.map(|t| t as u64),
                             seen_at: seen_at.map(|t| t as u64),
+                            cross_chain: Self::parse_cross_chain(row, 14)?,
                         }))
                     })
                     .map_err(|e| ActivityError::RetrievalError {
@@ -1957,6 +2095,7 @@ impl ActivityDB {
             });
         }
 
+        let cross_chain = Self::cross_chain_for_write(&tx, &wallet_id, activity_id, activity)?;
         let lightning_sql = "
             UPDATE lightning_activity SET
                 invoice = ?1,
@@ -1964,7 +2103,8 @@ impl ActivityDB {
                 status = ?3,
                 fee = ?4,
                 message = ?5,
-                preimage = ?6
+                preimage = ?6,
+                cross_chain = COALESCE(?9, cross_chain)
             WHERE wallet_id = ?7 AND id = ?8";
 
         tx.execute(
@@ -1978,6 +2118,7 @@ impl ActivityDB {
                 &activity.preimage,
                 &wallet_id,
                 activity_id,
+                Self::cross_chain_to_json(&cross_chain)?,
             ),
         )
         .map_err(|e| ActivityError::DataError {

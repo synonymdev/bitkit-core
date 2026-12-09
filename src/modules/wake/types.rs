@@ -103,6 +103,8 @@ pub struct WakeRegistrationRequest {
     pub install_id: String,
     pub platform: WakePlatform,
     pub environment: WakeEnvironment,
+    /// APNs device token (lowercase hex), or on FCM the Firebase
+    /// Installation ID (or a registration token from older app versions).
     pub push_token: String,
     /// Compressed secp256k1 public key, 66 lowercase hex characters.
     pub encryption_public_key: String,

@@ -235,7 +235,10 @@ pub async fn route_paykit_payment(
         PaykitRoute::None { .. } => None,
         route => return Ok(route),
     };
-    let onchain = paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned();
+    // A swap delivers bitcoin on chain, so only a bitcoin amount takes one.
+    let onchain = (request.amount.asset == "btc")
+        .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
+        .flatten();
     let swap = match &onchain {
         Some(onchain) if !request.providers.is_empty() => {
             match best_swap_route(
@@ -288,10 +291,13 @@ async fn best_swap_route(
     if network == bitcoin::Network::Bitcoin {
         return Ok(None);
     }
-    let amount = request.amount_sat;
+    let amount = request.amount.atomic;
+    let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
     let destination = parse_address(&onchain.value, network)?.script_pubkey();
     let claim_fee_sat = claim_fee(&destination, request.fee_rate_sat_vb)?;
-    let lock_sat = amount + claim_fee_sat;
+    let lock_sat = amount
+        .checked_add(claim_fee_sat)
+        .ok_or_else(|| PubkySwapError::invalid("amount too large"))?;
 
     let secret = keys::identity_secret(mnemonic, bip39_passphrase)?;
     let identity = identity_pubky(&secret);
@@ -342,7 +348,7 @@ async fn best_swap_route(
         edges,
         &onchain.method_id,
         lock_sat,
-        request.lightning_spendable_sat,
+        lightning_spendable_sat,
         policy(network).max_fee_bps,
     );
     let asked = ranked.len() as u32;
@@ -353,7 +359,7 @@ async fn best_swap_route(
             continue;
         };
         match quote_edge(&client, &identity, offer, lock_sat, network).await {
-            Ok(signed) if signed.quote.total_sat <= request.lightning_spendable_sat => {
+            Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
                 if best
                     .as_ref()
                     .is_none_or(|(b, _)| signed.quote.total_sat < b.quote.total_sat)
@@ -1294,6 +1300,7 @@ pub async fn advance_swap(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::modules::paykit_route::PaykitAmount;
 
     const SEED: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -1547,10 +1554,9 @@ mod tests {
 
     fn request(service_legs: Vec<ServiceRouteLeg>) -> PaykitRouteRequest {
         PaykitRouteRequest {
-            amount_sat: 20_000,
+            amount: PaykitAmount::sats(20_000),
             contact_endpoints: vec![onchain_contact()],
-            lightning_spendable_sat: 0,
-            onchain_spendable_sat: 0,
+            balances: vec![],
             providers: vec![],
             fee_rate_sat_vb: 2,
             service_legs,
@@ -1568,8 +1574,8 @@ mod tests {
         let leg = ServiceRouteLeg {
             service: "spark".into(),
             endpoint: onchain_contact(),
-            delivered_sat: 20_000,
-            debit_sat: 20_300,
+            delivered: PaykitAmount::sats(20_000),
+            debit: PaykitAmount::sats(20_300),
             atomicity: "trusted".into(),
             valid_until_unix: 0,
         };
@@ -1588,8 +1594,8 @@ mod tests {
         let leg = ServiceRouteLeg {
             service: "spark".into(),
             endpoint: mainnet_contact.clone(),
-            delivered_sat: 20_000,
-            debit_sat: 20_300,
+            delivered: PaykitAmount::sats(20_000),
+            debit: PaykitAmount::sats(20_300),
             atomicity: "trusted".into(),
             valid_until_unix: 0,
         };
@@ -1599,6 +1605,24 @@ mod tests {
         let route =
             route_paykit_payment(request, bitcoin::Network::Bitcoin, MNEMONIC.into(), None).await;
         assert!(matches!(route, Ok(PaykitRoute::Service { leg: picked }) if picked == leg));
+    }
+
+    #[tokio::test]
+    async fn never_asks_swap_providers_for_a_usdt_amount() {
+        let mut request = request(vec![]);
+        request.amount = PaykitAmount {
+            asset: "usdt".into(),
+            decimals: 6,
+            atomic: 5_000_000,
+        };
+        request.providers = vec!["pubky-provider".into()];
+        let PaykitRoute::None { reason } = route(request).await else {
+            panic!("expected no route");
+        };
+        assert_eq!(
+            reason,
+            "No balance can reach an endpoint this contact accepts."
+        );
     }
 
     #[tokio::test]
@@ -1744,6 +1768,7 @@ mod live_tests {
     //! `PUBKY_SWAPS_PROVIDER=<z32>[,<contact z32>…] PUBKY_SWAPS_ELECTRUM=tcp://127.0.0.1:60001
     //! PUBKY_SWAPS_DESTINATION=<bcrt1…> cargo test --lib pubky_swaps::client::live_tests -- --ignored`
     use super::*;
+    use crate::modules::paykit_route::{PaykitAmount, PaykitBalance};
 
     const MNEMONIC: &str =
         "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
@@ -1765,13 +1790,15 @@ mod live_tests {
         assert!(edges.iter().any(|e| e.direction == "reverse"), "{edges:?}");
 
         let request = PaykitRouteRequest {
-            amount_sat: 20_000,
+            amount: PaykitAmount::sats(20_000),
             contact_endpoints: vec![PaykitEndpoint {
                 method_id: "btc-regtest-p2wpkh".into(),
                 value: destination.clone(),
             }],
-            lightning_spendable_sat: 500_000,
-            onchain_spendable_sat: 0,
+            balances: vec![PaykitBalance {
+                rail: "lightning".into(),
+                amount: PaykitAmount::sats(500_000),
+            }],
             providers: std::mem::take(&mut providers),
             fee_rate_sat_vb: 2,
             service_legs: vec![],

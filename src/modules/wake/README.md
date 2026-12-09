@@ -44,7 +44,11 @@ the device secret and the install id.
 Keep the encryption secret key and the device secret where the notification
 extension can read them (the shared keychain on iOS). Register again whenever
 the push token, the key or the topics change; a newer registration from the
-same install replaces the older one.
+same install replaces the older one. On Android the push token is the Firebase
+Installation ID that `FirebaseMessagingService.onRegistered` delivers after
+`FirebaseMessaging.register()`, which needs
+`firebase_messaging_installation_id_enabled` set to `true` in the app's
+`AndroidManifest.xml`; FCM registration tokens are still accepted.
 
 ```swift
 import BitkitCore
@@ -68,7 +72,7 @@ func registerForWakes(node: Node, installId: String, pubkySecretHex: String, pub
         encryptionPublicKey: keys.publicKeyHex,
         secretSha256: secret.sha256Hex,
         identities: ["ln:\(nodeId)", "pk:\(pubkyZ32)"],
-        topics: ["blocktank.*"],
+        topics: ["paykit.*", "swap.*"],
         timestamp: nil
     )
     let proofs = [
@@ -115,7 +119,8 @@ Acknowledging `.handled` cancels the fallback alert. `.noHandler` and
 ## Grants and peer wakes
 
 A peer can wake this device only with a grant the device issued. Grants cover
-peer topics only (`paykit.sync` today; `wakeListTopics` marks them `peer`),
+peer topics only (`paykit.sync` and `swap.claimable` today; `wakeListTopics`
+marks them `peer`),
 for an identity the device registered. The gateway's anti-spam document
 explains the quotas, the per-recipient cap and why a peer wake carries no
 content.
@@ -175,7 +180,10 @@ Error messages never contain keys, secrets or decrypted plaintext.
 
 `test_vectors/*.json` are copied byte for byte from `crates/wake-proto/vectors`
 of the wake repository at commit
-`782f66510c505b0331e6299e96c1233d3c263484`. The tests assert them exactly:
+`782f66510c505b0331e6299e96c1233d3c263484`, except that `pushes.json` also
+carries the `fcm_v1_fid` and `fcm_fallback_fid` cases (and the description's
+last sentence) from commit `fa5a4b14afa2a5757f24d3ba3f280038702b488c`
+(synonymdev/wake#19). The tests assert them exactly:
 the v0 server and client envelopes with their shared points and keys, the v1
 envelope, the registration preimage with both proofs, the legacy signature
 (used to check the test signer), and every push shape in `pushes.json`.
