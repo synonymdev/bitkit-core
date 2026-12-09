@@ -2317,6 +2317,23 @@ pub async fn pubky_session_put(
     })
 }
 
+/// Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
+/// session, `/priv/` paths included. `None` only for a missing file; a refusal
+/// is an error.
+#[uniffi::export]
+pub async fn pubky_session_get(
+    session_secret: String,
+    path: String,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    read_pubky(crate::modules::pubky::pubky_session_get(
+        session_secret,
+        path,
+        max_bytes,
+    ))
+    .await
+}
+
 #[uniffi::export]
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
     let rt = ensure_runtime();

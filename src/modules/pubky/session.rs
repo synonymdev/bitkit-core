@@ -4,8 +4,9 @@
 use pubky::{PubkySession, PublicKey};
 
 use super::client::{get_pubky, with_session};
-use super::errors::PubkyError;
+use super::errors::{is_not_found, PubkyError};
 use super::keys::keypair_from_hex;
+use super::resolve::{read_response, MAX_PUBKY_FILE_BYTES};
 
 pub(super) fn export_cookie_secret(session: &PubkySession) -> Result<String, PubkyError> {
     session
@@ -75,6 +76,32 @@ pub async fn pubky_session_put(
             .await
             .map(|_| ())
             .map_err(|e| session_error(e, |reason| PubkyError::WriteFailed { reason }))
+    })
+    .await
+}
+
+/// Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
+/// session, so `/priv/` paths can be read too.
+///
+/// Returns `None` only when the homeserver answers that the file is missing; a
+/// refused session or path is an error. Accepts cookie and grant session
+/// secrets.
+pub async fn pubky_session_get(
+    session_secret: String,
+    path: String,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    const CONTEXT: &str = "read Pubky file";
+    let max_bytes = max_bytes.min(MAX_PUBKY_FILE_BYTES) as usize;
+    let path = &path;
+    with_session(&session_secret, |session| async move {
+        match session.storage().get(path.as_str()).await {
+            Ok(response) => read_response(response, max_bytes, CONTEXT).await,
+            Err(e) if is_not_found(&e) => Ok(None),
+            Err(e) => Err(session_error(e, |reason| PubkyError::FetchFailed {
+                reason: format!("{CONTEXT}: {reason}"),
+            })),
+        }
     })
     .await
 }
