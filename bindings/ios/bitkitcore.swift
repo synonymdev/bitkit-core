@@ -33032,10 +33032,10 @@ public func addTags(walletId: String, activityId: String, tags: [String])throws 
 }
 }
 /**
- * Approve a Pubky auth URL with the identity's key: an AuthToken for a cookie
- * request, a grant for a grant sign-in or signup request. Runs none of the
- * checks of `pubky_approve_grant_auth`, so show the user what
- * `parse_pubky_auth_url` reads from the URL first.
+ * Approve a Pubky cookie auth URL with the identity's key and post its
+ * AuthToken to the relay. A grant URL is refused with `InvalidInput`: approve
+ * it with `pubky_approve_grant_auth`, which checks its client id and
+ * capabilities.
  */
 public func approvePubkyAuth(authUrl: String, secretKeyHex: String)async throws   {
     return
@@ -36380,7 +36380,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_add_tags() != 61276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 42086) {
+    if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 18749) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_blocktank_remove_all_cjit_entries() != 40127) {
