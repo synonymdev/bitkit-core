@@ -238,21 +238,22 @@ async fn grant_auth_url_carries_client_id_and_canonical_caps() {
 
 #[tokio::test]
 async fn the_cookie_approval_refuses_a_grant_request() {
-    let caps = pubky::Capabilities::try_from("/pub/example.app/:rw").unwrap();
-    let flow = pubky::PubkyGrantAuthFlow::builder(
-        &caps,
-        pubky::AuthFlowKind::signin(),
-        pubky::ClientId::new("example.app").unwrap(),
-    )
-    .start()
-    .unwrap();
-    let secret = pubky::Keypair::random().secret().to_vec();
-    let result =
-        crate::approve_pubky_auth(flow.authorization_url().to_string(), hex::encode(secret)).await;
-    assert!(
-        matches!(result, Err(PubkyError::InvalidInput { .. })),
-        "{result:?}"
+    let key = "kng3psdw3pmrofbt4ggxszqm1m79mabuh6gm3o363g1ersqyruoo";
+    let params = format!(
+        "caps=%2Fpub%2Fexample.app%2F%3Arw&relay=https%3A%2F%2Fhttprelay.pubky.app%2Finbox\
+         &cid=example.app&cpk={key}&secret=aNjvx7TVwk6OCKpZHGpuaaKbHsjM5GsV7Uqg84jKjbc"
     );
+    let secret = hex::encode(pubky::Keypair::random().secret());
+    for url in [
+        format!("pubkyauth://signin_grant?{params}"),
+        format!("pubkyauth://signup_grant?{params}&hs={key}"),
+    ] {
+        let result = crate::approve_pubky_auth(url.clone(), secret.clone()).await;
+        assert!(
+            matches!(result, Err(PubkyError::InvalidInput { .. })),
+            "{url}: {result:?}"
+        );
+    }
 }
 
 /// Tests that start grant requests share the process-wide Pubky client, whose
