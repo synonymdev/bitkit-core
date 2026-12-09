@@ -1,11 +1,11 @@
 use rusqlite::Connection;
-use rust_blocktank_client::BlocktankClient;
 use tokio::sync::Mutex;
 
 pub struct BlocktankDB {
     pub(crate) conn: Mutex<Connection>,
-    pub(crate) client: BlocktankClient,
-    pub(crate) blocktank_url: String,
+    /// Base URL of the fee service, ending in a slash.
+    pub(crate) base_url: reqwest::Url,
+    pub(crate) http: reqwest::Client,
 }
 
 pub const CREATE_ENUM_TABLES: &[&str] = &[
@@ -53,9 +53,9 @@ pub const CREATE_ORDERS_TABLE: &str = "
 pub const CREATE_INFO_TABLE: &str = "
     CREATE TABLE IF NOT EXISTS info (
         version INTEGER PRIMARY KEY,
-        nodes TEXT NOT NULL,  -- JSON array of ILspNode
-        options TEXT NOT NULL,  -- JSON of IBtInfoOptions
-        versions TEXT NOT NULL,  -- JSON of IBtInfoVersions
+        nodes TEXT NOT NULL,  -- unused: Blocktank's LSP nodes, kept for older rows
+        options TEXT NOT NULL,  -- unused: Blocktank's order options, kept for older rows
+        versions TEXT NOT NULL,  -- unused: Blocktank's versions, kept for older rows
         onchain TEXT NOT NULL,  -- JSON of IBtInfoOnchain
         updated_at TEXT,
         is_current BOOLEAN NOT NULL DEFAULT 1
