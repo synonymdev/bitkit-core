@@ -33031,6 +33031,12 @@ public func addTags(walletId: String, activityId: String, tags: [String])throws 
     )
 }
 }
+/**
+ * Approve a Pubky auth URL with the identity's key: an AuthToken for a cookie
+ * request, a grant for a grant sign-in or signup request. Runs none of the
+ * checks of `pubky_approve_grant_auth`, so show the user what
+ * `parse_pubky_auth_url` reads from the URL first.
+ */
 public func approvePubkyAuth(authUrl: String, secretKeyHex: String)async throws   {
     return
         try  await uniffiRustCallAsync(
@@ -34677,8 +34683,9 @@ public func pubkyAwaitGrantAuth(requestId: String, timeoutSecs: UInt64)async thr
         )
 }
 /**
- * Drop a started grant auth request. Returns whether the request was still
- * known: waiting, or keeping its result for later awaits.
+ * Drop a started grant auth request, once it stopped reading its relay inbox.
+ * Returns whether the request was still known: waiting, or keeping its result
+ * for later awaits.
  */
 public func pubkyCancelGrantAuth(requestId: String)async  -> Bool  {
     return
@@ -36373,7 +36380,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_add_tags() != 61276) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 22222) {
+    if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 42086) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_blocktank_remove_all_cjit_entries() != 40127) {
@@ -36763,7 +36770,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_await_grant_auth() != 55313) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth() != 28288) {
+    if (uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth() != 26076) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_configure_client() != 31574) {
