@@ -635,6 +635,23 @@ fn a_refused_proof_logout_is_retryable_only_for_passing_failures() {
     }
 }
 
+#[test]
+fn a_sign_out_counts_an_ended_grant_only_from_its_whole_answer() {
+    use super::grant::names_an_ended_grant;
+    let message = super::grant::INACTIVE_GRANT_MESSAGES[0];
+    assert!(names_an_ended_grant(message.as_bytes(), true));
+    assert!(names_an_ended_grant(
+        format!(" {message}\n").as_bytes(),
+        true
+    ));
+    // Cut off before the end of the answer.
+    assert!(!names_an_ended_grant(message.as_bytes(), false));
+    // Past the limit, even when it trims to the message.
+    let long = format!("{message}{}", " ".repeat(300));
+    assert!(!names_an_ended_grant(long.as_bytes(), true));
+    assert!(!names_an_ended_grant(b"Unauthorized", true));
+}
+
 #[tokio::test]
 async fn a_cancelled_session_call_leaves_no_slot() {
     // Configuring the client clears every slot.

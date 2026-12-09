@@ -270,14 +270,19 @@ async fn proof_logout(
                 }
             }
         }
-        if complete
-            && body.len() <= 256
-            && INACTIVE_GRANT_MESSAGES.contains(&String::from_utf8_lossy(&body).trim())
-        {
+        if names_an_ended_grant(&body, complete) {
             return Ok(());
         }
     }
     Err(proof_logout_failure(status.as_u16(), CONTEXT))
+}
+
+/// Whether a 401 sign-out answer says the grant already ended: its whole body,
+/// read to the end within 256 bytes, is one of the homeserver's messages.
+pub(super) fn names_an_ended_grant(body: &[u8], complete: bool) -> bool {
+    complete
+        && body.len() <= 256
+        && INACTIVE_GRANT_MESSAGES.contains(&String::from_utf8_lossy(body).trim())
 }
 
 /// The error for a proof logout the homeserver refused with `status`: a
@@ -863,7 +868,7 @@ fn validate_local_key(session: &PubkySession, secret_key_hex: &str) -> Result<()
 }
 
 /// pubky-homeserver 0.16.2's answers for a grant it already ended.
-const INACTIVE_GRANT_MESSAGES: [&str; 3] = [
+pub(super) const INACTIVE_GRANT_MESSAGES: [&str; 3] = [
     "Grant has been revoked",
     "Grant has expired",
     "Invalid grant: grant has expired",
