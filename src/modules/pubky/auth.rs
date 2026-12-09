@@ -162,9 +162,12 @@ pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyE
     }
 }
 
-/// Approve a Pubky auth request by signing an AuthToken and posting it to the relay.
+/// Approve a Pubky auth request with the identity's key and post it to the relay:
+/// an AuthToken for a cookie request, or a grant for a grant sign-in or signup
+/// request, for its client key, client id and capabilities.
 ///
-/// This runs none of the checks of [`super::pubky_approve_grant_auth`].
+/// This runs none of the checks of [`super::pubky_approve_grant_auth`]: show
+/// the user what [`parse_pubky_auth_url`] reads from the URL first.
 pub async fn approve_pubky_auth(
     auth_url: String,
     secret_key_hex: String,
