@@ -99,7 +99,9 @@ drives each restored and known swap.
 than 6 blocks away, then reports `ClaimBroadcast` once a server took the claim, until it confirms,
 and `Claimed` after. Each call checks the HTLC's history: a claim that dropped out of the mempool is
 broadcast again, and a spend without the preimage in its witness (the provider's refund) or a
-lockup that never came before the timeout ends in `Failed`. The claim's fee is
+lockup that never came before the timeout ends in `Failed`. Each status carries the hold
+invoice's `payment_hash_hex`, also for a restored swap, which keeps no invoice: once the node
+shows that payment failed, the app stops advancing the swap. The claim's fee is
 fixed when the route is quoted and is never bumped, so swap routes are refused on mainnet.
 
 ## Wakes
