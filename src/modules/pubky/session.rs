@@ -97,13 +97,7 @@ pub async fn pubky_session_get(
     plain_session_path(&path)?;
     let path = &path;
     with_session(&session_secret, |session| async move {
-        // Renew the grant's bearer first, so a 404 below is the file's own.
-        if let Some(grant) = session.as_grant() {
-            grant
-                .refresh_if_needed()
-                .await
-                .map_err(grant_refresh_error)?;
-        }
+        renew_grant(&session).await?;
         match session.storage().get(path.as_str()).await {
             Ok(response) => read_response(response, max_bytes, CONTEXT).await,
             Err(e) if is_not_found(&e) => Ok(None),
@@ -125,16 +119,19 @@ pub(super) fn plain_session_path(path: &str) -> Result<(), PubkyError> {
     Ok(())
 }
 
-/// A failed grant renewal: a rejection or an unknown user (404) as a refused
-/// session, a failure worth retrying as [`PubkyError::Transport`].
-pub(super) fn grant_refresh_error(err: pubky::Error) -> PubkyError {
-    const CONTEXT: &str = "renew Pubky grant session";
-    let describe = || super::errors::describe(CONTEXT, &err);
-    match super::errors::server_status(&err) {
-        Some(401 | 403 | 404) => PubkyError::identity(describe()),
-        _ if super::errors::is_retryable(&err) => PubkyError::transport(describe()),
-        _ => PubkyError::FetchFailed { reason: describe() },
+/// Renew a grant session's bearer when it is due, so a 404 from the read
+/// that follows is the file's own and not the renewal's (an unknown user).
+pub(super) async fn renew_grant(session: &PubkySession) -> Result<(), PubkyError> {
+    match session.as_grant() {
+        Some(grant) => grant.refresh_if_needed().await.map_err(grant_refresh_error),
+        None => Ok(()),
     }
+}
+
+/// A failed grant renewal: [`PubkyError::Transport`] when retrying may help,
+/// else a refused session, a 404 included.
+pub(super) fn grant_refresh_error(err: pubky::Error) -> PubkyError {
+    super::errors::retryable_or_identity("renew Pubky grant session", err)
 }
 
 /// Delete a resource at path on the user's homeserver.
