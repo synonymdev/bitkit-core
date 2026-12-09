@@ -40,18 +40,12 @@ fn endpoint(method_id: &str, value: &str) -> Option<Endpoint> {
 }
 
 /// `sat` satoshis as a `btc` amount, for the solver's spends.
-pub(crate) fn sats(sat: u64) -> PaymentAmount {
-    PaymentAmount {
+pub(crate) fn sats(sat: u64) -> Option<PaymentAmount> {
+    Some(PaymentAmount {
         // 10^10 units of 10^-18 BTC per satoshi; `u64::MAX` sats times that fits a `u128`.
         value: Decimal::from_scaled(u128::from(sat) * 10_000_000_000),
-        asset: btc(),
-    }
-}
-
-fn btc() -> Asset {
-    // A constant spelling that `Asset::new` accepts.
-    #[allow(clippy::expect_used)]
-    Asset::new("btc").expect("btc is a valid asset")
+        asset: Asset::new("btc").ok()?,
+    })
 }
 
 /// Whether the solver would pay `endpoint` on chain on `network`.
