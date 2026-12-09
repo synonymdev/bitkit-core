@@ -5518,20 +5518,15 @@ public func FfiConverterTypeIBtChannelClose_lower(_ value: IBtChannelClose) -> R
 }
 
 
+/**
+ * What Bitkit reads from the fee service's `/info`: only the on-chain fee rates.
+ */
 public struct IBtInfo {
-    public var version: UInt32
-    public var nodes: [ILspNode]
-    public var options: IBtInfoOptions
-    public var versions: IBtInfoVersions
     public var onchain: IBtInfoOnchain
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(version: UInt32, nodes: [ILspNode], options: IBtInfoOptions, versions: IBtInfoVersions, onchain: IBtInfoOnchain) {
-        self.version = version
-        self.nodes = nodes
-        self.options = options
-        self.versions = versions
+    public init(onchain: IBtInfoOnchain) {
         self.onchain = onchain
     }
 }
@@ -5543,18 +5538,6 @@ extension IBtInfo: Sendable {}
 
 extension IBtInfo: Equatable, Hashable {
     public static func ==(lhs: IBtInfo, rhs: IBtInfo) -> Bool {
-        if lhs.version != rhs.version {
-            return false
-        }
-        if lhs.nodes != rhs.nodes {
-            return false
-        }
-        if lhs.options != rhs.options {
-            return false
-        }
-        if lhs.versions != rhs.versions {
-            return false
-        }
         if lhs.onchain != rhs.onchain {
             return false
         }
@@ -5562,10 +5545,6 @@ extension IBtInfo: Equatable, Hashable {
     }
 
     public func hash(into hasher: inout Hasher) {
-        hasher.combine(version)
-        hasher.combine(nodes)
-        hasher.combine(options)
-        hasher.combine(versions)
         hasher.combine(onchain)
     }
 }
@@ -5581,19 +5560,11 @@ public struct FfiConverterTypeIBtInfo: FfiConverterRustBuffer {
     public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfo {
         return
             try IBtInfo(
-                version: FfiConverterUInt32.read(from: &buf), 
-                nodes: FfiConverterSequenceTypeILspNode.read(from: &buf), 
-                options: FfiConverterTypeIBtInfoOptions.read(from: &buf), 
-                versions: FfiConverterTypeIBtInfoVersions.read(from: &buf), 
                 onchain: FfiConverterTypeIBtInfoOnchain.read(from: &buf)
         )
     }
 
     public static func write(_ value: IBtInfo, into buf: inout [UInt8]) {
-        FfiConverterUInt32.write(value.version, into: &buf)
-        FfiConverterSequenceTypeILspNode.write(value.nodes, into: &buf)
-        FfiConverterTypeIBtInfoOptions.write(value.options, into: &buf)
-        FfiConverterTypeIBtInfoVersions.write(value.versions, into: &buf)
         FfiConverterTypeIBtInfoOnchain.write(value.onchain, into: &buf)
     }
 }
@@ -5683,206 +5654,6 @@ public func FfiConverterTypeIBtInfoOnchain_lift(_ buf: RustBuffer) throws -> IBt
 #endif
 public func FfiConverterTypeIBtInfoOnchain_lower(_ value: IBtInfoOnchain) -> RustBuffer {
     return FfiConverterTypeIBtInfoOnchain.lower(value)
-}
-
-
-public struct IBtInfoOptions {
-    public var minChannelSizeSat: UInt64
-    public var maxChannelSizeSat: UInt64
-    public var minExpiryWeeks: UInt32
-    public var maxExpiryWeeks: UInt32
-    public var minPaymentConfirmations: UInt32
-    public var minHighRiskPaymentConfirmations: UInt32
-    public var max0ConfClientBalanceSat: UInt64
-    public var maxClientBalanceSat: UInt64
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(minChannelSizeSat: UInt64, maxChannelSizeSat: UInt64, minExpiryWeeks: UInt32, maxExpiryWeeks: UInt32, minPaymentConfirmations: UInt32, minHighRiskPaymentConfirmations: UInt32, max0ConfClientBalanceSat: UInt64, maxClientBalanceSat: UInt64) {
-        self.minChannelSizeSat = minChannelSizeSat
-        self.maxChannelSizeSat = maxChannelSizeSat
-        self.minExpiryWeeks = minExpiryWeeks
-        self.maxExpiryWeeks = maxExpiryWeeks
-        self.minPaymentConfirmations = minPaymentConfirmations
-        self.minHighRiskPaymentConfirmations = minHighRiskPaymentConfirmations
-        self.max0ConfClientBalanceSat = max0ConfClientBalanceSat
-        self.maxClientBalanceSat = maxClientBalanceSat
-    }
-}
-
-#if compiler(>=6)
-extension IBtInfoOptions: Sendable {}
-#endif
-
-
-extension IBtInfoOptions: Equatable, Hashable {
-    public static func ==(lhs: IBtInfoOptions, rhs: IBtInfoOptions) -> Bool {
-        if lhs.minChannelSizeSat != rhs.minChannelSizeSat {
-            return false
-        }
-        if lhs.maxChannelSizeSat != rhs.maxChannelSizeSat {
-            return false
-        }
-        if lhs.minExpiryWeeks != rhs.minExpiryWeeks {
-            return false
-        }
-        if lhs.maxExpiryWeeks != rhs.maxExpiryWeeks {
-            return false
-        }
-        if lhs.minPaymentConfirmations != rhs.minPaymentConfirmations {
-            return false
-        }
-        if lhs.minHighRiskPaymentConfirmations != rhs.minHighRiskPaymentConfirmations {
-            return false
-        }
-        if lhs.max0ConfClientBalanceSat != rhs.max0ConfClientBalanceSat {
-            return false
-        }
-        if lhs.maxClientBalanceSat != rhs.maxClientBalanceSat {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(minChannelSizeSat)
-        hasher.combine(maxChannelSizeSat)
-        hasher.combine(minExpiryWeeks)
-        hasher.combine(maxExpiryWeeks)
-        hasher.combine(minPaymentConfirmations)
-        hasher.combine(minHighRiskPaymentConfirmations)
-        hasher.combine(max0ConfClientBalanceSat)
-        hasher.combine(maxClientBalanceSat)
-    }
-}
-
-extension IBtInfoOptions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtInfoOptions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfoOptions {
-        return
-            try IBtInfoOptions(
-                minChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                maxChannelSizeSat: FfiConverterUInt64.read(from: &buf), 
-                minExpiryWeeks: FfiConverterUInt32.read(from: &buf), 
-                maxExpiryWeeks: FfiConverterUInt32.read(from: &buf), 
-                minPaymentConfirmations: FfiConverterUInt32.read(from: &buf), 
-                minHighRiskPaymentConfirmations: FfiConverterUInt32.read(from: &buf), 
-                max0ConfClientBalanceSat: FfiConverterUInt64.read(from: &buf), 
-                maxClientBalanceSat: FfiConverterUInt64.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtInfoOptions, into buf: inout [UInt8]) {
-        FfiConverterUInt64.write(value.minChannelSizeSat, into: &buf)
-        FfiConverterUInt64.write(value.maxChannelSizeSat, into: &buf)
-        FfiConverterUInt32.write(value.minExpiryWeeks, into: &buf)
-        FfiConverterUInt32.write(value.maxExpiryWeeks, into: &buf)
-        FfiConverterUInt32.write(value.minPaymentConfirmations, into: &buf)
-        FfiConverterUInt32.write(value.minHighRiskPaymentConfirmations, into: &buf)
-        FfiConverterUInt64.write(value.max0ConfClientBalanceSat, into: &buf)
-        FfiConverterUInt64.write(value.maxClientBalanceSat, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoOptions_lift(_ buf: RustBuffer) throws -> IBtInfoOptions {
-    return try FfiConverterTypeIBtInfoOptions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoOptions_lower(_ value: IBtInfoOptions) -> RustBuffer {
-    return FfiConverterTypeIBtInfoOptions.lower(value)
-}
-
-
-public struct IBtInfoVersions {
-    public var http: String
-    public var btc: String
-    public var ln2: String
-
-    // Default memberwise initializers are never public by default, so we
-    // declare one manually.
-    public init(http: String, btc: String, ln2: String) {
-        self.http = http
-        self.btc = btc
-        self.ln2 = ln2
-    }
-}
-
-#if compiler(>=6)
-extension IBtInfoVersions: Sendable {}
-#endif
-
-
-extension IBtInfoVersions: Equatable, Hashable {
-    public static func ==(lhs: IBtInfoVersions, rhs: IBtInfoVersions) -> Bool {
-        if lhs.http != rhs.http {
-            return false
-        }
-        if lhs.btc != rhs.btc {
-            return false
-        }
-        if lhs.ln2 != rhs.ln2 {
-            return false
-        }
-        return true
-    }
-
-    public func hash(into hasher: inout Hasher) {
-        hasher.combine(http)
-        hasher.combine(btc)
-        hasher.combine(ln2)
-    }
-}
-
-extension IBtInfoVersions: Codable {}
-
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public struct FfiConverterTypeIBtInfoVersions: FfiConverterRustBuffer {
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> IBtInfoVersions {
-        return
-            try IBtInfoVersions(
-                http: FfiConverterString.read(from: &buf), 
-                btc: FfiConverterString.read(from: &buf), 
-                ln2: FfiConverterString.read(from: &buf)
-        )
-    }
-
-    public static func write(_ value: IBtInfoVersions, into buf: inout [UInt8]) {
-        FfiConverterString.write(value.http, into: &buf)
-        FfiConverterString.write(value.btc, into: &buf)
-        FfiConverterString.write(value.ln2, into: &buf)
-    }
-}
-
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoVersions_lift(_ buf: RustBuffer) throws -> IBtInfoVersions {
-    return try FfiConverterTypeIBtInfoVersions.lift(buf)
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-public func FfiConverterTypeIBtInfoVersions_lower(_ value: IBtInfoVersions) -> RustBuffer {
-    return FfiConverterTypeIBtInfoVersions.lower(value)
 }
 
 
@@ -28792,31 +28563,6 @@ fileprivate struct FfiConverterSequenceTypeICJitEntry: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeICJitEntry.read(from: &buf))
-        }
-        return seq
-    }
-}
-
-#if swift(>=5.8)
-@_documentation(visibility: private)
-#endif
-fileprivate struct FfiConverterSequenceTypeILspNode: FfiConverterRustBuffer {
-    typealias SwiftType = [ILspNode]
-
-    public static func write(_ value: [ILspNode], into buf: inout [UInt8]) {
-        let len = Int32(value.count)
-        writeInt(&buf, len)
-        for item in value {
-            FfiConverterTypeILspNode.write(item, into: &buf)
-        }
-    }
-
-    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [ILspNode] {
-        let len: Int32 = try readInt(&buf)
-        var seq = [ILspNode]()
-        seq.reserveCapacity(Int(len))
-        for _ in 0 ..< len {
-            seq.append(try FfiConverterTypeILspNode.read(from: &buf))
         }
         return seq
     }

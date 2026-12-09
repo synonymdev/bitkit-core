@@ -251,7 +251,7 @@
         ```rust
         async fn update_blocktank_url(new_url: String) -> Result<(), BlocktankError>
         ```
-    - [get_info](src/modules/blocktank/README.md): Get service information, fetched again when `refresh` is true
+    - [get_info](src/modules/blocktank/README.md): Get the on-chain fee rates, fetched again when `refresh` is true
         ```rust
         async fn get_info(refresh: Option<bool>) -> Result<Option<IBtInfo>, BlocktankError>
         ```

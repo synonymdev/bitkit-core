@@ -1139,12 +1139,14 @@ pub async fn get_info(refresh: Option<bool>) -> Result<Option<IBtInfo>, Blocktan
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
 
-        if refresh.unwrap_or(false) {
-            Ok(Some(db.fetch_and_store_info().await?.into()))
+        let onchain = if refresh.unwrap_or(false) {
+            Some(db.fetch_and_store_info().await?)
         } else {
-            let info = db.get_info().await?;
-            Ok(info.map(|info| info.into()))
-        }
+            db.get_info().await?
+        };
+        Ok(onchain.map(|onchain| IBtInfo {
+            onchain: onchain.into(),
+        }))
     })
     .await
     .unwrap_or_else(|e| {
@@ -1353,8 +1355,8 @@ pub async fn upsert_info(info: IBtInfo) -> Result<(), BlocktankError> {
             .ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        let external_info: rust_blocktank_client::IBtInfo = info.into();
-        db.upsert_info(&external_info).await
+        let onchain: rust_blocktank_client::IBtInfoOnchain = info.onchain.into();
+        db.upsert_info(&onchain).await
     })
     .await
     .unwrap_or_else(|e| {
