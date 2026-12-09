@@ -146,10 +146,14 @@ mod tests {
         assert_eq!(stored.network, BitcoinNetworkEnum::Testnet);
         assert_eq!(stored.fee_rates.mid, 5);
 
-        // Saving new fee rates replaces it as the current row.
+        // Saving new fee rates replaces it as the current row, and saving again replaces them.
         db.upsert_info(&create_test_info()).await.unwrap();
+        let mut newer = create_test_info();
+        newer.fee_rates.fast = 30;
+        db.upsert_info(&newer).await.unwrap();
         let current = db.get_info().await.unwrap().unwrap();
         assert_eq!(current.network, BitcoinNetworkEnum::Mainnet);
+        assert_eq!(current.fee_rates.fast, 30);
         let conn = db.conn.lock().await;
         let current_rows: u32 = conn
             .query_row(
