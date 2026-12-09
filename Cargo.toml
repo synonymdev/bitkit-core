@@ -47,6 +47,7 @@ ur = "0.5.2"
 log = "0.4"
 # Pinned to the version Paykit v0.1 ran: it reads the grant sessions v0.1 stored.
 pubky = "=0.16.2"
+pubky-common = "=0.16.2"
 # Only for the response type pubky 0.16 returns.
 reqwest13 = { package = "reqwest", version = "0.13", default-features = false }
 blake3 = "1"
