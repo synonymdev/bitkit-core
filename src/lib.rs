@@ -65,8 +65,8 @@ use crate::modules::trezor::{
     TrezorSignedTx, TrezorVerifyMessageParams,
 };
 pub use crate::modules::ur::{
-    passport_parse_account_export, ur_encode_crypto_psbt, PassportAccount, PassportAccountExport,
-    UrDecoder, UrDecoderStatus, UrError, UrPayload,
+    jade_parse_account_export, passport_parse_account_export, ur_encode_crypto_psbt,
+    PassportAccount, PassportAccountExport, UrDecoder, UrDecoderStatus, UrError, UrPayload,
 };
 use crate::modules::wake::{
     WakeAckOutcome, WakeDevice, WakeDeviceSecret, WakeEnvelope, WakeEnvironment, WakeError,
@@ -2662,6 +2662,26 @@ pub async fn jade_sign_psbt(network: JadeNetwork, psbt: String) -> Result<String
                 error_details: format!("Runtime error: {}", e),
             })
         })
+}
+
+/// Answer the PIN request a locked Jade shows in QR mode.
+///
+/// `request` is the CBOR of the decoded `ur:jade-pin` QR (a `UrPayload::Cbor`
+/// from `UrDecoder`). Calls Blockstream's PIN server on the Jade's behalf and
+/// returns the reply as one cycle of `ur:jade-pin` frames to loop as an
+/// animated QR for the Jade to scan. Needs no connection to the device.
+#[uniffi::export]
+pub async fn jade_qr_pin_reply(request: Vec<u8>) -> Result<Vec<String>, JadeError> {
+    let rt = ensure_runtime();
+    rt.spawn(async move {
+        crate::modules::jade::qr_pin_reply(&request, &jade_client_rs::ReqwestPinServer).await
+    })
+    .await
+    .unwrap_or_else(|e| {
+        Err(JadeError::IoError {
+            error_details: format!("Runtime error: {}", e),
+        })
+    })
 }
 
 /// Map a generic account type onto Jade's descriptor variant.
