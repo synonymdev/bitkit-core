@@ -578,6 +578,27 @@ fn offline_grant_secret(exp: u64) -> String {
     )
 }
 
+#[test]
+fn an_expired_grant_signs_out_with_a_proof_for_its_homeserver() {
+    use super::grant::proof_logout_body;
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let secret = offline_grant_secret(2);
+    let grant_jws = secret.split(':').nth(3).unwrap();
+    let grant = pubky::GrantClaims::decode(grant_jws).unwrap();
+    let homeserver = pubky::Keypair::random().public_key();
+    let (owner, body) = proof_logout_body(&secret, &homeserver).unwrap();
+    assert_eq!(owner, grant.iss);
+    assert_eq!(body["grant"], grant_jws);
+    let pop = body["pop"].as_str().unwrap();
+    let payload = URL_SAFE_NO_PAD
+        .decode(pop.split('.').nth(1).unwrap())
+        .unwrap();
+    let claims: pubky::PopProofClaims = serde_json::from_slice(&payload).unwrap();
+    assert_eq!(claims.aud, homeserver);
+    assert_eq!(claims.gid, grant.jti);
+    assert!(proof_logout_body("pubky-grant-credential-v1:x", &homeserver).is_err());
+}
+
 #[tokio::test]
 async fn an_ended_grant_request_keeps_a_session_a_call_is_using() {
     // Configuring the client clears every slot.

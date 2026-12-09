@@ -231,9 +231,60 @@ async fn proof_logout(
     homeserver: &PublicKey,
     session_secret: &str,
 ) -> Result<(), PubkyError> {
-    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
     const CONTEXT: &str = "revoke expired Pubky grant";
-    let invalid = || PubkyError::identity(format!("{CONTEXT}: invalid stored grant"));
+    let (owner, body) = proof_logout_body(session_secret, homeserver)?;
+    let url = url::Url::parse(&format!("https://{}/auth/grant/session", homeserver.z32()))
+        .map_err(|e| PubkyError::identity(format!("{CONTEXT}: {e}")))?;
+    let (http, request) = client
+        .request_async(pubky::Method::DELETE, url)
+        .await
+        .map_err(|e| retryable_or_identity(CONTEXT, e))?
+        .json(&body)
+        .build_split();
+    let mut request =
+        request.map_err(|e| PubkyError::identity(format!("{CONTEXT}: {}", e.without_url())))?;
+    // pubky's ICANN route already names the homeserver here; the grant's
+    // owner replaces it, as pubky's own sign-out sends.
+    let owner = reqwest13::header::HeaderValue::from_str(&owner.z32())
+        .map_err(|e| PubkyError::identity(format!("{CONTEXT}: {e}")))?;
+    request.headers_mut().insert("pubky-host", owner);
+    let transport =
+        |e: reqwest13::Error| PubkyError::transport(format!("{CONTEXT}: {}", e.without_url()));
+    let mut response = http.execute(request).await.map_err(transport)?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(());
+    }
+    // A grant the homeserver already ended counts as signed out. Only these
+    // known bodies are matched; the homeserver's text stays out of the error.
+    if status.as_u16() == 401 {
+        let mut body = Vec::new();
+        while body.len() <= 256 {
+            match response.chunk().await.map_err(transport)? {
+                Some(chunk) => body.extend_from_slice(&chunk),
+                None => break,
+            }
+        }
+        if INACTIVE_GRANT_MESSAGES.contains(&String::from_utf8_lossy(&body).trim()) {
+            return Ok(());
+        }
+    }
+    let error = format!("{CONTEXT}: HTTP {status}");
+    Err(match status.as_u16() {
+        408 | 429 | 500..=599 => PubkyError::transport(error),
+        _ => PubkyError::identity(error),
+    })
+}
+
+/// The grant's owner and the proof logout body for the grant in
+/// `session_secret`: the grant and a proof of possession of its client key
+/// for `homeserver`.
+pub(super) fn proof_logout_body(
+    session_secret: &str,
+    homeserver: &PublicKey,
+) -> Result<(PublicKey, serde_json::Value), PubkyError> {
+    use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+    let invalid = || PubkyError::identity("revoke expired Pubky grant: invalid stored grant");
     // `<version>:<homeserver>:<client secret>:<grant>[:<approval>]`
     let mut parts = session_secret.split(':').skip(2);
     let (Some(client_secret), Some(grant_jws)) = (parts.next(), parts.next()) else {
@@ -255,37 +306,10 @@ async fn proof_logout(
             iat: chrono::Utc::now().timestamp().max(0) as u64,
         },
     );
-    let url = url::Url::parse(&format!("https://{}/auth/grant/session", homeserver.z32()))
-        .map_err(|e| PubkyError::identity(format!("{CONTEXT}: {e}")))?;
-    let mut response = client
-        .request_async(pubky::Method::DELETE, url)
-        .await
-        .map_err(|e| retryable_or_identity(CONTEXT, e))?
-        .header("pubky-host", grant.iss.z32())
-        .json(&serde_json::json!({ "grant": grant_jws, "pop": pop }))
-        .send()
-        .await
-        .map_err(|e| PubkyError::transport(format!("{CONTEXT}: {}", e.without_url())))?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
-    // A grant the homeserver already ended counts as signed out. Only these
-    // known bodies are matched; the homeserver's text stays out of the error.
-    if status.as_u16() == 401 {
-        let mut body = Vec::new();
-        while let Ok(Some(chunk)) = response.chunk().await {
-            body.extend_from_slice(&chunk);
-            if body.len() > 256 {
-                break;
-            }
-        }
-        let message = String::from_utf8_lossy(&body);
-        if INACTIVE_GRANT_MESSAGES.contains(&message.trim()) {
-            return Ok(());
-        }
-    }
-    Err(PubkyError::identity(format!("{CONTEXT}: HTTP {status}")))
+    Ok((
+        grant.iss,
+        serde_json::json!({ "grant": grant_jws, "pop": pop }),
+    ))
 }
 
 /// Whether `homeserver` offers sign-out with a proof of the grant.
