@@ -622,7 +622,9 @@ async fn a_cancelled_session_call_leaves_no_slot() {
     let _client = CLIENT_CONFIG.lock().await;
     use super::client::{has_session_slot, in_slot};
     let secret = "cancelled-session-call-slot-test";
-    let call = in_slot(secret, |_slot| async {
+    // Like the session calls, it holds the slot and its lock while it waits.
+    let call = in_slot(secret, |slot| async move {
+        let _cached = slot.lock().await;
         std::future::pending::<()>().await;
         Ok(())
     });
