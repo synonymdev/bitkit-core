@@ -162,16 +162,19 @@ pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyE
     }
 }
 
-/// Approve a Pubky auth request with the identity's key and post it to the relay:
-/// an AuthToken for a cookie request, or a grant for a grant sign-in or signup
-/// request, for its client key, client id and capabilities.
-///
-/// This runs none of the checks of [`super::pubky_approve_grant_auth`]: show
-/// the user what [`parse_pubky_auth_url`] reads from the URL first.
+/// Approve a Pubky cookie auth request with the identity's key and post its
+/// AuthToken to the relay. A grant request is refused with `InvalidInput`:
+/// approve it with [`super::pubky_approve_grant_auth`], which checks its
+/// client id and capabilities.
 pub async fn approve_pubky_auth(
     auth_url: String,
     secret_key_hex: String,
 ) -> Result<(), PubkyError> {
+    if let Ok(DeepLink::SigninGrant(_) | DeepLink::SignupGrant(_)) = auth_url.parse::<DeepLink>() {
+        return Err(PubkyError::invalid(
+            "approve a Pubky grant request with pubky_approve_grant_auth",
+        ));
+    }
     let kp = keypair_from_hex(&secret_key_hex)?;
     let signer = get_pubky()?.signer(kp);
 

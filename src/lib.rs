@@ -2201,10 +2201,10 @@ pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyE
     crate::modules::pubky::parse_pubky_auth_url(auth_url)
 }
 
-/// Approve a Pubky auth URL with the identity's key: an AuthToken for a cookie
-/// request, a grant for a grant sign-in or signup request. Runs none of the
-/// checks of `pubky_approve_grant_auth`, so show the user what
-/// `parse_pubky_auth_url` reads from the URL first.
+/// Approve a Pubky cookie auth URL with the identity's key and post its
+/// AuthToken to the relay. A grant URL is refused with `InvalidInput`: approve
+/// it with `pubky_approve_grant_auth`, which checks its client id and
+/// capabilities.
 #[uniffi::export]
 pub async fn approve_pubky_auth(
     auth_url: String,
@@ -2383,7 +2383,8 @@ where
 }
 
 /// Run a Pubky read on the shared runtime, stopped when the caller drops the
-/// call (a cancelled Swift or Kotlin task), so it issues no more requests.
+/// call (a cancelled Kotlin coroutine), so it issues no more requests. Swift
+/// bindings keep awaiting a cancelled task's call, so its read runs to the end.
 /// Writes and grant requests use [`spawn_pubky`] and run to the end.
 async fn read_pubky<T, F>(future: F) -> Result<T, PubkyError>
 where

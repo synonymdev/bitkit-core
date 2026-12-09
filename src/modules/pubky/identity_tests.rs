@@ -236,6 +236,25 @@ async fn grant_auth_url_carries_client_id_and_canonical_caps() {
     assert!(parse_pubky_auth_url(doubled).is_err());
 }
 
+#[tokio::test]
+async fn the_cookie_approval_refuses_a_grant_request() {
+    let caps = pubky::Capabilities::try_from("/pub/example.app/:rw").unwrap();
+    let flow = pubky::PubkyGrantAuthFlow::builder(
+        &caps,
+        pubky::AuthFlowKind::signin(),
+        pubky::ClientId::new("example.app").unwrap(),
+    )
+    .start()
+    .unwrap();
+    let secret = pubky::Keypair::random().secret().to_vec();
+    let result =
+        crate::approve_pubky_auth(flow.authorization_url().to_string(), hex::encode(secret)).await;
+    assert!(
+        matches!(result, Err(PubkyError::InvalidInput { .. })),
+        "{result:?}"
+    );
+}
+
 /// Tests that start grant requests share the process-wide Pubky client, whose
 /// relay one of them swaps for a local one.
 static CLIENT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
