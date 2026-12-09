@@ -37,7 +37,7 @@ use super::router;
 use super::store::{self, SwapRecord};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
-use crate::modules::paykit_route;
+use crate::modules::paykit_route::{self, PaykitRouteMode};
 
 /// The offer feature for requests over `direct/1`, which signed negotiation needs beside
 /// `paykit-cap-v1`. swap-common names no constant for it.
@@ -88,6 +88,12 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn policy(network: bitcoin::Network) -> ClientPolicy {
@@ -228,14 +234,13 @@ pub async fn route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
-    let service =
-        match paykit_route::route_payment(&request, network, now_unix().saturating_mul(1_000))
-            .map_err(PubkySwapError::invalid)?
-        {
-            PaykitRoute::Service { leg } => Some(leg),
-            PaykitRoute::None { .. } => None,
-            route => return Ok(route),
-        };
+    let service = match paykit_route::route_payment(&request, network, now_ms())
+        .map_err(PubkySwapError::invalid)?
+    {
+        PaykitRoute::Service { leg } => Some(leg),
+        PaykitRoute::None { .. } => None,
+        route => return Ok(route),
+    };
     // A swap delivers bitcoin on chain, so only a bitcoin amount takes one.
     let onchain = (request.amount.asset == "btc")
         .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
@@ -352,26 +357,31 @@ async fn best_swap_route(
         lightning_spendable_sat,
         policy(network).max_fee_bps,
     );
-    let asked = ranked.len() as u32;
-
-    let mut best: Option<(SignedRoute, String)> = None;
-    for edge in &ranked {
-        let Some(offer) = offers.get(&edge.provider_pubky) else {
-            continue;
-        };
-        match quote_edge(&client, &identity, offer, lock_sat, network).await {
-            Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
-                if best
-                    .as_ref()
-                    .is_none_or(|(b, _)| signed.quote.total_sat < b.quote.total_sat)
-                {
-                    best = Some((signed, edge.provider_pubky.clone()));
-                }
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("pubky swaps: no quote from {}: {e}", edge.provider_pubky),
+    // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
+    // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
+    // every ranked provider and take the cheapest.
+    let one_at_a_time = request.mode == Some(PaykitRouteMode::MostPrivate);
+    let (asked, best) = pick_quote(ranked.len(), one_at_a_time, |i| {
+        let (client, identity, edge) = (&client, &identity, &ranked[i]);
+        let offer = offers.get(&edge.provider_pubky);
+        async move {
+            let offer = offer?;
+            Some(
+                match quote_edge(client, identity, offer, lock_sat, network).await {
+                    Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
+                        let total = signed.quote.total_sat;
+                        Some(((signed, edge.provider_pubky.clone()), total))
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        log::warn!("pubky swaps: no quote from {}: {e}", edge.provider_pubky);
+                        None
+                    }
+                },
+            )
         }
-    }
+    })
+    .await;
     client.close().await;
 
     let Some((signed, provider)) = best else {
@@ -410,6 +420,33 @@ async fn best_swap_route(
         },
     );
     Ok(Some(route))
+}
+
+/// Ask for quotes in rank order and keep the cheapest usable one, or only the first usable one
+/// when `one_at_a_time`. `quote(i)` is `None` for a candidate it doesn't ask, else what the
+/// provider answered: `Some((route, total_sat))` for a usable quote. Returns how many it asked.
+async fn pick_quote<T, F, Fut>(count: usize, one_at_a_time: bool, mut quote: F) -> (u32, Option<T>)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Option<Option<(T, u64)>>>,
+{
+    let mut asked = 0u32;
+    let mut best: Option<(T, u64)> = None;
+    for i in 0..count {
+        if one_at_a_time && best.is_some() {
+            break;
+        }
+        let Some(answer) = quote(i).await else {
+            continue;
+        };
+        asked = asked.saturating_add(1);
+        if let Some((route, total)) = answer {
+            if best.as_ref().is_none_or(|(_, b)| total < *b) {
+                best = Some((route, total));
+            }
+        }
+    }
+    (asked, best.map(|(route, _)| route))
 }
 
 fn is_pending(reply: &Result<(SwapMessage, CapMessage), PubkySwapError>) -> bool {
@@ -1308,6 +1345,21 @@ mod tests {
     const OTHER_SEED: &str =
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
     const PAYOUT: &str = "bcrt1qdp8zwu9xk08p3dvkz4qyavmfaadkr4lnvwfah2";
+
+    /// Candidates: no offer, a refused quote, a quote of 900 and one of 800.
+    fn answers(i: usize) -> Option<Option<(usize, u64)>> {
+        [None, Some(None), Some(Some((2, 900))), Some(Some((3, 800)))][i]
+    }
+
+    #[tokio::test]
+    async fn most_private_stops_at_the_first_usable_quote() {
+        let all = pick_quote(4, false, |i| async move { answers(i) }).await;
+        assert_eq!(all, (3, Some(3)));
+        let private = pick_quote(4, true, |i| async move { answers(i) }).await;
+        assert_eq!(private, (2, Some(2)));
+        let none = pick_quote(2, true, |i| async move { answers(i) }).await;
+        assert_eq!(none, (1, None));
+    }
 
     fn listed_swap(mnemonic: &str, owner_ref: Option<String>) -> SwapStatusSnapshot {
         let index = owner_ref

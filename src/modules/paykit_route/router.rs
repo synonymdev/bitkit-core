@@ -450,6 +450,19 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn swaps_skip_an_onchain_endpoint_that_is_no_address_of_its_type() {
+        let net = bitcoin::Network::Regtest;
+        let mut bad = endpoint("btc-regtest-p2tr");
+        bad.value = "not-an-address".into();
+        let mut wrong_type = endpoint("btc-regtest-p2wpkh");
+        wrong_type.value = address("btc-regtest-p2tr", 0xcd);
+        let good = endpoint("btc-regtest-p2pkh");
+        let all = vec![bad.clone(), wrong_type.clone(), good.clone()];
+        assert_eq!(onchain_endpoint(&all, net), Some(&good));
+        assert_eq!(onchain_endpoint(&[bad, wrong_type], net), None);
+    }
+
+    #[test]
     fn ignores_legs_to_an_address_the_contact_did_not_publish() {
         let mut other = leg("btc-regtest-p2wpkh", 20_000, 20_001, 0);
         other.endpoint.value = "other".into();

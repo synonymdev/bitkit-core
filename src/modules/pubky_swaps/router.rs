@@ -117,11 +117,12 @@ pub(crate) fn cheaper_route(
     };
     let leg_spend = (leg.debit.asset == "btc" && leg.delivered.asset == "btc")
         .then(|| sats(leg.debit.atomic))
+        .flatten()
         .into_iter()
         .collect();
     let ranked = rank(
         paykit_route::mode(mode),
-        &sats(quote.delivered_sat),
+        &sats(quote.delivered_sat)?,
         &[],
         &Policy::default(),
         vec![
@@ -135,7 +136,7 @@ pub(crate) fn cheaper_route(
             // The provider's lockup and the wallet's claim.
             candidate(
                 "swap",
-                vec![sats(quote.debit_sat)],
+                vec![sats(quote.debit_sat)?],
                 Atomicity::Hash,
                 false,
                 2,
