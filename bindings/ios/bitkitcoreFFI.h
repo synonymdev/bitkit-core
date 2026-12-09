@@ -1213,10 +1213,20 @@ uint64_t uniffi_bitkitcore_fn_func_jade_logout(void
 uint64_t uniffi_bitkitcore_fn_func_jade_notify_disconnected(RustBuffer path
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_PARSE_ACCOUNT_EXPORT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_PARSE_ACCOUNT_EXPORT
+RustBuffer uniffi_bitkitcore_fn_func_jade_parse_account_export(RustBuffer cbor, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_PING
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_PING
 uint64_t uniffi_bitkitcore_fn_func_jade_ping(void
     
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_QR_PIN_REPLY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_QR_PIN_REPLY
+uint64_t uniffi_bitkitcore_fn_func_jade_qr_pin_reply(RustBuffer request
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_JADE_REFRESH_VERSION_INFO
@@ -2627,9 +2637,21 @@ uint16_t uniffi_bitkitcore_checksum_func_jade_notify_disconnected(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_PARSE_ACCOUNT_EXPORT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_PARSE_ACCOUNT_EXPORT
+uint16_t uniffi_bitkitcore_checksum_func_jade_parse_account_export(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_PING
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_PING
 uint16_t uniffi_bitkitcore_checksum_func_jade_ping(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_QR_PIN_REPLY
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_JADE_QR_PIN_REPLY
+uint16_t uniffi_bitkitcore_checksum_func_jade_qr_pin_reply(void
     
 );
 #endif

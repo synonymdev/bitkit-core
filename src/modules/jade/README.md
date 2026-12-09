@@ -97,6 +97,36 @@ onchain_broadcast_raw_tx
 and the device signs nothing. The crate rejects that case before the round trip
 with `FingerprintMismatch`.
 
+## QR mode
+
+A Jade can work with no Bluetooth or USB link at all, by QR codes in both
+directions. Nothing here holds a session: these are plain functions over the
+frames the app scans with its camera (decode them with `UrDecoder`).
+
+```
+Add:      ur:crypto-account  -> jade_parse_account_export -> JadeAccountExport
+Unlock:   ur:jade-pin        -> jade_qr_pin_reply         -> ur:jade-pin frames to show
+Sign:     onchain_compose_transaction -> ur_encode_crypto_psbt -> frames to show
+          ur:crypto-psbt     -> finalize_psbt(original, signed) -> CompletedTransaction
+```
+
+- The xpub QR carries the master fingerprint and one account, whichever script
+  type the user picked on the Jade. Its encoding leaves out the `crypto-output`
+  tag (308) around the descriptor, so strict `crypto-account` decoders reject
+  it. The xpub comes back in the `xpub`/`tpub` form `jade_get_account_export`
+  returns over Bluetooth.
+- A locked Jade in QR mode shows its usual `auth_user` reply, an
+  `http_request`, as `ur:jade-pin`. `jade_qr_pin_reply` makes that call and
+  encodes the `pin` message the Jade expects as `ur:jade-pin` with 50 byte
+  fragments, as Blockstream's own QR unlock page does. Anyone can show the
+  phone a QR, so only Blockstream's PIN server hosts are called, through the
+  same hardened client as the wired unlock. Only the current two step flow
+  (firmware 1.0.28 and later) is supported.
+- Jade returns the PSBT with signatures added, not finalized. It finds its
+  inputs and change by key origins carrying its fingerprint, so compose with
+  `WalletParams.fingerprint` set from the export, and it checks input amounts
+  against the full previous transactions the composed PSBT carries.
+
 ## Constraints
 
 - No `#[uniffi::export]` item here may be `cfg` gated. All three build scripts
