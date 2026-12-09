@@ -4,7 +4,7 @@
 import PackageDescription
 import Foundation
 
-let tag = "v0.8.0-rc19"
+let tag = "v0.8.0-rc20"
 let checksum = "5b981183ac9c27ee393cebbdf14e1d4c8181f0b46369db702430fe73c884664a"
 let url = "https://github.com/synonymdev/bitkit-core/releases/download/\(tag)/BitkitCore.xcframework.zip"
 
