@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Jade QR mode: `jade_parse_account_export` reads the account a Jade shows as an animated `ur:crypto-account` QR (Options > Wallet > Export Xpub), and `jade_qr_pin_reply` answers a locked Jade's QR PIN request through Blockstream's PIN server, so the apps can add, unlock and sign with a Jade by QR codes alone.
+- Pubky Swaps: `PubkySwapRouteStatus` gains `payment_hash_hex`, the hold invoice's hash, also for a swap `pubky_swaps_restore` rebuilt, so the app can stop advancing a swap whose payment failed. It defaults to empty in the Swift and Kotlin initializers.
 - Update the locked `serde_json` to 1.0.157.
 - Paykit router amounts carry their asset: `PaykitRouteRequest.amount` and `ServiceRouteLeg.delivered`/`debit` are `PaykitAmount` (asset, decimals, smallest-unit integer), and `PaykitRouteRequest.balances` lists what the wallet can spend per asset and rail, replacing `amount_sat`, `lightning_spendable_sat`, `onchain_spendable_sat`, `delivered_sat` and `debit_sat` (breaking). A USDT0 balance pays a contact's `usdt-arbitrum-address` directly, and a leg may deliver USDT for a sats debit. A request with an unknown asset, wrong decimals, a balance on a rail that can't pay its asset, two balances for one rail or legs debiting different assets returns `InvalidRequest`.
 - Add `paykit_route_filter_endpoints`, the endpoint filter the router uses: it splits a contact's endpoints into routable ones and skipped ones with a reason (`UnknownIdentifier`, `OtherNetwork`, `EmptyValue`), so the apps stop dropping endpoints silently.
