@@ -98,9 +98,7 @@ pub async fn pubky_session_get(
         match session.storage().get(path.as_str()).await {
             Ok(response) => read_response(response, max_bytes, CONTEXT).await,
             Err(e) if is_not_found(&e) => Ok(None),
-            Err(e) => Err(session_error(e, |reason| PubkyError::FetchFailed {
-                reason: format!("{CONTEXT}: {reason}"),
-            })),
+            Err(e) => Err(session_read_error(CONTEXT, e)),
         }
     })
     .await
@@ -175,6 +173,22 @@ pub async fn pubky_session_list(
         Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
     })
     .await
+}
+
+/// A failed session read: a rejection as [`session_error`] maps it, a failure
+/// worth retrying as [`PubkyError::Transport`], else
+/// [`PubkyError::FetchFailed`]. The message names neither the URL nor the
+/// homeserver's answer.
+pub(super) fn session_read_error(context: &str, err: pubky::Error) -> PubkyError {
+    match super::errors::server_status(&err) {
+        Some(401 | 403) => session_error(err, |reason| PubkyError::FetchFailed { reason }),
+        _ if super::errors::is_retryable(&err) => {
+            PubkyError::transport(super::errors::describe(context, &err))
+        }
+        _ => PubkyError::FetchFailed {
+            reason: super::errors::describe(context, &err),
+        },
+    }
 }
 
 /// [`PubkyError::Identity`] when the homeserver rejected the session (401,
