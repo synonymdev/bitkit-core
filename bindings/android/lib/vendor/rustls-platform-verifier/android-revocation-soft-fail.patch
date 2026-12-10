@@ -1,0 +1,97 @@
+diff --git a/android/rustls-platform-verifier/src/main/java/org/rustls/platformverifier/CertificateVerifier.kt b/android/rustls-platform-verifier/src/main/java/org/rustls/platformverifier/CertificateVerifier.kt
+index 618f5ee..ab5f0c1 100644
+--- a/android/rustls-platform-verifier/src/main/java/org/rustls/platformverifier/CertificateVerifier.kt
++++ b/android/rustls-platform-verifier/src/main/java/org/rustls/platformverifier/CertificateVerifier.kt
+@@ -48,6 +48,19 @@ private class VerificationResult(
+     private val code: Int = status.value
+ }
+ 
++internal fun isExplicitlyRevoked(error: CertPathValidatorException): Boolean =
++    error.reason == CertPathValidatorException.BasicReason.REVOKED
++
++internal fun isRevocationStatusUnavailable(error: CertPathValidatorException): Boolean {
++    if (error.reason == CertPathValidatorException.BasicReason.UNDETERMINED_REVOCATION_STATUS) {
++        return true
++    }
++
++    return error.reason == CertPathValidatorException.BasicReason.UNSPECIFIED &&
++        generateSequence<Throwable>(error) { it.cause }
++            .any { it.message?.startsWith("No CRLs found for issuer ") == true }
++}
++
+ // NOTE: All TrustManager and certificate validation methods are not thread safe. These
+ // are all guarded by Kotlin's `Synchronized` accessors to prevent undefined behavior.
+ 
+@@ -357,7 +370,14 @@ internal object CertificateVerifier {
+             try {
+                 validator.validate(certFactory.generateCertPath(validChain), parameters)
+             } catch (e: CertPathValidatorException) {
+-                return VerificationResult(StatusCode.Revoked, e.toString())
++                if (isExplicitlyRevoked(e)) {
++                    return VerificationResult(StatusCode.Revoked, e.toString())
++                }
++                if (isRevocationStatusUnavailable(e)) {
++                    Log.w(TAG, "certificate revocation status unavailable: $e")
++                } else {
++                    return VerificationResult(StatusCode.UnknownCert, e.toString())
++                }
+             }
+         } else {
+             // This is allowed to be skipped since revocation checking is best-effort.
+diff --git a/android/rustls-platform-verifier/src/test/java/org/rustls/platformverifier/CertificateVerifierUnitTests.kt b/android/rustls-platform-verifier/src/test/java/org/rustls/platformverifier/CertificateVerifierUnitTests.kt
+new file mode 100644
+index 0000000..5110984
+--- /dev/null
++++ b/android/rustls-platform-verifier/src/test/java/org/rustls/platformverifier/CertificateVerifierUnitTests.kt
+@@ -0,0 +1,51 @@
++package org.rustls.platformverifier
++
++import java.security.cert.CertPathValidatorException
++import org.junit.Assert.assertFalse
++import org.junit.Assert.assertTrue
++import org.junit.Test
++
++class CertificateVerifierUnitTests {
++    @Test
++    fun explicitRevocationFailsClosed() {
++        assertTrue(isExplicitlyRevoked(exception(CertPathValidatorException.BasicReason.REVOKED)))
++    }
++
++    @Test
++    fun unavailableRevocationStatusSoftFails() {
++        assertTrue(
++            isRevocationStatusUnavailable(
++                exception(
++                    CertPathValidatorException.BasicReason.UNDETERMINED_REVOCATION_STATUS
++                )
++            )
++        )
++    }
++
++    @Test
++    fun missingCrlSoftFails() {
++        assertTrue(
++            isRevocationStatusUnavailable(
++                exception(
++                    CertPathValidatorException.BasicReason.UNSPECIFIED,
++                    "No CRLs found for issuer cn=YE2,o=Let's Encrypt,c=US"
++                )
++            )
++        )
++    }
++
++    @Test
++    fun unrelatedValidatorFailureFailsClosed() {
++        assertFalse(
++            isRevocationStatusUnavailable(
++                exception(CertPathValidatorException.BasicReason.UNSPECIFIED)
++            )
++        )
++    }
++
++    private fun exception(
++        reason: CertPathValidatorException.Reason,
++        message: String = "test"
++    ): CertPathValidatorException =
++        CertPathValidatorException(message, null, null, -1, reason)
++}

@@ -46,7 +46,11 @@ pub use crate::modules::jade::{
     JadeState, JadeTransportCallback, JadeTransportErrorCode, JadeTransportKind,
     JadeTransportReadResult, JadeTransportResult, JadeVersionInfo, JadeXpubResponse,
 };
-use crate::modules::pubky::{PubkyAuthDetails, PubkyAuthKind, PubkyError, PubkyProfile};
+pub use crate::modules::pubky::{
+    PubkyAuthCompanionClaim, PubkyAuthDetails, PubkyAuthKind, PubkyClientConfig,
+    PubkyCompanionClaimError, PubkyError, PubkyGrantAuthRequest, PubkyGrantSession, PubkyProfile,
+    PubkyProfileLink, PubkyProfileSnapshot, PubkyProfileUpdate,
+};
 use crate::modules::pubky_swaps::{
     self as pubky_swaps, PubkySwapError, PubkySwapRestoreReport, PubkySwapRoutePayment,
     PubkySwapRouteStatus, PubkySwapSentPayment, SwapRouteEdge,
@@ -1529,6 +1533,10 @@ pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyE
     crate::modules::pubky::parse_pubky_auth_url(auth_url)
 }
 
+/// Approve a Pubky cookie auth URL with the identity's key and post its
+/// AuthToken to the relay. A grant URL is refused with `InvalidInput`: approve
+/// it with `pubky_approve_grant_auth`, which checks its client id and
+/// capabilities.
 #[uniffi::export]
 pub async fn approve_pubky_auth(
     auth_url: String,
@@ -1641,6 +1649,23 @@ pub async fn pubky_session_put(
     })
 }
 
+/// Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
+/// session, `/priv/` paths included. `None` only for a missing file; a refusal
+/// is an error.
+#[uniffi::export]
+pub async fn pubky_session_get(
+    session_secret: String,
+    path: String,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    read_pubky(crate::modules::pubky::pubky_session_get(
+        session_secret,
+        path,
+        max_bytes,
+    ))
+    .await
+}
+
 #[uniffi::export]
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
     let rt = ensure_runtime();
@@ -1686,6 +1711,383 @@ pub async fn pubky_session_list(
             reason: format!("Runtime error: {}", e),
         })
     })
+}
+
+// ============================================================================
+// Pubky identity: grant sessions, Ring approval, profiles and keys
+// (ported from Paykit v0.1)
+// ============================================================================
+
+/// Run a Pubky call on the shared runtime.
+async fn spawn_pubky<T, E, F>(future: F, runtime_error: fn(String) -> E) -> Result<T, E>
+where
+    T: Send + 'static,
+    E: Send + 'static,
+    F: std::future::Future<Output = Result<T, E>> + Send + 'static,
+{
+    ensure_runtime()
+        .spawn(future)
+        .await
+        .unwrap_or_else(|e| Err(runtime_error(format!("Runtime error: {e}"))))
+}
+
+/// Run a Pubky read on the shared runtime, stopped when the caller drops the
+/// call (a cancelled Kotlin coroutine), so it issues no more requests. Swift
+/// bindings keep awaiting a cancelled task's call, so its read runs to the end.
+/// Writes and grant requests use [`spawn_pubky`] and run to the end.
+async fn read_pubky<T, F>(future: F) -> Result<T, PubkyError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, PubkyError>> + Send + 'static,
+{
+    struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+    impl<T> Drop for AbortOnDrop<T> {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let mut task = AbortOnDrop(ensure_runtime().spawn(future));
+    (&mut task.0)
+        .await
+        .unwrap_or_else(|e| Err(pubky_runtime_error(format!("Runtime error: {e}"))))
+}
+
+fn pubky_runtime_error(reason: String) -> PubkyError {
+    PubkyError::Transport { reason }
+}
+
+fn companion_runtime_error(reason: String) -> PubkyCompanionClaimError {
+    PubkyCompanionClaimError::AuthorizationFailure { reason }
+}
+
+/// Return the default Pubky client settings.
+#[uniffi::export]
+pub fn default_pubky_client_config() -> PubkyClientConfig {
+    crate::modules::pubky::default_pubky_client_config()
+}
+
+/// Replace the shared Pubky client (timeout, local testnet host, auth relay).
+/// Call it once at startup, before other Pubky calls.
+#[uniffi::export]
+pub async fn pubky_configure_client(config: PubkyClientConfig) -> Result<(), PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_configure_client(config),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Derive the wallet's Pubky identity secret key (hex) from its BIP39 mnemonic:
+/// the first 32 bytes of the seed with an empty passphrase, as Pubky Ring and
+/// Paykit v0.1 derive it.
+#[uniffi::export]
+pub fn pubky_secret_key_from_mnemonic(mnemonic_phrase: String) -> Result<String, PubkyError> {
+    crate::modules::pubky::pubky_secret_key_from_mnemonic(mnemonic_phrase)
+}
+
+/// Normalize raw z32 or `pubky...` public-key text to `pubky`-prefixed form.
+#[uniffi::export]
+pub fn normalize_pubky_public_key(value: String) -> Result<String, PubkyError> {
+    crate::modules::pubky::normalize_pubky_public_key(value)
+}
+
+/// Normalize raw z32 or `pubky...` public-key text to raw z32 form.
+#[uniffi::export]
+pub fn raw_pubky_public_key(value: String) -> Result<String, PubkyError> {
+    crate::modules::pubky::raw_pubky_public_key(value)
+}
+
+/// Shorten a public key to `pubky` plus its first and last six characters.
+#[uniffi::export]
+pub fn redacted_pubky_public_key(value: String) -> Result<String, PubkyError> {
+    crate::modules::pubky::redacted_pubky_public_key(value)
+}
+
+/// Return the 32 raw bytes of a z32 or `pubky...` public key.
+#[uniffi::export]
+pub fn pubky_public_key_to_bytes(value: String) -> Result<Vec<u8>, PubkyError> {
+    crate::modules::pubky::pubky_public_key_to_bytes(value)
+}
+
+/// Return the raw z32 public key for 32 public-key bytes.
+#[uniffi::export]
+pub fn pubky_public_key_from_bytes(bytes: Vec<u8>) -> Result<String, PubkyError> {
+    crate::modules::pubky::pubky_public_key_from_bytes(bytes)
+}
+
+/// Sign up on a homeserver and return a grant session with exactly `capabilities`.
+#[uniffi::export]
+pub async fn pubky_grant_sign_up(
+    secret_key_hex: String,
+    homeserver_public_key: String,
+    signup_code: Option<String>,
+    client_id: String,
+    capabilities: String,
+) -> Result<PubkyGrantSession, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_grant_sign_up(
+            secret_key_hex,
+            homeserver_public_key,
+            signup_code,
+            client_id,
+            capabilities,
+        ),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Sign in with the identity's secret key and return a grant session with
+/// exactly `capabilities`.
+#[uniffi::export]
+pub async fn pubky_grant_sign_in(
+    secret_key_hex: String,
+    client_id: String,
+    capabilities: String,
+) -> Result<PubkyGrantSession, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_grant_sign_in(secret_key_hex, client_id, capabilities),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Restore a stored grant session secret (including Paykit v0.1's) and check
+/// its client ID, capabilities and, when given, its identity key.
+#[uniffi::export]
+pub async fn pubky_import_grant_session(
+    session_secret: String,
+    client_id: String,
+    capabilities: String,
+    secret_key_hex: Option<String>,
+) -> Result<PubkyGrantSession, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_import_grant_session(
+            session_secret,
+            client_id,
+            capabilities,
+            secret_key_hex,
+        ),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Revoke the grant behind a session secret, as sign-out.
+#[uniffi::export]
+pub async fn pubky_revoke_grant_session(
+    session_secret: String,
+    client_id: String,
+) -> Result<(), PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_revoke_grant_session(session_secret, client_id),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Rebroadcast the newest signed identity record of a public key, unchanged.
+/// Returns `false` when no record was found.
+#[uniffi::export]
+pub async fn pubky_republish_identity(public_key: String) -> Result<bool, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_republish_identity(public_key),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Approve a Pubky grant auth URL after checking its capabilities, client ID
+/// and signup homeserver.
+#[uniffi::export]
+pub async fn pubky_approve_grant_auth(
+    auth_url: String,
+    expected_capabilities: String,
+    client_id: String,
+    secret_key_hex: String,
+) -> Result<(), PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_approve_grant_auth(
+            auth_url,
+            expected_capabilities,
+            client_id,
+            secret_key_hex,
+        ),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Start a grant auth request for a signer (Pubky Ring or the app) to approve,
+/// returning its URL, client key and secret. Pass an earlier request's
+/// `client_secret_key` and `auth_secret` to start it again after a restart.
+#[uniffi::export]
+pub async fn pubky_start_grant_auth(
+    capabilities: String,
+    client_id: String,
+    client_secret_key: Option<String>,
+    auth_secret: Option<Vec<u8>>,
+) -> Result<PubkyGrantAuthRequest, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_start_grant_auth(
+            capabilities,
+            client_id,
+            client_secret_key,
+            auth_secret,
+        ),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Wait up to `timeout_secs` (1 to 600) for the approval of a started grant
+/// auth request and return its grant session.
+#[uniffi::export]
+pub async fn pubky_await_grant_auth(
+    request_id: String,
+    timeout_secs: u64,
+) -> Result<PubkyGrantSession, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_await_grant_auth(request_id, timeout_secs),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Drop a started grant auth request, once it stopped reading its relay inbox.
+/// Returns whether the request was still known: waiting, or keeping its result
+/// for later awaits.
+#[uniffi::export]
+pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
+    ensure_runtime()
+        .spawn(crate::modules::pubky::pubky_cancel_grant_auth(request_id))
+        .await
+        .unwrap_or(false)
+}
+
+/// Deliver a signed app-defined claim, then approve a Pubky grant auth URL.
+#[uniffi::export]
+pub async fn pubky_approve_auth_with_companion_claim(
+    auth_url: String,
+    expected_capabilities: String,
+    client_id: String,
+    secret_key_hex: String,
+    claim: PubkyAuthCompanionClaim,
+) -> Result<(), PubkyCompanionClaimError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_approve_auth_with_companion_claim(
+            auth_url,
+            expected_capabilities,
+            client_id,
+            secret_key_hex,
+            claim,
+        ),
+        companion_runtime_error,
+    )
+    .await
+}
+
+/// Session capabilities the Pubky app profile calls need.
+#[uniffi::export]
+pub fn pubky_app_profile_session_capabilities() -> String {
+    crate::modules::pubky::pubky_app_profile_session_capabilities()
+}
+
+/// Fetch a Pubky app profile with its revision, or `None` when there is none.
+/// Pass `session_secret` when `public_key` is the signed-in identity.
+#[uniffi::export]
+pub async fn fetch_pubky_profile_with_revision(
+    public_key: String,
+    session_secret: Option<String>,
+) -> Result<Option<PubkyProfileSnapshot>, PubkyError> {
+    read_pubky(crate::modules::pubky::fetch_pubky_profile_with_revision(
+        public_key,
+        session_secret,
+    ))
+    .await
+}
+
+/// Apply `update` to the signed-in identity's Pubky app profile.
+#[uniffi::export]
+pub async fn publish_pubky_profile(
+    session_secret: String,
+    update: PubkyProfileUpdate,
+    expected_revision: Option<String>,
+) -> Result<PubkyProfileSnapshot, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::publish_pubky_profile(session_secret, update, expected_revision),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Delete the signed-in identity's Pubky app profile at the revision it was read at.
+#[uniffi::export]
+pub async fn delete_pubky_profile(
+    session_secret: String,
+    expected_revision: String,
+) -> Result<(), PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::delete_pubky_profile(session_secret, expected_revision),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Upload avatar bytes and return the file URI to set as the profile `image`.
+#[uniffi::export]
+pub async fn upload_pubky_app_avatar(
+    session_secret: String,
+    bytes: Vec<u8>,
+    content_type: String,
+) -> Result<String, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::upload_pubky_app_avatar(session_secret, bytes, content_type),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Fetch the public keys an identity follows. Pass `session_secret` when
+/// `public_key` is the signed-in identity.
+#[uniffi::export]
+pub async fn fetch_pubky_follows(
+    public_key: String,
+    max_entries: u32,
+    session_secret: Option<String>,
+) -> Result<Vec<String>, PubkyError> {
+    read_pubky(crate::modules::pubky::fetch_pubky_follows(
+        public_key,
+        max_entries,
+        session_secret,
+    ))
+    .await
+}
+
+/// Fetch a public `pubky://` file of at most `max_bytes` (capped at 5 MiB), or
+/// `None` when it is missing.
+#[uniffi::export]
+pub async fn fetch_pubky_file_bounded(
+    uri: String,
+    max_bytes: u64,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    read_pubky(crate::modules::pubky::fetch_pubky_file_bounded(
+        uri, max_bytes,
+    ))
+    .await
+}
+
+/// List one page (1 to 100 entries) of a public Pubky directory of any identity.
+#[uniffi::export]
+pub async fn list_pubky_directory_page(
+    uri: String,
+    cursor: Option<String>,
+    limit: u16,
+) -> Result<Vec<String>, PubkyError> {
+    read_pubky(crate::modules::pubky::list_pubky_directory_page(
+        uri, cursor, limit,
+    ))
+    .await
 }
 
 // ============================================================================
@@ -3177,5 +3579,33 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&base_path).ok();
+    }
+}
+
+#[cfg(test)]
+mod read_pubky_tests {
+    use super::read_pubky;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn a_dropped_read_stops() {
+        let steps = Arc::new(AtomicUsize::new(0));
+        let counted = steps.clone();
+        let read = read_pubky(async move {
+            loop {
+                counted.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            #[allow(unreachable_code)]
+            Ok::<(), crate::PubkyError>(())
+        });
+        // The caller gives up on the read.
+        let _ = tokio::time::timeout(Duration::from_millis(50), read).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let after_drop = steps.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(steps.load(Ordering::SeqCst), after_drop);
     }
 }
