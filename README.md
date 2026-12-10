@@ -25,6 +25,11 @@
 - [USDT Module](src/modules/usdt/README.md)
   - Seed-derived Arbitrum EIP-7702 accounts and USDT-only payment fees
   - Quotes, signing, payment recovery and persistent activity
+- [Paykit Route Module](src/modules/paykit_route/README.md)
+  - Picks how the wallet pays a Paykit contact from the contact's published endpoints and what the wallet can spend
+  - Pays directly when a balance reaches an endpoint (Lightning first, Spark's balance counting as Lightning), otherwise through the cheapest service leg, such as a Spark withdrawal to the contact's on-chain address
+- [Pubky Swaps Module](src/modules/pubky_swaps/README.md)
+  - Routes a Paykit payment through a Pubky Swaps provider when no balance reaches the contact's endpoints; swap routes are off on Bitcoin mainnet for now, so there the router returns no route when neither a direct nor a service route works
 - Trezor Module
   - Integration with Trezor hardware wallets through deep linking
   - Get device features and capabilities
@@ -271,6 +276,21 @@
         ```
     - `upsert_info`, `upsert_orders`, `upsert_cjit_entries`: save records restored from a backup
     - `blocktank_wipe_all`: delete all saved Blocktank records
+- Paykit Route:
+  - [paykit_route_filter_endpoints](src/modules/paykit_route/README.md#endpoints): Split a contact's endpoints into those the router can pay and those it skips, with why
+    ```rust
+    fn paykit_route_filter_endpoints(
+        endpoints: Vec<PaykitEndpoint>,
+        network: Network,
+    ) -> PaykitEndpointFilter
+    ```
+  - [paykit_route_payment](src/modules/paykit_route/README.md#rules): Pick how to pay a Paykit contact: Direct, the cheapest service leg (such as a Spark withdrawal), or None with a reason
+    ```rust
+    fn paykit_route_payment(
+        request: PaykitRouteRequest,
+        network: Network,
+    ) -> Result<PaykitRoute, PaykitRouteError>
+    ```
 - Trezor:
   - [trezor_get_features](src/modules/trezor/README.md#usage-examples): Get device features and capabilities
     ```rust
@@ -487,4 +507,7 @@ cargo test modules::blocktank
 
 # Run tests for the Trezor module
 cargo test modules::trezor  
+
+# Run tests for the Paykit Route module
+cargo test modules::paykit_route
 ```
