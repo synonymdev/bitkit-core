@@ -29,7 +29,7 @@
   - Picks how the wallet pays a Paykit contact from the contact's published endpoints and what the wallet can spend
   - Pays directly when a balance reaches an endpoint (Lightning first, Spark's balance counting as Lightning), otherwise through the cheapest service leg, such as a Spark withdrawal to the contact's on-chain address
 - [Pubky Swaps Module](src/modules/pubky_swaps/README.md)
-  - Routes a Paykit payment through a Pubky Swaps provider when no balance reaches the contact's endpoints
+  - Routes a Paykit payment through a Pubky Swaps provider when no balance reaches the contact's endpoints; swap routes are off on Bitcoin mainnet for now, so there the router returns no route when neither a direct nor a service route works
 - Trezor Module
   - Integration with Trezor hardware wallets through deep linking
   - Get device features and capabilities
