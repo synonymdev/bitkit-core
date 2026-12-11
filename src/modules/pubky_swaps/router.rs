@@ -67,13 +67,16 @@ pub(crate) fn indicative_fee(edge: &SwapRouteEdge, amount_sat: u64) -> u64 {
 
 /// Reverse edges that deliver to `endpoint`, can lock `lock_sat`, stay within the client's fee
 /// cap (swap-common refuses a quote above it) and that the wallet can afford over Lightning,
-/// cheapest first, at most [`FANOUT_BUDGET`].
+/// cheapest first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the solver's order instead,
+/// by `eta_s` within its premium over the cheapest, so a quicker provider is asked too.
 pub(crate) fn rank_reverse_edges(
     edges: Vec<SwapRouteEdge>,
     endpoint: &str,
     lock_sat: u64,
     lightning_spendable_sat: u64,
     max_fee_bps: u16,
+    mode: Option<PaykitRouteMode>,
+    eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
 ) -> Vec<SwapRouteEdge> {
     let max_fee = (u128::from(lock_sat) * u128::from(max_fee_bps) / 10_000) as u64;
     let mut usable: Vec<_> = edges
@@ -84,8 +87,57 @@ pub(crate) fn rank_reverse_edges(
         .filter(|e| lock_sat.saturating_add(indicative_fee(e, lock_sat)) <= lightning_spendable_sat)
         .collect();
     usable.sort_by_key(|e| indicative_fee(e, lock_sat));
+    if mode == Some(PaykitRouteMode::Fastest) {
+        usable = fastest_first(usable, lock_sat, eta_s);
+    }
     usable.truncate(FANOUT_BUDGET);
     usable
+}
+
+/// `edges` in the order the solver ranks them in `fastest` by indicative debit and `eta_s`; as
+/// given when it can't rank them.
+fn fastest_first(
+    edges: Vec<SwapRouteEdge>,
+    lock_sat: u64,
+    eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
+) -> Vec<SwapRouteEdge> {
+    let candidates: Option<Vec<_>> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            Some(Candidate {
+                route_id: format!("{i:010}"),
+                group: Group::Routed,
+                spend: vec![sats(lock_sat.saturating_add(indicative_fee(e, lock_sat)))?],
+                eta_s: eta_s(e),
+                atomicity: Atomicity::Hash,
+                custodial: false,
+                new_party: false,
+                onchain_txs: 2,
+                reusable_endpoint: true,
+            })
+        })
+        .collect();
+    let order: Option<Vec<usize>> = candidates
+        .and_then(|c| {
+            rank(
+                paykit_route::mode(Some(PaykitRouteMode::Fastest)),
+                &sats(lock_sat)?,
+                &[],
+                &Policy::default(),
+                c,
+            )
+            .ok()
+        })
+        .and_then(|ranked| ranked.iter().map(|c| c.route_id.parse().ok()).collect());
+    let Some(order) = order else {
+        return edges;
+    };
+    let mut edges: Vec<Option<SwapRouteEdge>> = edges.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| edges.get_mut(i)?.take())
+        .collect()
 }
 
 /// The better of a service leg and a swap that deliver the same amount, as Paykit's route solver
@@ -197,9 +249,52 @@ mod tests {
             edge("too-small", "reverse", 0, 10_000, 15_000),
             edge("min-too-high", "reverse", 0, 50_000, 1_000_000),
         ];
-        let ranked = rank_reverse_edges(edges, "btc-regtest-p2wpkh", 20_000, 1_000_000, 10_000);
+        let ranked = rank_reverse_edges(
+            edges,
+            "btc-regtest-p2wpkh",
+            20_000,
+            1_000_000,
+            10_000,
+            None,
+            |_| None,
+        );
         let names: Vec<_> = ranked.iter().map(|e| e.provider_pubky.as_str()).collect();
         assert_eq!(names, ["cheap", "expensive"]);
+    }
+
+    #[test]
+    fn fastest_asks_a_quicker_provider_beyond_the_three_cheapest() {
+        // Three slow providers and a quick one 150 sats dearer, within 1% of 20,000.
+        let edges: Vec<_> = [("a", 100), ("b", 101), ("c", 102), ("quick", 250)]
+            .into_iter()
+            .map(|(p, base)| edge(p, "reverse", base, 0, u64::MAX))
+            .collect();
+        let eta_s = |e: &SwapRouteEdge| {
+            Some(if e.provider_pubky == "quick" {
+                1_200
+            } else {
+                7_800
+            })
+        };
+        let providers = |mode| -> Vec<String> {
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                1_000_000,
+                500,
+                mode,
+                eta_s,
+            )
+            .into_iter()
+            .map(|e| e.provider_pubky)
+            .collect()
+        };
+        assert_eq!(providers(None), ["a", "b", "c"]);
+        assert_eq!(
+            providers(Some(PaykitRouteMode::Fastest)),
+            ["quick", "a", "b"]
+        );
     }
 
     #[test]
@@ -207,7 +302,15 @@ mod tests {
         let edges = vec![edge("p", "reverse", 100, 10_000, 1_000_000)];
         // 20,000 locked + 100 + 50 + 500 fee = 20,650.
         let rank = |spendable| {
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, spendable, 500)
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                spendable,
+                500,
+                None,
+                |_| None,
+            )
         };
         assert!(rank(20_649).is_empty());
         assert_eq!(rank(20_650).len(), 1);
@@ -328,13 +431,37 @@ mod tests {
         // 100 + 50 + 500 = 650 sats on 20,000 is 3.25%: under the 5% cap, over a 3% one.
         let edges = vec![edge("p", "reverse", 100, 10_000, 1_000_000)];
         assert_eq!(
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, 1_000_000, 500).len(),
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                1_000_000,
+                500,
+                None,
+                |_| None
+            )
+            .len(),
             1
         );
-        assert!(
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, 1_000_000, 300)
-                .is_empty()
-        );
-        assert!(rank_reverse_edges(edges, "btc-regtest-p2tr", 20_000, 1_000_000, 500).is_empty());
+        assert!(rank_reverse_edges(
+            edges.clone(),
+            "btc-regtest-p2wpkh",
+            20_000,
+            1_000_000,
+            300,
+            None,
+            |_| None
+        )
+        .is_empty());
+        assert!(rank_reverse_edges(
+            edges,
+            "btc-regtest-p2tr",
+            20_000,
+            1_000_000,
+            500,
+            None,
+            |_| None
+        )
+        .is_empty());
     }
 }

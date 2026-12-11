@@ -554,11 +554,15 @@ pub(super) mod tests {
         dearer.debit = PaykitAmount::sats(9_500);
         let mut short = to_usdt.clone();
         short.delivered = usdt(4_999_999);
+        // Cheaper, but with an atomicity the solver doesn't know.
+        let mut unknown = to_usdt.clone();
+        unknown.debit = PaykitAmount::sats(8_000);
+        unknown.atomicity = "custom".into();
         let mut request = request(
             &["usdt-arbitrum-address"],
             20_000,
             0,
-            vec![dearer, short, to_usdt],
+            vec![dearer, short, unknown, to_usdt],
         );
         request.amount = usdt(5_000_000);
         let PaykitRoute::Service { leg } = route(request) else {
