@@ -268,6 +268,8 @@ pub async fn route_paykit_payment(
         }
         _ => None,
     };
+    // Swap discovery takes a while, so the leg's quote may have gone stale meanwhile.
+    let service = service.filter(|leg| fresh(leg.valid_until_unix, now_ms()));
     Ok(
         router::cheaper_route(service, swap, request.mode, network).unwrap_or_else(|| {
             PaykitRoute::None {
@@ -361,6 +363,12 @@ async fn best_swap_route(
         lock_sat,
         lightning_spendable_sat,
         policy(network).max_fee_bps,
+        request.mode,
+        |edge| {
+            offers.get(&edge.provider_pubky).map(|offer| {
+                swap_eta_s(policy(network).effective_confirmations(offer.required_confirmations))
+            })
+        },
     );
     // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
     // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
@@ -474,8 +482,13 @@ where
     let mut asked = 0u32;
     let mut usable = vec![];
     for i in 0..count {
-        if one_at_a_time && !usable.is_empty() {
-            break;
+        if one_at_a_time {
+            // A quote that went stale while it was the only one doesn't end the search.
+            let now = now_ms();
+            usable.retain(|(_, _, _, until)| fresh(*until, now));
+            if !usable.is_empty() {
+                break;
+            }
         }
         let Some(answer) = quote(i).await else {
             continue;
@@ -1451,6 +1464,19 @@ mod tests {
         assert_eq!(first, (2, Some((2, HOUR_S))));
         let none = pick_quote(2, private, 20_000, |i| async move { answers(i) }).await;
         assert_eq!(none, (1, None));
+    }
+
+    #[tokio::test]
+    async fn most_private_asks_on_when_its_quote_went_stale() {
+        // The first quote expired long ago, so the second provider is asked and picked.
+        let stale =
+            |i: usize| async move { Some(Some((i, 20_000, HOUR_S, if i == 0 { 1 } else { 0 }))) };
+        let private = Some(PaykitRouteMode::MostPrivate);
+        assert_eq!(
+            pick_quote(3, private, 20_000, stale).await,
+            (2, Some((1, HOUR_S)))
+        );
+        assert_eq!(pick_quote(1, None, 20_000, stale).await, (1, None));
     }
 
     #[test]
