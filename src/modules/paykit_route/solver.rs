@@ -64,13 +64,25 @@ fn balance(spendable_sat: u64, eta_s: u64) -> DirectBalance {
     }
 }
 
-/// The solver's class for a leg's `atomicity`. The apps send `trusted` for Spark's operators,
-/// which is `operator`; another unknown spelling is the weakest class.
-pub(crate) fn atomicity(text: &str) -> Atomicity {
+/// The solver's class for a leg's `atomicity`, or `None` for a spelling it doesn't know, which
+/// makes the leg ineligible: Gate 3 fails closed. The apps send `trusted` for Spark's operators,
+/// which is `operator`.
+pub(crate) fn atomicity(text: &str) -> Option<Atomicity> {
     match text {
-        "trusted" => Atomicity::Operator,
-        other => Atomicity::parse(other).unwrap_or(Atomicity::ProviderTrusted),
+        "trusted" => Some(Atomicity::Operator),
+        other => Atomicity::parse(other),
     }
+}
+
+/// Expected seconds for a service leg to deliver to `endpoint` on `network`: a Lightning payment
+/// settles at once, an on-chain one after a confirmation; `None` for another asset.
+pub(crate) fn leg_eta_s(endpoint: &PaykitEndpoint, network: bitcoin::Network) -> Option<u64> {
+    let id = classify(endpoint, network).ok()?;
+    (id.asset == "btc").then_some(if id.rail == LIGHTNING_RAIL {
+        LIGHTNING_ETA_S
+    } else {
+        BITCOIN_CONFIRMATION_S
+    })
 }
 
 /// Route a bitcoin `request` at `now_ms` with the solver in the request's mode. The request must
@@ -108,10 +120,10 @@ pub(super) fn route_bitcoin(
                 endpoint: endpoint(&leg.endpoint.method_id, &leg.endpoint.value)?,
                 delivered_sat: leg.delivered.atomic,
                 debit_sat: leg.debit.atomic,
-                atomicity: atomicity(&leg.atomicity),
+                atomicity: atomicity(&leg.atomicity)?,
                 custodial: true,
                 valid_until_unix: (leg.valid_until_unix != 0).then_some(leg.valid_until_unix),
-                eta_s: None,
+                eta_s: leg_eta_s(&leg.endpoint, network),
             })
         })
         .collect();
