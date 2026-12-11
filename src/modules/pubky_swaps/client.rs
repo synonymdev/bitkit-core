@@ -374,14 +374,15 @@ async fn best_swap_route(
                 match quote_edge(client, identity, offer, lock_sat, network).await {
                     Ok(signed)
                         if signed.quote.total_sat <= lightning_spendable_sat
-                            && fresh(signed.quote.valid_until_unix, now_unix()) =>
+                            && fresh(signed.quote.valid_until_unix, now_ms()) =>
                     {
                         let total = signed.quote.total_sat;
                         let eta_s = swap_eta_s(
                             policy(network)
                                 .effective_confirmations(signed.quote.required_confirmations),
                         );
-                        Some(((signed, edge.provider_pubky.clone()), total, eta_s))
+                        let until = signed.quote.valid_until_unix;
+                        Some(((signed, edge.provider_pubky.clone()), total, eta_s, until))
                     }
                     Ok(_) => None,
                     Err(e) => {
@@ -438,9 +439,11 @@ async fn best_swap_route(
 const QUOTE_FRESHNESS_S: u64 = 5;
 
 /// Whether a quote valid until `valid_until_unix` (0: no expiry) still has the margin left at
-/// `now`.
-fn fresh(valid_until_unix: u64, now: u64) -> bool {
-    valid_until_unix == 0 || valid_until_unix >= now.saturating_add(QUOTE_FRESHNESS_S)
+/// `now_ms`, in milliseconds since the Unix epoch.
+fn fresh(valid_until_unix: u64, now_ms: u64) -> bool {
+    valid_until_unix == 0
+        || valid_until_unix.saturating_mul(1_000)
+            >= now_ms.saturating_add(QUOTE_FRESHNESS_S * 1_000)
 }
 
 /// Expected seconds for a swap to settle: the lockup's confirmations, then the claim's.
@@ -452,10 +455,11 @@ fn swap_eta_s(lockup_confirmations: u32) -> u64 {
 
 /// Ask for quotes `0..count` in order and pick one for delivering `delivered_sat`. `quote(i)` is
 /// `None` when candidate `i` could not be asked, `Some(None)` when it gave no usable quote, and
-/// otherwise the route with its debit and expected seconds. `MostPrivate` asks one at a time and
-/// stops at the first usable quote (solver-modes Section 4.3); the other modes ask every
-/// candidate and take the one the solver ranks first. Returns how many were asked, and the picked
-/// route with its expected seconds.
+/// otherwise the route with its debit, expected seconds and `valid_until_unix`. `MostPrivate`
+/// asks one at a time and stops at the first usable quote (solver-modes Section 4.3); the other
+/// modes ask every candidate. The pick is the quote the solver ranks first among those still
+/// fresh once all have answered. Returns how many were asked, and the picked route with its
+/// expected seconds.
 async fn pick_quote<T, F, Fut>(
     count: usize,
     mode: Option<PaykitRouteMode>,
@@ -464,7 +468,7 @@ async fn pick_quote<T, F, Fut>(
 ) -> (u32, Option<(T, u64)>)
 where
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = Option<Option<(T, u64, u64)>>>,
+    Fut: std::future::Future<Output = Option<Option<(T, u64, u64, u64)>>>,
 {
     let one_at_a_time = mode == Some(PaykitRouteMode::MostPrivate);
     let mut asked = 0u32;
@@ -479,6 +483,13 @@ where
         asked = asked.saturating_add(1);
         usable.extend(answer);
     }
+    // Asking a provider can take a while, so an earlier quote may have gone stale meanwhile.
+    let now = now_ms();
+    let usable = usable
+        .into_iter()
+        .filter(|(_, _, _, until)| fresh(*until, now))
+        .map(|(route, debit_sat, eta_s, _)| (route, debit_sat, eta_s))
+        .collect();
     (asked, ranked_first(mode, delivered_sat, usable))
 }
 
@@ -1422,12 +1433,12 @@ mod tests {
     const HOUR_S: u64 = 1_200;
 
     /// Candidates: no offer, a refused quote, a quote of 20,900 and one of 20,800.
-    fn answers(i: usize) -> Option<Option<(usize, u64, u64)>> {
+    fn answers(i: usize) -> Option<Option<(usize, u64, u64, u64)>> {
         [
             None,
             Some(None),
-            Some(Some((2, 20_900, HOUR_S))),
-            Some(Some((3, 20_800, HOUR_S))),
+            Some(Some((2, 20_900, HOUR_S, 0))),
+            Some(Some((3, 20_800, HOUR_S, 0))),
         ][i]
     }
 
@@ -1451,7 +1462,7 @@ mod tests {
         let pick = |mode| ranked_first(mode, 20_000, quotes()).map(|(i, _)| i);
         assert_eq!(pick(None), Some(0));
         assert_eq!(pick(Some(PaykitRouteMode::Fastest)), Some(1));
-        let same_hour = vec![(0, 20_300, swap_eta_s(1)), (1, 20_350, swap_eta_s(2))];
+        let same_hour = vec![(0, 20_300, swap_eta_s(2)), (1, 20_350, swap_eta_s(1))];
         let fastest = Some(PaykitRouteMode::Fastest);
         assert_eq!(
             ranked_first(fastest, 20_000, same_hour).map(|(i, _)| i),
@@ -1464,10 +1475,10 @@ mod tests {
 
     #[test]
     fn a_quote_about_to_expire_is_not_usable() {
-        assert!(fresh(0, 1_000));
-        assert!(fresh(1_005, 1_000));
-        assert!(!fresh(1_004, 1_000));
-        assert!(!fresh(1_000, 1_000));
+        assert!(fresh(0, 1_000_000));
+        assert!(fresh(1_005, 1_000_000));
+        assert!(!fresh(1_005, 1_000_001));
+        assert!(!fresh(1_000, 1_000_000));
     }
 
     fn listed_swap(mnemonic: &str, owner_ref: Option<String>) -> SwapStatusSnapshot {

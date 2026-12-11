@@ -7,6 +7,7 @@ use super::endpoints::{
     asset_decimals, balance_rail_known, classify, is_onchain, Identifier, LIGHTNING_RAIL,
 };
 use super::errors::PaykitRouteError;
+use super::solver::atomicity;
 use super::types::{
     PaykitAmount, PaykitEndpoint, PaykitRoute, PaykitRouteRequest, ServiceRouteLeg,
 };
@@ -190,6 +191,8 @@ fn best_service_leg(
             leg.debit.asset != leg.delivered.asset || leg.debit.atomic >= leg.delivered.atomic
         })
         .filter(|leg| leg.valid_until_unix == 0 || leg.valid_until_unix > now_unix)
+        // Gate 3 fails closed: a leg whose atomicity the solver doesn't know is ineligible.
+        .filter(|leg| atomicity(&leg.atomicity).is_some())
         .min_by_key(|leg| leg.debit.atomic)
         .cloned()
 }
