@@ -142,30 +142,26 @@ fn fastest_first(
         .collect()
 }
 
-/// The better of a service leg and a swap that deliver the same amount, as Paykit's route solver
-/// ranks them in `mode` (cheapest when none). In `cheapest` the one that debits less wins, and a
-/// hash-locked swap wins a tie, since the wallet trusts no one to complete it; so does a swap
-/// against a leg debiting another asset than bitcoin, which no rate prices. In `most_private` a
-/// swap beats a custodial leg. In `fastest` the quicker one wins within the solver's premium over
-/// the cheaper: the swap's `eta_s` is its own, the leg's follows its endpoint's rail. A leg whose
-/// `atomicity` the solver doesn't know is ineligible.
+/// The best of a service leg and swap quotes that deliver the same amount, each with its
+/// expected seconds, ranked together as Paykit's route solver ranks them in `mode` (cheapest when
+/// none). In `cheapest` the one that debits least wins, and a hash-locked swap wins a tie with a
+/// leg, since the wallet trusts no one to complete it; so does a swap against a leg debiting
+/// another asset than bitcoin, which no rate prices. In `most_private` a swap beats a custodial
+/// leg. In `fastest` the quickest wins within the solver's premium over the cheapest: a leg's
+/// `eta_s` follows its endpoint's rail. A leg whose `atomicity` the solver doesn't know is
+/// ineligible.
 pub(crate) fn cheaper_route(
     service: Option<ServiceRouteLeg>,
-    swap: Option<(PubkySwapRouteQuote, u64)>,
+    swaps: Vec<(PubkySwapRouteQuote, u64)>,
     mode: Option<PaykitRouteMode>,
     network: bitcoin::Network,
 ) -> Option<PaykitRoute> {
     let service = service.filter(|leg| paykit_route::atomicity(&leg.atomicity).is_some());
-    let swap_eta_s = swap.as_ref().map(|(_, eta_s)| *eta_s);
-    let swap = swap.map(|(quote, _)| quote);
-    let (leg, quote) = match (service, swap) {
-        (Some(leg), Some(quote)) => (leg, quote),
-        (Some(leg), None) => return Some(PaykitRoute::Service { leg }),
-        (None, Some(quote)) => return Some(PaykitRoute::Swap { quote }),
-        (None, None) => return None,
+    let Some(delivered_sat) = swaps.first().map(|(quote, _)| quote.delivered_sat) else {
+        return service.map(|leg| PaykitRoute::Service { leg });
     };
-    let candidate = |route_id: &str, spend, eta_s, atomicity, custodial, onchain_txs| Candidate {
-        route_id: route_id.into(),
+    let candidate = |route_id: String, spend, eta_s, atomicity, custodial, onchain_txs| Candidate {
+        route_id,
         group: Group::Routed,
         spend,
         eta_s,
@@ -175,39 +171,49 @@ pub(crate) fn cheaper_route(
         onchain_txs,
         reusable_endpoint: true,
     };
-    let leg_spend = (leg.debit.asset == "btc" && leg.delivered.asset == "btc")
-        .then(|| sats(leg.debit.atomic))
-        .flatten()
-        .into_iter()
-        .collect();
-    let ranked = rank(
+    let mut candidates = vec![];
+    if let Some(leg) = &service {
+        let leg_spend = (leg.debit.asset == "btc" && leg.delivered.asset == "btc")
+            .then(|| sats(leg.debit.atomic))
+            .flatten()
+            .into_iter()
+            .collect();
+        candidates.push(candidate(
+            "service".into(),
+            leg_spend,
+            paykit_route::leg_eta_s(&leg.endpoint, network),
+            paykit_route::atomicity(&leg.atomicity)?,
+            true,
+            1,
+        ));
+    }
+    for (i, (quote, eta_s)) in swaps.iter().enumerate() {
+        // Zero-padded, so equal quotes keep the order they were asked in. The provider's lockup
+        // and the wallet's claim are its on-chain transactions.
+        candidates.push(candidate(
+            format!("swap-{i:010}"),
+            vec![sats(quote.debit_sat)?],
+            Some(*eta_s),
+            Atomicity::Hash,
+            false,
+            2,
+        ));
+    }
+    let first = rank(
         paykit_route::mode(mode),
-        &sats(quote.delivered_sat)?,
+        &sats(delivered_sat)?,
         &[],
         &Policy::default(),
-        vec![
-            candidate(
-                "service",
-                leg_spend,
-                paykit_route::leg_eta_s(&leg.endpoint, network),
-                paykit_route::atomicity(&leg.atomicity)?,
-                true,
-                1,
-            ),
-            // The provider's lockup and the wallet's claim.
-            candidate(
-                "swap",
-                vec![sats(quote.debit_sat)?],
-                swap_eta_s,
-                Atomicity::Hash,
-                false,
-                2,
-            ),
-        ],
-    );
-    Some(match ranked.ok()?.first()?.route_id.as_str() {
-        "swap" => PaykitRoute::Swap { quote },
-        _ => PaykitRoute::Service { leg },
+        candidates,
+    )
+    .ok()?
+    .into_iter()
+    .next()?;
+    Some(match first.route_id.strip_prefix("swap-") {
+        Some(i) => PaykitRoute::Swap {
+            quote: swaps.into_iter().nth(i.parse().ok()?)?.0,
+        },
+        None => PaykitRoute::Service { leg: service? },
     })
 }
 
@@ -368,12 +374,12 @@ mod tests {
     fn picks_the_route_with_the_lower_fee_and_the_swap_on_a_tie() {
         let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_500, 0);
         let pick =
-            |swap_fee| cheaper_route(Some(service.clone()), Some(swap(swap_fee)), None, REGTEST);
+            |swap_fee| cheaper_route(Some(service.clone()), vec![swap(swap_fee)], None, REGTEST);
         assert!(matches!(pick(499), Some(PaykitRoute::Swap { .. })));
         assert!(matches!(pick(500), Some(PaykitRoute::Swap { .. })));
         assert!(matches!(pick(501), Some(PaykitRoute::Service { .. })));
         assert!(matches!(
-            cheaper_route(Some(service.clone()), None, None, REGTEST),
+            cheaper_route(Some(service.clone()), vec![], None, REGTEST),
             Some(PaykitRoute::Service { .. })
         ));
         // No rate compares a leg debiting USDT with a swap's sats fee, so the swap wins.
@@ -384,16 +390,16 @@ mod tests {
             atomic: 1,
         };
         assert!(matches!(
-            cheaper_route(Some(usdt_debit), Some(swap(10_000)), None, REGTEST),
+            cheaper_route(Some(usdt_debit), vec![swap(10_000)], None, REGTEST),
             Some(PaykitRoute::Swap { .. })
         ));
-        assert!(cheaper_route(None, None, None, REGTEST).is_none());
+        assert!(cheaper_route(None, vec![], None, REGTEST).is_none());
     }
 
     #[test]
     fn most_private_takes_a_dearer_swap_over_a_custodial_leg() {
         let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_500, 0);
-        let pick = |mode| cheaper_route(Some(service.clone()), Some(swap(900)), mode, REGTEST);
+        let pick = |mode| cheaper_route(Some(service.clone()), vec![swap(900)], mode, REGTEST);
         assert!(matches!(pick(None), Some(PaykitRoute::Service { .. })));
         assert!(matches!(
             pick(Some(PaykitRouteMode::MostPrivate)),
@@ -408,13 +414,47 @@ mod tests {
         let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_150, 0);
         let fastest = Some(PaykitRouteMode::Fastest);
         assert!(matches!(
-            cheaper_route(Some(service.clone()), Some(swap(100)), None, REGTEST),
+            cheaper_route(Some(service.clone()), vec![swap(100)], None, REGTEST),
             Some(PaykitRoute::Swap { .. })
         ));
         assert!(matches!(
-            cheaper_route(Some(service), Some(swap(100)), fastest, REGTEST),
+            cheaper_route(Some(service), vec![swap(100)], fastest, REGTEST),
             Some(PaykitRoute::Service { .. })
         ));
+    }
+
+    #[test]
+    fn fastest_takes_a_quicker_quote_within_the_premium() {
+        // 50 sats dearer on a 20,000-sat payment is within the solver's 1% premium.
+        let quote = |fee, eta_s| (swap_quote(fee), eta_s);
+        let pick = |mode, swaps: Vec<_>| match cheaper_route(None, swaps, mode, REGTEST) {
+            Some(PaykitRoute::Swap { quote }) => quote.total_fee_sat,
+            route => panic!("expected a swap, got {route:?}"),
+        };
+        let fastest = Some(PaykitRouteMode::Fastest);
+        let quotes = || vec![quote(300, 7_800), quote(350, 1_200)];
+        assert_eq!(pick(None, quotes()), 300);
+        assert_eq!(pick(fastest, quotes()), 350);
+        // Two lockup confirmations and one both settle within the hour, where cost decides.
+        assert_eq!(
+            pick(fastest, vec![quote(300, 1_800), quote(350, 1_200)]),
+            300
+        );
+        // Beyond the premium the cheaper quote wins.
+        assert_eq!(
+            pick(fastest, vec![quote(300, 7_800), quote(600, 1_200)]),
+            300
+        );
+        // The premium is over the cheapest route of all, not the quickest swap: a leg 250 sats
+        // over the cheapest swap is out, though within 1% of the quicker one.
+        let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_350, 0);
+        let route = cheaper_route(
+            Some(service),
+            vec![quote(100, 7_800), quote(250, 1_200)],
+            fastest,
+            REGTEST,
+        );
+        assert!(matches!(route, Some(PaykitRoute::Swap { quote }) if quote.total_fee_sat == 250));
     }
 
     #[test]
@@ -422,10 +462,10 @@ mod tests {
         let mut service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_000, 0);
         service.atomicity = "custom".into();
         assert!(matches!(
-            cheaper_route(Some(service.clone()), Some(swap(500)), None, REGTEST),
+            cheaper_route(Some(service.clone()), vec![swap(500)], None, REGTEST),
             Some(PaykitRoute::Swap { .. })
         ));
-        assert!(cheaper_route(Some(service), None, None, REGTEST).is_none());
+        assert!(cheaper_route(Some(service), vec![], None, REGTEST).is_none());
     }
 
     #[test]
