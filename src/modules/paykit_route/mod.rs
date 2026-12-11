@@ -13,7 +13,7 @@ pub(crate) use endpoints::{network_label, LIGHTNING_RAIL};
 pub use errors::PaykitRouteError;
 pub(crate) use router::onchain_endpoint;
 pub use router::route_payment;
-pub(crate) use solver::{atomicity, mode, sats};
+pub(crate) use solver::{atomicity, leg_eta_s, mode, sats};
 pub use types::{
     PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,
     PaykitRoute, PaykitRouteMode, PaykitRouteRequest, ServiceRouteLeg, SkippedPaykitEndpoint,

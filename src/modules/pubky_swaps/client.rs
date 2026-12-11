@@ -38,6 +38,8 @@ use super::store::{self, SwapRecord};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
 use crate::modules::paykit_route::{self, PaykitRouteMode};
+use paykit_solver::bitcoin::BITCOIN_CONFIRMATION_S;
+use paykit_solver::{rank, Atomicity, Candidate, Group, Policy};
 
 /// The offer feature for requests over `direct/1`, which signed negotiation needs beside
 /// `paykit-cap-v1`. swap-common names no constant for it.
@@ -267,30 +269,33 @@ pub async fn route_paykit_payment(
         _ => None,
     };
     Ok(
-        router::cheaper_route(service, swap, request.mode).unwrap_or_else(|| PaykitRoute::None {
-            reason: if onchain.is_none() {
-                "No balance can reach an endpoint this contact accepts."
-            } else if request.providers.is_empty() {
-                "No swap provider is set up."
-            } else if network == bitcoin::Network::Bitcoin {
-                "Swap routes are not available on mainnet yet."
-            } else {
-                "No swap provider can route this payment right now."
+        router::cheaper_route(service, swap, request.mode, network).unwrap_or_else(|| {
+            PaykitRoute::None {
+                reason: if onchain.is_none() {
+                    "No balance can reach an endpoint this contact accepts."
+                } else if request.providers.is_empty() {
+                    "No swap provider is set up."
+                } else if network == bitcoin::Network::Bitcoin {
+                    "Swap routes are not available on mainnet yet."
+                } else {
+                    "No swap provider can route this payment right now."
+                }
+                .into(),
             }
-            .into(),
         }),
     )
 }
 
-/// The cheapest firm quote from the trusted Pubky Swaps providers for delivering the request's
-/// amount to `onchain`, cached for `commit_route`.
+/// The firm quote from the trusted Pubky Swaps providers that the request's mode picks for
+/// delivering its amount to `onchain`, with its expected seconds to settle, cached for
+/// `commit_route`.
 async fn best_swap_route(
     request: &PaykitRouteRequest,
     onchain: PaykitEndpoint,
     network: bitcoin::Network,
     mnemonic: &str,
     bip39_passphrase: Option<&str>,
-) -> Result<Option<PubkySwapRouteQuote>, PubkySwapError> {
+) -> Result<Option<(PubkySwapRouteQuote, u64)>, PubkySwapError> {
     // The claim is broadcast at one fee and only rebroadcast, never bumped: until it can be, a
     // claim stuck below the market could lose the whole debit, so mainnet takes no swap route.
     // Service legs still route there.
@@ -359,18 +364,24 @@ async fn best_swap_route(
     );
     // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
     // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
-    // every ranked provider and take the cheapest.
-    let one_at_a_time = request.mode == Some(PaykitRouteMode::MostPrivate);
-    let (asked, best) = pick_quote(ranked.len(), one_at_a_time, |i| {
+    // every ranked provider and take the quote the solver ranks first.
+    let (asked, best) = pick_quote(ranked.len(), request.mode, amount, |i| {
         let (client, identity, edge) = (&client, &identity, &ranked[i]);
         let offer = offers.get(&edge.provider_pubky);
         async move {
             let offer = offer?;
             Some(
                 match quote_edge(client, identity, offer, lock_sat, network).await {
-                    Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
+                    Ok(signed)
+                        if signed.quote.total_sat <= lightning_spendable_sat
+                            && fresh(signed.quote.valid_until_unix, now_unix()) =>
+                    {
                         let total = signed.quote.total_sat;
-                        Some(((signed, edge.provider_pubky.clone()), total))
+                        let eta_s = swap_eta_s(
+                            policy(network)
+                                .effective_confirmations(signed.quote.required_confirmations),
+                        );
+                        Some(((signed, edge.provider_pubky.clone()), total, eta_s))
                     }
                     Ok(_) => None,
                     Err(e) => {
@@ -384,7 +395,7 @@ async fn best_swap_route(
     .await;
     client.close().await;
 
-    let Some((signed, provider)) = best else {
+    let Some(((signed, provider), eta_s)) = best else {
         return Ok(None);
     };
     let quote = signed.quote.clone();
@@ -419,34 +430,96 @@ async fn best_swap_route(
             takes_wake: signed.takes_wake,
         },
     );
-    Ok(Some(route))
+    Ok(Some((route, eta_s)))
 }
 
-/// Ask for quotes in rank order and keep the cheapest usable one, or only the first usable one
-/// when `one_at_a_time`. `quote(i)` is `None` for a candidate it doesn't ask, else what the
-/// provider answered: `Some((route, total_sat))` for a usable quote. Returns how many it asked.
-async fn pick_quote<T, F, Fut>(count: usize, one_at_a_time: bool, mut quote: F) -> (u32, Option<T>)
+/// Seconds of validity a quote must have left to count, so the wallet can still commit to it:
+/// the margin `paykit-solver` keeps for a service leg's quote.
+const QUOTE_FRESHNESS_S: u64 = 5;
+
+/// Whether a quote valid until `valid_until_unix` (0: no expiry) still has the margin left at
+/// `now`.
+fn fresh(valid_until_unix: u64, now: u64) -> bool {
+    valid_until_unix == 0 || valid_until_unix >= now.saturating_add(QUOTE_FRESHNESS_S)
+}
+
+/// Expected seconds for a swap to settle: the lockup's confirmations, then the claim's.
+fn swap_eta_s(lockup_confirmations: u32) -> u64 {
+    u64::from(lockup_confirmations)
+        .saturating_add(1)
+        .saturating_mul(BITCOIN_CONFIRMATION_S)
+}
+
+/// Ask for quotes `0..count` in order and pick one for delivering `delivered_sat`. `quote(i)` is
+/// `None` when candidate `i` could not be asked, `Some(None)` when it gave no usable quote, and
+/// otherwise the route with its debit and expected seconds. `MostPrivate` asks one at a time and
+/// stops at the first usable quote (solver-modes Section 4.3); the other modes ask every
+/// candidate and take the one the solver ranks first. Returns how many were asked, and the picked
+/// route with its expected seconds.
+async fn pick_quote<T, F, Fut>(
+    count: usize,
+    mode: Option<PaykitRouteMode>,
+    delivered_sat: u64,
+    mut quote: F,
+) -> (u32, Option<(T, u64)>)
 where
     F: FnMut(usize) -> Fut,
-    Fut: std::future::Future<Output = Option<Option<(T, u64)>>>,
+    Fut: std::future::Future<Output = Option<Option<(T, u64, u64)>>>,
 {
+    let one_at_a_time = mode == Some(PaykitRouteMode::MostPrivate);
     let mut asked = 0u32;
-    let mut best: Option<(T, u64)> = None;
+    let mut usable = vec![];
     for i in 0..count {
-        if one_at_a_time && best.is_some() {
+        if one_at_a_time && !usable.is_empty() {
             break;
         }
         let Some(answer) = quote(i).await else {
             continue;
         };
         asked = asked.saturating_add(1);
-        if let Some((route, total)) = answer {
-            if best.as_ref().is_none_or(|(_, b)| total < *b) {
-                best = Some((route, total));
-            }
-        }
+        usable.extend(answer);
     }
-    (asked, best.map(|(route, _)| route))
+    (asked, ranked_first(mode, delivered_sat, usable))
+}
+
+/// The route, with its expected seconds, that the solver ranks first in `mode` among `usable`
+/// quotes, each a hash-locked swap with its debit and expected seconds.
+fn ranked_first<T>(
+    mode: Option<PaykitRouteMode>,
+    delivered_sat: u64,
+    mut usable: Vec<(T, u64, u64)>,
+) -> Option<(T, u64)> {
+    let candidates = usable
+        .iter()
+        .enumerate()
+        .map(|(i, (_, debit_sat, eta_s))| {
+            Some(Candidate {
+                // Zero-padded, so equal quotes keep the order they were asked in.
+                route_id: format!("{i:010}"),
+                group: Group::Routed,
+                spend: vec![paykit_route::sats(*debit_sat)?],
+                eta_s: Some(*eta_s),
+                atomicity: Atomicity::Hash,
+                custodial: false,
+                new_party: false,
+                // The provider's lockup and the wallet's claim.
+                onchain_txs: 2,
+                reusable_endpoint: true,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let first = rank(
+        paykit_route::mode(mode),
+        &paykit_route::sats(delivered_sat)?,
+        &[],
+        &Policy::default(),
+        candidates,
+    )
+    .ok()?
+    .into_iter()
+    .next()?;
+    let (route, _, eta_s) = usable.swap_remove(first.route_id.parse().ok()?);
+    Some((route, eta_s))
 }
 
 fn is_pending(reply: &Result<(SwapMessage, CapMessage), PubkySwapError>) -> bool {
@@ -1346,19 +1419,55 @@ mod tests {
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
     const PAYOUT: &str = "bcrt1qdp8zwu9xk08p3dvkz4qyavmfaadkr4lnvwfah2";
 
-    /// Candidates: no offer, a refused quote, a quote of 900 and one of 800.
-    fn answers(i: usize) -> Option<Option<(usize, u64)>> {
-        [None, Some(None), Some(Some((2, 900))), Some(Some((3, 800)))][i]
+    const HOUR_S: u64 = 1_200;
+
+    /// Candidates: no offer, a refused quote, a quote of 20,900 and one of 20,800.
+    fn answers(i: usize) -> Option<Option<(usize, u64, u64)>> {
+        [
+            None,
+            Some(None),
+            Some(Some((2, 20_900, HOUR_S))),
+            Some(Some((3, 20_800, HOUR_S))),
+        ][i]
     }
 
     #[tokio::test]
     async fn most_private_stops_at_the_first_usable_quote() {
-        let all = pick_quote(4, false, |i| async move { answers(i) }).await;
-        assert_eq!(all, (3, Some(3)));
-        let private = pick_quote(4, true, |i| async move { answers(i) }).await;
-        assert_eq!(private, (2, Some(2)));
-        let none = pick_quote(2, true, |i| async move { answers(i) }).await;
+        let private = Some(PaykitRouteMode::MostPrivate);
+        let all = pick_quote(4, None, 20_000, |i| async move { answers(i) }).await;
+        assert_eq!(all, (3, Some((3, HOUR_S))));
+        let first = pick_quote(4, private, 20_000, |i| async move { answers(i) }).await;
+        assert_eq!(first, (2, Some((2, HOUR_S))));
+        let none = pick_quote(2, private, 20_000, |i| async move { answers(i) }).await;
         assert_eq!(none, (1, None));
+    }
+
+    #[test]
+    fn fastest_takes_a_quicker_quote_within_the_premium() {
+        // 50 sats dearer on a 20,000-sat payment is within the solver's 1% premium. Two lockup
+        // confirmations and three both settle within the hour, where cost decides.
+        let slow = swap_eta_s(12);
+        let quotes = || vec![(0, 20_300, slow), (1, 20_350, swap_eta_s(1))];
+        let pick = |mode| ranked_first(mode, 20_000, quotes()).map(|(i, _)| i);
+        assert_eq!(pick(None), Some(0));
+        assert_eq!(pick(Some(PaykitRouteMode::Fastest)), Some(1));
+        let same_hour = vec![(0, 20_300, swap_eta_s(1)), (1, 20_350, swap_eta_s(2))];
+        let fastest = Some(PaykitRouteMode::Fastest);
+        assert_eq!(
+            ranked_first(fastest, 20_000, same_hour).map(|(i, _)| i),
+            Some(0)
+        );
+        // Beyond the premium the cheaper quote wins.
+        let dear = vec![(0, 20_300, slow), (1, 20_600, swap_eta_s(1))];
+        assert_eq!(ranked_first(fastest, 20_000, dear).map(|(i, _)| i), Some(0));
+    }
+
+    #[test]
+    fn a_quote_about_to_expire_is_not_usable() {
+        assert!(fresh(0, 1_000));
+        assert!(fresh(1_005, 1_000));
+        assert!(!fresh(1_004, 1_000));
+        assert!(!fresh(1_000, 1_000));
     }
 
     fn listed_swap(mnemonic: &str, owner_ref: Option<String>) -> SwapStatusSnapshot {
