@@ -37,7 +37,8 @@ use super::router;
 use super::store::{self, SwapRecord};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
-use crate::modules::paykit_route;
+use crate::modules::paykit_route::{self, PaykitRouteMode};
+use paykit_solver::bitcoin::BITCOIN_CONFIRMATION_S;
 
 /// The offer feature for requests over `direct/1`, which signed negotiation needs beside
 /// `paykit-cap-v1`. swap-common names no constant for it.
@@ -88,6 +89,12 @@ fn now_unix() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
 fn policy(network: bitcoin::Network) -> ClientPolicy {
@@ -220,6 +227,23 @@ fn negotiates_signed(offer: &SwapOffer) -> bool {
         .all(|feature| offer.features.iter().any(|f| f == feature))
 }
 
+/// The service leg `paykit_route` picks for `request` now, or, as `Err`, the route it picks when
+/// that is neither a leg nor none.
+fn service_leg(
+    request: &PaykitRouteRequest,
+    network: bitcoin::Network,
+) -> Result<Result<Option<ServiceRouteLeg>, PaykitRoute>, PubkySwapError> {
+    Ok(
+        match paykit_route::route_payment(request, network, now_ms())
+            .map_err(PubkySwapError::invalid)?
+        {
+            PaykitRoute::Service { leg } => Ok(Some(leg)),
+            PaykitRoute::None { .. } => Ok(None),
+            route => Err(route),
+        },
+    )
+}
+
 /// Pick the route for a Paykit payment. The user never picks a swap: one is used only when no
 /// rail the wallet holds reaches an endpoint the contact published.
 pub async fn route_paykit_payment(
@@ -228,19 +252,18 @@ pub async fn route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
-    let service = match paykit_route::route_payment(&request, network, now_unix())
-        .map_err(PubkySwapError::invalid)?
-    {
-        PaykitRoute::Service { leg } => Some(leg),
-        PaykitRoute::None { .. } => None,
-        route => return Ok(route),
+    let service = match service_leg(&request, network)? {
+        Ok(leg) => leg,
+        Err(route) => return Ok(route),
     };
     // A swap delivers bitcoin on chain, so only a bitcoin amount takes one.
     let onchain = (request.amount.asset == "btc")
         .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
         .flatten();
-    let swap = match &onchain {
-        Some(onchain) if !request.providers.is_empty() => {
+    let discovers = onchain.is_some() && !request.providers.is_empty();
+    let mut swap_error = None;
+    let swaps = match &onchain {
+        Some(onchain) if discovers => {
             match best_swap_route(
                 &request,
                 onchain.clone(),
@@ -250,46 +273,63 @@ pub async fn route_paykit_payment(
             )
             .await
             {
-                Ok(swap) => swap,
+                Ok(swaps) => swaps,
                 Err(e) if service.is_some() => {
                     log::warn!("pubky swaps: no swap route, paying through a service: {e}");
-                    None
+                    swap_error = Some(e);
+                    vec![]
                 }
                 Err(e) => return Err(e),
             }
         }
-        _ => None,
+        _ => vec![],
     };
+    // Swap discovery takes a while, so the leg's quote may have gone stale meanwhile: pick the
+    // leg again.
+    let service = if discovers {
+        match service_leg(&request, network)? {
+            Ok(leg) => leg,
+            Err(route) => return Ok(route),
+        }
+    } else {
+        service
+    };
+    if let (None, true, Some(e)) = (&service, swaps.is_empty(), swap_error) {
+        return Err(e);
+    }
     Ok(
-        router::cheaper_route(service, swap).unwrap_or_else(|| PaykitRoute::None {
-            reason: if onchain.is_none() {
-                "No balance can reach an endpoint this contact accepts."
-            } else if request.providers.is_empty() {
-                "No swap provider is set up."
-            } else if network == bitcoin::Network::Bitcoin {
-                "Swap routes are not available on mainnet yet."
-            } else {
-                "No swap provider can route this payment right now."
+        router::cheaper_route(service, swaps, request.mode, network).unwrap_or_else(|| {
+            PaykitRoute::None {
+                reason: if onchain.is_none() {
+                    "No balance can reach an endpoint this contact accepts."
+                } else if request.providers.is_empty() {
+                    "No swap provider is set up."
+                } else if network == bitcoin::Network::Bitcoin {
+                    "Swap routes are not available on mainnet yet."
+                } else {
+                    "No swap provider can route this payment right now."
+                }
+                .into(),
             }
-            .into(),
         }),
     )
 }
 
-/// The cheapest firm quote from the trusted Pubky Swaps providers for delivering the request's
-/// amount to `onchain`, cached for `commit_route`.
+/// The usable firm quotes from the trusted Pubky Swaps providers for delivering the request's
+/// amount to `onchain`, each with its expected seconds to settle and cached for `commit_route`;
+/// `MostPrivate` stops at the first.
 async fn best_swap_route(
     request: &PaykitRouteRequest,
     onchain: PaykitEndpoint,
     network: bitcoin::Network,
     mnemonic: &str,
     bip39_passphrase: Option<&str>,
-) -> Result<Option<PubkySwapRouteQuote>, PubkySwapError> {
+) -> Result<Vec<(PubkySwapRouteQuote, u64)>, PubkySwapError> {
     // The claim is broadcast at one fee and only rebroadcast, never bumped: until it can be, a
     // claim stuck below the market could lose the whole debit, so mainnet takes no swap route.
     // Service legs still route there.
     if network == bitcoin::Network::Bitcoin {
-        return Ok(None);
+        return Ok(vec![]);
     }
     let amount = request.amount.atomic;
     let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
@@ -350,65 +390,145 @@ async fn best_swap_route(
         lock_sat,
         lightning_spendable_sat,
         policy(network).max_fee_bps,
+        request.mode.map(|mode| (mode, amount)),
+        |edge| {
+            offers.get(&edge.provider_pubky).map(|offer| {
+                swap_eta_s(policy(network).effective_confirmations(offer.required_confirmations))
+            })
+        },
     );
-    let asked = ranked.len() as u32;
-
-    let mut best: Option<(SignedRoute, String)> = None;
-    for edge in &ranked {
-        let Some(offer) = offers.get(&edge.provider_pubky) else {
-            continue;
-        };
-        match quote_edge(&client, &identity, offer, lock_sat, network).await {
-            Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
-                if best
-                    .as_ref()
-                    .is_none_or(|(b, _)| signed.quote.total_sat < b.quote.total_sat)
-                {
-                    best = Some((signed, edge.provider_pubky.clone()));
-                }
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("pubky swaps: no quote from {}: {e}", edge.provider_pubky),
+    // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
+    // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
+    // every ranked provider and take the quote the solver ranks first.
+    let (asked, usable) = pick_quote(ranked.len(), request.mode, |i| {
+        let (client, identity, edge) = (&client, &identity, &ranked[i]);
+        let offer = offers.get(&edge.provider_pubky);
+        async move {
+            let offer = offer?;
+            Some(
+                match quote_edge(client, identity, offer, lock_sat, network).await {
+                    Ok(signed)
+                        if signed.quote.total_sat <= lightning_spendable_sat
+                            && fresh(signed.quote.valid_until_unix, now_ms()) =>
+                    {
+                        let eta_s = swap_eta_s(
+                            policy(network)
+                                .effective_confirmations(signed.quote.required_confirmations),
+                        );
+                        let until = signed.quote.valid_until_unix;
+                        Some(((signed, edge.provider_pubky.clone()), eta_s, until))
+                    }
+                    Ok(_) => None,
+                    Err(e) => {
+                        log::warn!("pubky swaps: no quote from {}: {e}", edge.provider_pubky);
+                        None
+                    }
+                },
+            )
         }
-    }
+    })
+    .await;
     client.close().await;
 
-    let Some((signed, provider)) = best else {
-        return Ok(None);
-    };
-    let quote = signed.quote.clone();
-    let route = PubkySwapRouteQuote {
-        provider_pubky: provider,
-        // The wallet's own id for this route: two providers may pick the same quote id.
-        quote_id: Uuid::new_v4().to_string(),
-        endpoint: onchain,
-        delivered_sat: amount,
-        lock_sat,
-        debit_sat: quote.total_sat,
-        service_fee_sat: quote.service_fee_sat,
-        provider_onchain_fee_sat: quote.onchain_fee_sat,
-        claim_fee_sat,
-        total_fee_sat: quote.total_sat.saturating_sub(amount),
-        atomicity: "hash".into(),
-        valid_until_unix: quote.valid_until_unix,
-        providers_quoted: asked,
-    };
     let mut quotes = QUOTES.lock().unwrap();
     let now = now_unix();
     quotes.retain(|_, cached| !cached.quote.is_expired(now));
-    quotes.insert(
-        route.quote_id.clone(),
-        CachedQuote {
-            route: route.clone(),
-            quote,
-            network,
-            request: signed.request,
-            signed: signed.signed,
-            delegated_signer: signed.delegated_signer,
-            takes_wake: signed.takes_wake,
-        },
-    );
-    Ok(Some(route))
+    let mut routes = vec![];
+    for ((signed, provider), eta_s) in usable {
+        let quote = signed.quote.clone();
+        let route = PubkySwapRouteQuote {
+            provider_pubky: provider,
+            // The wallet's own id for this route: two providers may pick the same quote id.
+            quote_id: Uuid::new_v4().to_string(),
+            endpoint: onchain.clone(),
+            delivered_sat: amount,
+            lock_sat,
+            debit_sat: quote.total_sat,
+            service_fee_sat: quote.service_fee_sat,
+            provider_onchain_fee_sat: quote.onchain_fee_sat,
+            claim_fee_sat,
+            total_fee_sat: quote.total_sat.saturating_sub(amount),
+            atomicity: "hash".into(),
+            valid_until_unix: quote.valid_until_unix,
+            providers_quoted: asked,
+        };
+        quotes.insert(
+            route.quote_id.clone(),
+            CachedQuote {
+                route: route.clone(),
+                quote,
+                network,
+                request: signed.request,
+                signed: signed.signed,
+                delegated_signer: signed.delegated_signer,
+                takes_wake: signed.takes_wake,
+            },
+        );
+        routes.push((route, eta_s));
+    }
+    Ok(routes)
+}
+
+/// Seconds of validity a quote must have left to count, so the wallet can still commit to it:
+/// the margin `paykit-solver` keeps for a service leg's quote.
+const QUOTE_FRESHNESS_S: u64 = 5;
+
+/// Whether a quote valid until `valid_until_unix` (0: no expiry) still has the margin left at
+/// `now_ms`, in milliseconds since the Unix epoch.
+fn fresh(valid_until_unix: u64, now_ms: u64) -> bool {
+    valid_until_unix == 0
+        || valid_until_unix.saturating_mul(1_000)
+            >= now_ms.saturating_add(QUOTE_FRESHNESS_S * 1_000)
+}
+
+/// Expected seconds for a swap to settle: the lockup's confirmations, then the claim's.
+fn swap_eta_s(lockup_confirmations: u32) -> u64 {
+    u64::from(lockup_confirmations)
+        .saturating_add(1)
+        .saturating_mul(BITCOIN_CONFIRMATION_S)
+}
+
+/// Ask for quotes `0..count` in order. `quote(i)` is
+/// `None` when candidate `i` could not be asked, `Some(None)` when it gave no usable quote, and
+/// otherwise the route with its expected seconds and `valid_until_unix`. `MostPrivate`
+/// asks one at a time and stops at the first usable quote (solver-modes Section 4.3); the other
+/// modes ask every candidate. Returns how many were asked, and the usable quotes still fresh once
+/// all have answered, each route with its expected seconds, in the order they were asked.
+async fn pick_quote<T, F, Fut>(
+    count: usize,
+    mode: Option<PaykitRouteMode>,
+    mut quote: F,
+) -> (u32, Vec<(T, u64)>)
+where
+    F: FnMut(usize) -> Fut,
+    Fut: std::future::Future<Output = Option<Option<(T, u64, u64)>>>,
+{
+    let one_at_a_time = mode == Some(PaykitRouteMode::MostPrivate);
+    let mut asked = 0u32;
+    let mut usable = vec![];
+    for i in 0..count {
+        if one_at_a_time {
+            // A quote that went stale while it was the only one doesn't end the search.
+            let now = now_ms();
+            usable.retain(|(_, _, until)| fresh(*until, now));
+            if !usable.is_empty() {
+                break;
+            }
+        }
+        let Some(answer) = quote(i).await else {
+            continue;
+        };
+        asked = asked.saturating_add(1);
+        usable.extend(answer);
+    }
+    // Asking a provider can take a while, so an earlier quote may have gone stale meanwhile.
+    let now = now_ms();
+    let usable = usable
+        .into_iter()
+        .filter(|(_, _, until)| fresh(*until, now))
+        .map(|(route, eta_s, _)| (route, eta_s))
+        .collect();
+    (asked, usable)
 }
 
 fn is_pending(reply: &Result<(SwapMessage, CapMessage), PubkySwapError>) -> bool {
@@ -1308,6 +1428,46 @@ mod tests {
         "legal winner thank year wave sausage worth useful legal winner thank yellow";
     const PAYOUT: &str = "bcrt1qdp8zwu9xk08p3dvkz4qyavmfaadkr4lnvwfah2";
 
+    const HOUR_S: u64 = 1_200;
+
+    /// Candidates: no offer, a refused quote and two usable quotes.
+    fn answers(i: usize) -> Option<Option<(usize, u64, u64)>> {
+        [
+            None,
+            Some(None),
+            Some(Some((2, HOUR_S, 0))),
+            Some(Some((3, HOUR_S, 0))),
+        ][i]
+    }
+
+    #[tokio::test]
+    async fn most_private_stops_at_the_first_usable_quote() {
+        let private = Some(PaykitRouteMode::MostPrivate);
+        let all = pick_quote(4, None, |i| async move { answers(i) }).await;
+        assert_eq!(all, (3, vec![(2, HOUR_S), (3, HOUR_S)]));
+        let first = pick_quote(4, private, |i| async move { answers(i) }).await;
+        assert_eq!(first, (2, vec![(2, HOUR_S)]));
+        let none = pick_quote(2, private, |i| async move { answers(i) }).await;
+        assert_eq!(none, (1, vec![]));
+    }
+
+    #[tokio::test]
+    async fn most_private_asks_on_when_its_quote_went_stale() {
+        // The first quote expired long ago, so the second provider is asked and picked.
+        let stale = |i: usize| async move { Some(Some((i, HOUR_S, if i == 0 { 1 } else { 0 }))) };
+        let private = Some(PaykitRouteMode::MostPrivate);
+        assert_eq!(pick_quote(3, private, stale).await, (2, vec![(1, HOUR_S)]));
+        assert_eq!(pick_quote(1, None, stale).await, (1, vec![]));
+    }
+
+    #[test]
+    fn a_quote_about_to_expire_is_not_usable() {
+        assert!(fresh(0, 1_000_000));
+        assert!(fresh(1_005, 1_000_000));
+        assert!(!fresh(1_005, 1_000_001));
+        assert!(!fresh(1_000, 1_000_000));
+    }
+
     fn listed_swap(mnemonic: &str, owner_ref: Option<String>) -> SwapStatusSnapshot {
         let index = owner_ref
             .as_deref()
@@ -1559,6 +1719,7 @@ mod tests {
             balances: vec![],
             providers: vec![],
             fee_rate_sat_vb: 2,
+            mode: None,
             service_legs,
         }
     }
@@ -1801,6 +1962,7 @@ mod live_tests {
             }],
             providers: std::mem::take(&mut providers),
             fee_rate_sat_vb: 2,
+            mode: None,
             service_legs: vec![],
         };
         let route = route_paykit_payment(request, bitcoin::Network::Regtest, MNEMONIC.into(), None)

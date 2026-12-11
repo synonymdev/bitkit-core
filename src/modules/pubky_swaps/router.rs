@@ -10,7 +10,9 @@
 use swap_common::messages::SwapOffer;
 use swap_common::SwapDirection;
 
-use crate::modules::paykit_route::network_label;
+use paykit_solver::{rank, Atomicity, Candidate, Group, Policy};
+
+use crate::modules::paykit_route::{self, network_label, sats, PaykitRouteMode};
 
 use super::types::{PaykitRoute, PubkySwapRouteQuote, ServiceRouteLeg, SwapRouteEdge};
 
@@ -65,13 +67,17 @@ pub(crate) fn indicative_fee(edge: &SwapRouteEdge, amount_sat: u64) -> u64 {
 
 /// Reverse edges that deliver to `endpoint`, can lock `lock_sat`, stay within the client's fee
 /// cap (swap-common refuses a quote above it) and that the wallet can afford over Lightning,
-/// cheapest first, at most [`FANOUT_BUDGET`].
+/// cheapest first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the solver's order instead,
+/// by `eta_s` within its premium over the cheapest for delivering `mode`'s amount, so a quicker
+/// provider is asked too.
 pub(crate) fn rank_reverse_edges(
     edges: Vec<SwapRouteEdge>,
     endpoint: &str,
     lock_sat: u64,
     lightning_spendable_sat: u64,
     max_fee_bps: u16,
+    mode: Option<(PaykitRouteMode, u64)>,
+    eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
 ) -> Vec<SwapRouteEdge> {
     let max_fee = (u128::from(lock_sat) * u128::from(max_fee_bps) / 10_000) as u64;
     let mut usable: Vec<_> = edges
@@ -82,35 +88,141 @@ pub(crate) fn rank_reverse_edges(
         .filter(|e| lock_sat.saturating_add(indicative_fee(e, lock_sat)) <= lightning_spendable_sat)
         .collect();
     usable.sort_by_key(|e| indicative_fee(e, lock_sat));
+    if let Some((PaykitRouteMode::Fastest, delivered_sat)) = mode {
+        usable = fastest_first(usable, lock_sat, delivered_sat, eta_s);
+    }
     usable.truncate(FANOUT_BUDGET);
     usable
 }
 
-/// The route that costs the wallet less in fees. A hash-locked swap wins a tie, and against a
-/// leg debiting another asset than bitcoin, which no rate compares: the wallet trusts no one to
-/// complete it.
+/// `edges` in the order the solver ranks them in `fastest` for delivering `delivered_sat`, by
+/// indicative debit and `eta_s`; as given when it can't rank them.
+fn fastest_first(
+    edges: Vec<SwapRouteEdge>,
+    lock_sat: u64,
+    delivered_sat: u64,
+    eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
+) -> Vec<SwapRouteEdge> {
+    let candidates: Option<Vec<_>> = edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| {
+            Some(Candidate {
+                route_id: format!("{i:010}"),
+                group: Group::Routed,
+                spend: vec![sats(lock_sat.saturating_add(indicative_fee(e, lock_sat)))?],
+                eta_s: eta_s(e),
+                atomicity: Atomicity::Hash,
+                custodial: false,
+                new_party: false,
+                onchain_txs: 2,
+                reusable_endpoint: true,
+            })
+        })
+        .collect();
+    let order: Option<Vec<usize>> = candidates
+        .and_then(|c| {
+            rank(
+                paykit_route::mode(Some(PaykitRouteMode::Fastest)),
+                &sats(delivered_sat)?,
+                &[],
+                &Policy::default(),
+                c,
+            )
+            .ok()
+        })
+        .and_then(|ranked| ranked.iter().map(|c| c.route_id.parse().ok()).collect());
+    let Some(order) = order else {
+        return edges;
+    };
+    let mut edges: Vec<Option<SwapRouteEdge>> = edges.into_iter().map(Some).collect();
+    order
+        .into_iter()
+        .filter_map(|i| edges.get_mut(i)?.take())
+        .collect()
+}
+
+/// The best of a service leg and swap quotes that deliver the same amount, each with its
+/// expected seconds, ranked together as Paykit's route solver ranks them in `mode` (cheapest when
+/// none). In `cheapest` the one that debits least wins, and a hash-locked swap wins a tie with a
+/// leg, since the wallet trusts no one to complete it; so does a swap against a leg debiting
+/// another asset than bitcoin, which no rate prices. In `most_private` a swap beats a custodial
+/// leg. In `fastest` the quickest wins within the solver's premium over the cheapest: a leg's
+/// `eta_s` follows its endpoint's rail. A leg whose `atomicity` the solver doesn't know is
+/// ineligible.
 pub(crate) fn cheaper_route(
     service: Option<ServiceRouteLeg>,
-    swap: Option<PubkySwapRouteQuote>,
+    swaps: Vec<(PubkySwapRouteQuote, u64)>,
+    mode: Option<PaykitRouteMode>,
+    network: bitcoin::Network,
 ) -> Option<PaykitRoute> {
-    match (service, swap) {
-        (Some(leg), Some(quote))
-            if leg.debit.asset != "btc"
-                || leg.delivered.asset != "btc"
-                || quote.total_fee_sat <= leg.debit.atomic.saturating_sub(leg.delivered.atomic) =>
-        {
-            Some(PaykitRoute::Swap { quote })
-        }
-        (Some(leg), _) => Some(PaykitRoute::Service { leg }),
-        (None, Some(quote)) => Some(PaykitRoute::Swap { quote }),
-        (None, None) => None,
+    let service = service.filter(|leg| paykit_route::atomicity(&leg.atomicity).is_some());
+    let Some(delivered_sat) = swaps.first().map(|(quote, _)| quote.delivered_sat) else {
+        return service.map(|leg| PaykitRoute::Service { leg });
+    };
+    let candidate = |route_id: String, spend, eta_s, atomicity, custodial, onchain_txs| Candidate {
+        route_id,
+        group: Group::Routed,
+        spend,
+        eta_s,
+        atomicity,
+        custodial,
+        new_party: false,
+        onchain_txs,
+        reusable_endpoint: true,
+    };
+    let mut candidates = vec![];
+    if let Some(leg) = &service {
+        let leg_spend = (leg.debit.asset == "btc" && leg.delivered.asset == "btc")
+            .then(|| sats(leg.debit.atomic))
+            .flatten()
+            .into_iter()
+            .collect();
+        candidates.push(candidate(
+            "service".into(),
+            leg_spend,
+            paykit_route::leg_eta_s(&leg.endpoint, network),
+            paykit_route::atomicity(&leg.atomicity)?,
+            true,
+            1,
+        ));
     }
+    for (i, (quote, eta_s)) in swaps.iter().enumerate() {
+        // Zero-padded, so equal quotes keep the order they were asked in. The provider's lockup
+        // and the wallet's claim are its on-chain transactions.
+        candidates.push(candidate(
+            format!("swap-{i:010}"),
+            vec![sats(quote.debit_sat)?],
+            Some(*eta_s),
+            Atomicity::Hash,
+            false,
+            2,
+        ));
+    }
+    let first = rank(
+        paykit_route::mode(mode),
+        &sats(delivered_sat)?,
+        &[],
+        &Policy::default(),
+        candidates,
+    )
+    .ok()?
+    .into_iter()
+    .next()?;
+    Some(match first.route_id.strip_prefix("swap-") {
+        Some(i) => PaykitRoute::Swap {
+            quote: swaps.into_iter().nth(i.parse().ok()?)?.0,
+        },
+        None => PaykitRoute::Service { leg: service? },
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::modules::paykit_route::{PaykitAmount, PaykitEndpoint};
+
+    const REGTEST: bitcoin::Network = bitcoin::Network::Regtest;
 
     fn edge(provider: &str, direction: &str, base: u64, min: u64, max: u64) -> SwapRouteEdge {
         SwapRouteEdge {
@@ -145,9 +257,52 @@ mod tests {
             edge("too-small", "reverse", 0, 10_000, 15_000),
             edge("min-too-high", "reverse", 0, 50_000, 1_000_000),
         ];
-        let ranked = rank_reverse_edges(edges, "btc-regtest-p2wpkh", 20_000, 1_000_000, 10_000);
+        let ranked = rank_reverse_edges(
+            edges,
+            "btc-regtest-p2wpkh",
+            20_000,
+            1_000_000,
+            10_000,
+            None,
+            |_| None,
+        );
         let names: Vec<_> = ranked.iter().map(|e| e.provider_pubky.as_str()).collect();
         assert_eq!(names, ["cheap", "expensive"]);
+    }
+
+    #[test]
+    fn fastest_asks_a_quicker_provider_beyond_the_three_cheapest() {
+        // Three slow providers and a quick one 150 sats dearer, within 1% of 20,000.
+        let edges: Vec<_> = [("a", 100), ("b", 101), ("c", 102), ("quick", 250)]
+            .into_iter()
+            .map(|(p, base)| edge(p, "reverse", base, 0, u64::MAX))
+            .collect();
+        let eta_s = |e: &SwapRouteEdge| {
+            Some(if e.provider_pubky == "quick" {
+                1_200
+            } else {
+                7_800
+            })
+        };
+        let providers = |mode| -> Vec<String> {
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                1_000_000,
+                500,
+                mode,
+                eta_s,
+            )
+            .into_iter()
+            .map(|e| e.provider_pubky)
+            .collect()
+        };
+        assert_eq!(providers(None), ["a", "b", "c"]);
+        assert_eq!(
+            providers(Some((PaykitRouteMode::Fastest, 20_000))),
+            ["quick", "a", "b"]
+        );
     }
 
     #[test]
@@ -155,7 +310,15 @@ mod tests {
         let edges = vec![edge("p", "reverse", 100, 10_000, 1_000_000)];
         // 20,000 locked + 100 + 50 + 500 fee = 20,650.
         let rank = |spendable| {
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, spendable, 500)
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                spendable,
+                500,
+                None,
+                |_| None,
+            )
         };
         assert!(rank(20_649).is_empty());
         assert_eq!(rank(20_650).len(), 1);
@@ -202,15 +365,21 @@ mod tests {
         }
     }
 
+    /// A swap quote with a lockup confirmation and the claim's.
+    fn swap(total_fee_sat: u64) -> (PubkySwapRouteQuote, u64) {
+        (swap_quote(total_fee_sat), 1_200)
+    }
+
     #[test]
     fn picks_the_route_with_the_lower_fee_and_the_swap_on_a_tie() {
         let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_500, 0);
-        let pick = |swap_fee| cheaper_route(Some(service.clone()), Some(swap_quote(swap_fee)));
+        let pick =
+            |swap_fee| cheaper_route(Some(service.clone()), vec![swap(swap_fee)], None, REGTEST);
         assert!(matches!(pick(499), Some(PaykitRoute::Swap { .. })));
         assert!(matches!(pick(500), Some(PaykitRoute::Swap { .. })));
         assert!(matches!(pick(501), Some(PaykitRoute::Service { .. })));
         assert!(matches!(
-            cheaper_route(Some(service.clone()), None),
+            cheaper_route(Some(service.clone()), vec![], None, REGTEST),
             Some(PaykitRoute::Service { .. })
         ));
         // No rate compares a leg debiting USDT with a swap's sats fee, so the swap wins.
@@ -221,10 +390,82 @@ mod tests {
             atomic: 1,
         };
         assert!(matches!(
-            cheaper_route(Some(usdt_debit), Some(swap_quote(10_000))),
+            cheaper_route(Some(usdt_debit), vec![swap(10_000)], None, REGTEST),
             Some(PaykitRoute::Swap { .. })
         ));
-        assert!(cheaper_route(None, None).is_none());
+        assert!(cheaper_route(None, vec![], None, REGTEST).is_none());
+    }
+
+    #[test]
+    fn most_private_takes_a_dearer_swap_over_a_custodial_leg() {
+        let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_500, 0);
+        let pick = |mode| cheaper_route(Some(service.clone()), vec![swap(900)], mode, REGTEST);
+        assert!(matches!(pick(None), Some(PaykitRoute::Service { .. })));
+        assert!(matches!(
+            pick(Some(PaykitRouteMode::MostPrivate)),
+            Some(PaykitRoute::Swap { .. })
+        ));
+    }
+
+    #[test]
+    fn fastest_takes_a_quicker_leg_within_the_premium() {
+        // The leg delivers on chain after one confirmation, the swap after two, so the leg wins
+        // within 1% of the cheaper debit.
+        let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_150, 0);
+        let fastest = Some(PaykitRouteMode::Fastest);
+        assert!(matches!(
+            cheaper_route(Some(service.clone()), vec![swap(100)], None, REGTEST),
+            Some(PaykitRoute::Swap { .. })
+        ));
+        assert!(matches!(
+            cheaper_route(Some(service), vec![swap(100)], fastest, REGTEST),
+            Some(PaykitRoute::Service { .. })
+        ));
+    }
+
+    #[test]
+    fn fastest_takes_a_quicker_quote_within_the_premium() {
+        // 50 sats dearer on a 20,000-sat payment is within the solver's 1% premium.
+        let quote = |fee, eta_s| (swap_quote(fee), eta_s);
+        let pick = |mode, swaps: Vec<_>| match cheaper_route(None, swaps, mode, REGTEST) {
+            Some(PaykitRoute::Swap { quote }) => quote.total_fee_sat,
+            route => panic!("expected a swap, got {route:?}"),
+        };
+        let fastest = Some(PaykitRouteMode::Fastest);
+        let quotes = || vec![quote(300, 7_800), quote(350, 1_200)];
+        assert_eq!(pick(None, quotes()), 300);
+        assert_eq!(pick(fastest, quotes()), 350);
+        // Two lockup confirmations and one both settle within the hour, where cost decides.
+        assert_eq!(
+            pick(fastest, vec![quote(300, 1_800), quote(350, 1_200)]),
+            300
+        );
+        // Beyond the premium the cheaper quote wins.
+        assert_eq!(
+            pick(fastest, vec![quote(300, 7_800), quote(600, 1_200)]),
+            300
+        );
+        // The premium is over the cheapest route of all, not the quickest swap: a leg 250 sats
+        // over the cheapest swap is out, though within 1% of the quicker one.
+        let service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_350, 0);
+        let route = cheaper_route(
+            Some(service),
+            vec![quote(100, 7_800), quote(250, 1_200)],
+            fastest,
+            REGTEST,
+        );
+        assert!(matches!(route, Some(PaykitRoute::Swap { quote }) if quote.total_fee_sat == 250));
+    }
+
+    #[test]
+    fn a_leg_with_an_unknown_atomicity_is_ineligible() {
+        let mut service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_000, 0);
+        service.atomicity = "custom".into();
+        assert!(matches!(
+            cheaper_route(Some(service.clone()), vec![swap(500)], None, REGTEST),
+            Some(PaykitRoute::Swap { .. })
+        ));
+        assert!(cheaper_route(Some(service), vec![], None, REGTEST).is_none());
     }
 
     #[test]
@@ -232,13 +473,37 @@ mod tests {
         // 100 + 50 + 500 = 650 sats on 20,000 is 3.25%: under the 5% cap, over a 3% one.
         let edges = vec![edge("p", "reverse", 100, 10_000, 1_000_000)];
         assert_eq!(
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, 1_000_000, 500).len(),
+            rank_reverse_edges(
+                edges.clone(),
+                "btc-regtest-p2wpkh",
+                20_000,
+                1_000_000,
+                500,
+                None,
+                |_| None
+            )
+            .len(),
             1
         );
-        assert!(
-            rank_reverse_edges(edges.clone(), "btc-regtest-p2wpkh", 20_000, 1_000_000, 300)
-                .is_empty()
-        );
-        assert!(rank_reverse_edges(edges, "btc-regtest-p2tr", 20_000, 1_000_000, 500).is_empty());
+        assert!(rank_reverse_edges(
+            edges.clone(),
+            "btc-regtest-p2wpkh",
+            20_000,
+            1_000_000,
+            300,
+            None,
+            |_| None
+        )
+        .is_empty());
+        assert!(rank_reverse_edges(
+            edges,
+            "btc-regtest-p2tr",
+            20_000,
+            1_000_000,
+            500,
+            None,
+            |_| None
+        )
+        .is_empty());
     }
 }

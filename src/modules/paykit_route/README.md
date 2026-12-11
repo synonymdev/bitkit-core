@@ -31,23 +31,42 @@ silently, and the router applies the same filter. It knows:
 
 ## Rules
 
+A bitcoin amount is routed by Paykit's route solver (`paykit-solver` from pubky/paykit-rs v0.2,
+`specs/solver/solver-modes.md`) in the request's `mode`: `Cheapest` (the default, when `mode` is
+empty), `Fastest` or `MostPrivate`. `solver.rs` hands it the contact's endpoints, the balances and
+the legs, and maps the route it ranks first back to the contact's endpoint or the app's leg. Every
+other asset is routed by the same rules, without modes.
+
 1. **Direct.** When a balance of the amount's asset reaches an endpoint the contact published, the
-   wallet pays it directly. Endpoints of another asset are never paid directly. For bitcoin,
-   Lightning comes first (`btc-lightning-bolt11`, then `btc-lightning-lnurl`), then on chain
-   (`p2tr`, `p2wpkh`, `p2sh`, `p2pkh`, in that order). A BOLT11 invoice counts only when it is for
-   the wallet's network, unexpired and amountless or for exactly the amount; an LNURL only needs a
-   value, since checking it takes a network call.
-2. **Service leg.** Otherwise the router keeps the cheapest of `service_legs` that delivers exactly
-   the amount, in its asset, to a non-Lightning endpoint the contact published and whose quote has
-   not expired. A leg is a one-step route through a service the wallet holds a balance on, such as a
-   Spark withdrawal to the contact's on-chain address. It may debit another asset than it delivers
-   (sats for USDT, say). Since every kept leg delivers the same amount, the cheapest is the one
-   debiting least, so all legs in a request must debit one asset: no rate compares two. The app
-   quotes each leg with that service's engine and runs the one the router returns; the router
-   never talks to the service. `atomicity` states who the leg trusts (`trusted` for Spark's
-   operators).
+   wallet pays it directly, in every mode. Endpoints of another asset are never paid directly. For
+   bitcoin, Lightning comes first (`btc-lightning-bolt11`, then `btc-lightning-lnurl`), then on
+   chain (`p2tr`, `p2wpkh`, `p2sh`, `p2pkh`, in that order): balances are net of fees, so both rails
+   cost the amount, and Lightning publishes no transaction and settles in seconds. A BOLT11 invoice
+   counts only when it is for the wallet's network, unexpired and amountless or for exactly the
+   amount; an LNURL only needs a value, since checking it takes a network call. An on-chain
+   endpoint counts only when its value parses as an address of the network and type its identifier
+   names (the solver's check; `paykit_route_filter_endpoints` only checks for a value).
+2. **Service leg.** Otherwise the router keeps the leg of `service_legs` that debits least among
+   those delivering exactly the amount, in its asset, to a non-Lightning endpoint the contact
+   published. For bitcoin the solver uses a quote only while it holds 5 s past now, and breaks a
+   tie by atomicity, then by route ID (the service's name first); for another asset any unexpired
+   quote counts and a tie keeps the first leg. `pubky_swaps_route_paykit_payment` then weighs the
+   leg against a Pubky Swaps quote with the solver in the same mode: in `Cheapest` the one that
+   debits less, a swap on a tie; in `MostPrivate` a hash-locked swap over a custodial leg. A leg is a one-step route through a service the
+   wallet holds a balance on, such as a Spark withdrawal to the contact's on-chain address. It may
+   debit another asset than it delivers (sats for USDT, say); a bitcoin amount takes only legs that
+   debit sats, since the solver compares bitcoin debits. Since every kept leg delivers the same
+   amount, the cheapest is the one debiting least, so all legs in a request must debit one asset:
+   no rate compares two. The app quotes each leg with that service's engine and runs the one the
+   router returns; the router never talks to the service. `atomicity` states who the leg trusts
+   (`trusted` for Spark's operators, which the solver reads as `operator`).
 3. **None.** Nothing reaches the contact. `reason` is English detail for logs; the app shows its
    own localized text.
+
+`differential_tests.rs` routes the same requests through the solver and through the rules bitcoin
+had before it, and allows only the differences above: a malformed address, a quote within 5 s of
+expiring, and a tie between atomicities or services. A bitcoin leg that debits another asset is
+left out, which its own test shows.
 
 The spec has no Testnet4 rail and BOLT11 has no Testnet4 currency, so a Testnet4 wallet routes no
 bitcoin: no Lightning endpoint, on-chain endpoint or service leg to one.
