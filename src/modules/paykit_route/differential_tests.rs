@@ -287,15 +287,16 @@ fn modes_rank_legs_by_their_atomicity() {
             "{mode:?}"
         );
     }
-    // At one debit, `trusted` (Spark's operators) is stronger than a spelling the solver doesn't
-    // know, which counts as the weakest class.
+    // A spelling the solver doesn't know makes a leg ineligible, even when it debits less.
     let unknown = ServiceRouteLeg {
         atomicity: "pinky-promise".into(),
-        ..leg("aaa", &pool[3], AMOUNT, 20_100, 0)
+        ..leg("aaa", &pool[3], AMOUNT, 20_050, 0)
     };
     both.mode = None;
-    both.service_legs = vec![unknown, trusted.clone()];
+    both.service_legs = vec![unknown.clone(), trusted.clone()];
     assert_eq!(route(&both), PaykitRoute::Service { leg: trusted });
+    both.service_legs = vec![unknown];
+    assert!(!matches!(route(&both), PaykitRoute::Service { .. }));
 }
 
 #[test]
