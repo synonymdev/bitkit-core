@@ -228,6 +228,23 @@ fn negotiates_signed(offer: &SwapOffer) -> bool {
         .all(|feature| offer.features.iter().any(|f| f == feature))
 }
 
+/// The service leg `paykit_route` picks for `request` now, or, as `Err`, the route it picks when
+/// that is neither a leg nor none.
+fn service_leg(
+    request: &PaykitRouteRequest,
+    network: bitcoin::Network,
+) -> Result<Result<Option<ServiceRouteLeg>, PaykitRoute>, PubkySwapError> {
+    Ok(
+        match paykit_route::route_payment(request, network, now_ms())
+            .map_err(PubkySwapError::invalid)?
+        {
+            PaykitRoute::Service { leg } => Ok(Some(leg)),
+            PaykitRoute::None { .. } => Ok(None),
+            route => Err(route),
+        },
+    )
+}
+
 /// Pick the route for a Paykit payment. The user never picks a swap: one is used only when no
 /// rail the wallet holds reaches an endpoint the contact published.
 pub async fn route_paykit_payment(
@@ -236,19 +253,18 @@ pub async fn route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
-    let service = match paykit_route::route_payment(&request, network, now_ms())
-        .map_err(PubkySwapError::invalid)?
-    {
-        PaykitRoute::Service { leg } => Some(leg),
-        PaykitRoute::None { .. } => None,
-        route => return Ok(route),
+    let service = match service_leg(&request, network)? {
+        Ok(leg) => leg,
+        Err(route) => return Ok(route),
     };
     // A swap delivers bitcoin on chain, so only a bitcoin amount takes one.
     let onchain = (request.amount.asset == "btc")
         .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
         .flatten();
+    let discovers = onchain.is_some() && !request.providers.is_empty();
+    let mut swap_error = None;
     let swap = match &onchain {
-        Some(onchain) if !request.providers.is_empty() => {
+        Some(onchain) if discovers => {
             match best_swap_route(
                 &request,
                 onchain.clone(),
@@ -261,6 +277,7 @@ pub async fn route_paykit_payment(
                 Ok(swap) => swap,
                 Err(e) if service.is_some() => {
                     log::warn!("pubky swaps: no swap route, paying through a service: {e}");
+                    swap_error = Some(e);
                     None
                 }
                 Err(e) => return Err(e),
@@ -268,8 +285,19 @@ pub async fn route_paykit_payment(
         }
         _ => None,
     };
-    // Swap discovery takes a while, so the leg's quote may have gone stale meanwhile.
-    let service = service.filter(|leg| fresh(leg.valid_until_unix, now_ms()));
+    // Swap discovery takes a while, so the leg's quote may have gone stale meanwhile: pick the
+    // leg again.
+    let service = if discovers {
+        match service_leg(&request, network)? {
+            Ok(leg) => leg,
+            Err(route) => return Ok(route),
+        }
+    } else {
+        service
+    };
+    if let (None, None, Some(e)) = (&service, &swap, swap_error) {
+        return Err(e);
+    }
     Ok(
         router::cheaper_route(service, swap, request.mode, network).unwrap_or_else(|| {
             PaykitRoute::None {
@@ -363,7 +391,7 @@ async fn best_swap_route(
         lock_sat,
         lightning_spendable_sat,
         policy(network).max_fee_bps,
-        request.mode,
+        request.mode.map(|mode| (mode, amount)),
         |edge| {
             offers.get(&edge.provider_pubky).map(|offer| {
                 swap_eta_s(policy(network).effective_confirmations(offer.required_confirmations))

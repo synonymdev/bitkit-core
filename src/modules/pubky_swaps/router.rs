@@ -68,14 +68,15 @@ pub(crate) fn indicative_fee(edge: &SwapRouteEdge, amount_sat: u64) -> u64 {
 /// Reverse edges that deliver to `endpoint`, can lock `lock_sat`, stay within the client's fee
 /// cap (swap-common refuses a quote above it) and that the wallet can afford over Lightning,
 /// cheapest first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the solver's order instead,
-/// by `eta_s` within its premium over the cheapest, so a quicker provider is asked too.
+/// by `eta_s` within its premium over the cheapest for delivering `mode`'s amount, so a quicker
+/// provider is asked too.
 pub(crate) fn rank_reverse_edges(
     edges: Vec<SwapRouteEdge>,
     endpoint: &str,
     lock_sat: u64,
     lightning_spendable_sat: u64,
     max_fee_bps: u16,
-    mode: Option<PaykitRouteMode>,
+    mode: Option<(PaykitRouteMode, u64)>,
     eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
 ) -> Vec<SwapRouteEdge> {
     let max_fee = (u128::from(lock_sat) * u128::from(max_fee_bps) / 10_000) as u64;
@@ -87,18 +88,19 @@ pub(crate) fn rank_reverse_edges(
         .filter(|e| lock_sat.saturating_add(indicative_fee(e, lock_sat)) <= lightning_spendable_sat)
         .collect();
     usable.sort_by_key(|e| indicative_fee(e, lock_sat));
-    if mode == Some(PaykitRouteMode::Fastest) {
-        usable = fastest_first(usable, lock_sat, eta_s);
+    if let Some((PaykitRouteMode::Fastest, delivered_sat)) = mode {
+        usable = fastest_first(usable, lock_sat, delivered_sat, eta_s);
     }
     usable.truncate(FANOUT_BUDGET);
     usable
 }
 
-/// `edges` in the order the solver ranks them in `fastest` by indicative debit and `eta_s`; as
-/// given when it can't rank them.
+/// `edges` in the order the solver ranks them in `fastest` for delivering `delivered_sat`, by
+/// indicative debit and `eta_s`; as given when it can't rank them.
 fn fastest_first(
     edges: Vec<SwapRouteEdge>,
     lock_sat: u64,
+    delivered_sat: u64,
     eta_s: impl Fn(&SwapRouteEdge) -> Option<u64>,
 ) -> Vec<SwapRouteEdge> {
     let candidates: Option<Vec<_>> = edges
@@ -122,7 +124,7 @@ fn fastest_first(
         .and_then(|c| {
             rank(
                 paykit_route::mode(Some(PaykitRouteMode::Fastest)),
-                &sats(lock_sat)?,
+                &sats(delivered_sat)?,
                 &[],
                 &Policy::default(),
                 c,
@@ -292,7 +294,7 @@ mod tests {
         };
         assert_eq!(providers(None), ["a", "b", "c"]);
         assert_eq!(
-            providers(Some(PaykitRouteMode::Fastest)),
+            providers(Some((PaykitRouteMode::Fastest, 20_000))),
             ["quick", "a", "b"]
         );
     }
