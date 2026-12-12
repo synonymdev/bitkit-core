@@ -10,7 +10,7 @@
 use swap_common::messages::SwapOffer;
 use swap_common::SwapDirection;
 
-use paykit_solver::{rank, Atomicity, Candidate, Group, Policy};
+use paykit_solver::{rank, Atomicity, Candidate, Group};
 
 use crate::modules::paykit_route::{self, network_label, sats, PaykitRouteMode};
 
@@ -69,7 +69,7 @@ pub(crate) fn indicative_fee(edge: &SwapRouteEdge, amount_sat: u64) -> u64 {
 /// cap (swap-common refuses a quote above it) and that the wallet can afford over Lightning,
 /// cheapest first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the solver's order instead,
 /// by `eta_s` within its premium over the cheapest for delivering `mode`'s amount, so a quicker
-/// provider is asked too.
+/// provider is asked too, and the cheapest keeps the last place when it would miss the budget.
 pub(crate) fn rank_reverse_edges(
     edges: Vec<SwapRouteEdge>,
     endpoint: &str,
@@ -88,10 +88,16 @@ pub(crate) fn rank_reverse_edges(
         .filter(|e| lock_sat.saturating_add(indicative_fee(e, lock_sat)) <= lightning_spendable_sat)
         .collect();
     usable.sort_by_key(|e| indicative_fee(e, lock_sat));
+    let cheapest = usable.first().cloned();
     if let Some((PaykitRouteMode::Fastest, delivered_sat)) = mode {
         usable = fastest_first(usable, lock_sat, delivered_sat, eta_s);
     }
     usable.truncate(FANOUT_BUDGET);
+    // The cheapest is always asked, so quicker quotes are still compared with its firm price.
+    if let Some(cheapest) = cheapest.filter(|c| !usable.contains(c)) {
+        usable.pop();
+        usable.push(cheapest);
+    }
     usable
 }
 
@@ -117,6 +123,8 @@ fn fastest_first(
                 new_party: false,
                 onchain_txs: 2,
                 reusable_endpoint: true,
+                trust_labels: vec![],
+                via: vec![],
             })
         })
         .collect();
@@ -126,7 +134,7 @@ fn fastest_first(
                 paykit_route::mode(Some(PaykitRouteMode::Fastest)),
                 &sats(delivered_sat)?,
                 &[],
-                &Policy::default(),
+                &paykit_route::policy(),
                 c,
             )
             .ok()
@@ -170,6 +178,8 @@ pub(crate) fn cheaper_route(
         new_party: false,
         onchain_txs,
         reusable_endpoint: true,
+        trust_labels: vec![],
+        via: vec![],
     };
     let mut candidates = vec![];
     if let Some(leg) = &service {
@@ -203,7 +213,7 @@ pub(crate) fn cheaper_route(
         paykit_route::mode(mode),
         &sats(delivered_sat)?,
         &[],
-        &Policy::default(),
+        &paykit_route::policy(),
         candidates,
     )
     .ok()?
@@ -268,6 +278,35 @@ mod tests {
         );
         let names: Vec<_> = ranked.iter().map(|e| e.provider_pubky.as_str()).collect();
         assert_eq!(names, ["cheap", "expensive"]);
+    }
+
+    #[test]
+    fn fastest_always_asks_the_cheapest_provider() {
+        // A slow cheapest provider and three quick ones within 1% of 20,000.
+        let edges: Vec<_> = [("cheap", 100), ("q1", 200), ("q2", 210), ("q3", 220)]
+            .into_iter()
+            .map(|(p, base)| edge(p, "reverse", base, 0, u64::MAX))
+            .collect();
+        let eta_s = |e: &SwapRouteEdge| {
+            Some(if e.provider_pubky == "cheap" {
+                7_800
+            } else {
+                1_200
+            })
+        };
+        let providers: Vec<_> = rank_reverse_edges(
+            edges,
+            "btc-regtest-p2wpkh",
+            20_000,
+            1_000_000,
+            500,
+            Some((PaykitRouteMode::Fastest, 20_000)),
+            eta_s,
+        )
+        .into_iter()
+        .map(|e| e.provider_pubky)
+        .collect();
+        assert_eq!(providers, ["q1", "q2", "cheap"]);
     }
 
     #[test]
@@ -458,14 +497,17 @@ mod tests {
     }
 
     #[test]
-    fn a_leg_with_an_unknown_atomicity_is_ineligible() {
-        let mut service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_000, 0);
-        service.atomicity = "custom".into();
-        assert!(matches!(
-            cheaper_route(Some(service.clone()), vec![swap(500)], None, REGTEST),
-            Some(PaykitRoute::Swap { .. })
-        ));
-        assert!(cheaper_route(Some(service), vec![], None, REGTEST).is_none());
+    fn a_leg_gate_3_refuses_is_ineligible() {
+        // Unknown, `direct` (no routed leg is) and weaker than the default floor.
+        for atomicity in ["custom", "direct", "fiat_attested"] {
+            let mut service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_000, 0);
+            service.atomicity = atomicity.into();
+            assert!(matches!(
+                cheaper_route(Some(service.clone()), vec![swap(500)], None, REGTEST),
+                Some(PaykitRoute::Swap { .. })
+            ));
+            assert!(cheaper_route(Some(service), vec![], None, REGTEST).is_none());
+        }
     }
 
     #[test]

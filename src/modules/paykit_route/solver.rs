@@ -8,7 +8,7 @@ use paykit_lib::{
 use paykit_solver::bitcoin::{
     self as solver, DirectBalance, Endpoint, Route, ServiceLeg, BITCOIN_CONFIRMATION_S,
 };
-use paykit_solver::{Atomicity, Mode, Policy};
+use paykit_solver::{Atomicity, Mode, Policy, TrustPolicy};
 
 use super::endpoints::{classify, network_label, LIGHTNING_RAIL};
 use super::errors::PaykitRouteError;
@@ -64,14 +64,26 @@ fn balance(spendable_sat: u64, eta_s: u64) -> DirectBalance {
     }
 }
 
-/// The solver's class for a leg's `atomicity`, or `None` for a spelling it doesn't know, which
-/// makes the leg ineligible: Gate 3 fails closed. The apps send `trusted` for Spark's operators,
-/// which is `operator`.
+/// The solver's thresholds for the wallet: its defaults, with every direct route ranked before
+/// every routed one, so the wallet pays from its own balance whenever it can and asks no provider
+/// then (solver-modes Section 3 item 5).
+pub(crate) fn policy() -> Policy {
+    Policy {
+        direct_first: true,
+        ..Policy::default()
+    }
+}
+
+/// The solver's class for a leg's `atomicity`, or `None` when Gate 3 refuses the leg: a spelling
+/// the solver doesn't know (Gate 3 fails closed), `direct`, which no routed leg can be, or a class
+/// weaker than the wallet's default floor. The apps send `trusted` for Spark's operators, which is
+/// `operator`.
 pub(crate) fn atomicity(text: &str) -> Option<Atomicity> {
     match text {
         "trusted" => Some(Atomicity::Operator),
         other => Atomicity::parse(other),
     }
+    .filter(|a| *a != Atomicity::Direct && *a <= TrustPolicy::default().atomicity_min)
 }
 
 /// Expected seconds for a service leg to deliver to `endpoint` on `network`: a Lightning payment
@@ -124,6 +136,9 @@ pub(super) fn route_bitcoin(
                 custodial: true,
                 valid_until_unix: (leg.valid_until_unix != 0).then_some(leg.valid_until_unix),
                 eta_s: leg_eta_s(&leg.endpoint, network),
+                new_party: false,
+                trust_labels: vec![],
+                via: vec![],
             })
         })
         .collect();
@@ -139,11 +154,12 @@ pub(super) fn route_bitcoin(
         service_legs,
         deadline_ms: None,
         excluded_routes: vec![],
+        trust: TrustPolicy::default(),
     };
     let route = solver::route_payment(
         &solver_request,
         mode(request.mode),
-        &Policy::default(),
+        &policy(),
         network,
         now_ms,
     )
