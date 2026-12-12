@@ -57,9 +57,9 @@ crypto_secretbox = "0.1"
 percent-encoding = "2"
 sha2 = "0.10"
 pubky-app-specs = "0.4"
-# Paykit v0.2 route solver, pinned to a pubky/paykit-rs v0.2 commit until it is published.
-paykit-solver = { git = "https://github.com/pubky/paykit-rs", rev = "197d92b8448cfb531a652dd16e60da258cb3c82d" }
-paykit-lib = { git = "https://github.com/pubky/paykit-rs", rev = "197d92b8448cfb531a652dd16e60da258cb3c82d" }
+# Paykit v0.2 route solver, pinned to a pubky/paykit-rs master commit until it is published.
+paykit-solver = { git = "https://github.com/pubky/paykit-rs", rev = "7866ac549635f92470d0bf287f36a2e7b527fa23" }
+paykit-lib = { git = "https://github.com/pubky/paykit-rs", rev = "7866ac549635f92470d0bf287f36a2e7b527fa23" }
 # Pubky Swaps client: wire types, contract checks and HTLC spends from pubky-swap,
 # requests over its iroh `pubky-swap/direct/1` protocol, lockups read over Electrum.
 swap-common = { git = "https://github.com/coreyphillips/pubky-swap", rev = "f45e204ee7646dc91983d90e4782d40760b6c72b" }
