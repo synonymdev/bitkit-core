@@ -400,17 +400,14 @@ async fn best_swap_route(
     // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
     // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
     // every ranked provider and take the quote the solver ranks first.
-    let (asked, usable) = pick_quote(ranked.len(), request.mode, |i| {
+    let (asked, usable) = pick_quote(ranked.len(), request.mode, now_ms, |i| {
         let (client, identity, edge) = (&client, &identity, &ranked[i]);
         let offer = offers.get(&edge.provider_pubky);
         async move {
             let offer = offer?;
             Some(
                 match quote_edge(client, identity, offer, lock_sat, network).await {
-                    Ok(signed)
-                        if signed.quote.total_sat <= lightning_spendable_sat
-                            && fresh(signed.quote.valid_until_unix, now_ms()) =>
-                    {
+                    Ok(signed) if signed.quote.total_sat <= lightning_spendable_sat => {
                         let eta_s = swap_eta_s(
                             policy(network)
                                 .effective_confirmations(signed.quote.required_confirmations),
@@ -428,7 +425,8 @@ async fn best_swap_route(
         }
     })
     .await;
-    client.close().await;
+    // Closing can take a while, and the quotes' margin would run down meanwhile.
+    tokio::spawn(client.close());
 
     let mut quotes = QUOTES.lock().unwrap();
     let now = now_unix();
@@ -490,13 +488,15 @@ fn swap_eta_s(lockup_confirmations: u32) -> u64 {
 
 /// Ask for quotes `0..count` in order. `quote(i)` is
 /// `None` when candidate `i` could not be asked, `Some(None)` when it gave no usable quote, and
-/// otherwise the route with its expected seconds and `valid_until_unix`. `MostPrivate`
-/// asks one at a time and stops at the first usable quote (solver-modes Section 4.3); the other
-/// modes ask every candidate. Returns how many were asked, and the usable quotes still fresh once
-/// all have answered, each route with its expected seconds, in the order they were asked.
+/// otherwise the route with its expected seconds and `valid_until_unix`. A quote counts only while
+/// it is [`fresh`] at `now_ms()`. `MostPrivate` asks one at a time and stops at the first quote
+/// fresh when it answers, which it keeps (solver-modes Section 4.3); the other modes ask every
+/// candidate and keep the quotes still fresh once all have answered. Returns how many were asked,
+/// and the usable quotes, each route with its expected seconds, in the order they were asked.
 async fn pick_quote<T, F, Fut>(
     count: usize,
     mode: Option<PaykitRouteMode>,
+    now_ms: impl Fn() -> u64,
     mut quote: F,
 ) -> (u32, Vec<(T, u64)>)
 where
@@ -507,25 +507,28 @@ where
     let mut asked = 0u32;
     let mut usable = vec![];
     for i in 0..count {
-        if one_at_a_time {
-            // A quote that went stale while it was the only one doesn't end the search.
-            let now = now_ms();
-            usable.retain(|(_, _, until)| fresh(*until, now));
-            if !usable.is_empty() {
-                break;
-            }
-        }
         let Some(answer) = quote(i).await else {
             continue;
         };
         asked = asked.saturating_add(1);
-        usable.extend(answer);
+        if one_at_a_time {
+            // Judged once, so the quote that ends the search is the one returned.
+            let now = now_ms();
+            usable.extend(answer.filter(|(_, _, until)| fresh(*until, now)));
+            if !usable.is_empty() {
+                break;
+            }
+        } else {
+            usable.extend(answer);
+        }
     }
-    // Asking a provider can take a while, so an earlier quote may have gone stale meanwhile.
-    let now = now_ms();
+    if !one_at_a_time {
+        // Asking a provider can take a while, so an earlier quote may have gone stale meanwhile.
+        let now = now_ms();
+        usable.retain(|(_, _, until)| fresh(*until, now));
+    }
     let usable = usable
         .into_iter()
-        .filter(|(_, _, until)| fresh(*until, now))
         .map(|(route, eta_s, _)| (route, eta_s))
         .collect();
     (asked, usable)
@@ -1443,11 +1446,11 @@ mod tests {
     #[tokio::test]
     async fn most_private_stops_at_the_first_usable_quote() {
         let private = Some(PaykitRouteMode::MostPrivate);
-        let all = pick_quote(4, None, |i| async move { answers(i) }).await;
+        let all = pick_quote(4, None, now_ms, |i| async move { answers(i) }).await;
         assert_eq!(all, (3, vec![(2, HOUR_S), (3, HOUR_S)]));
-        let first = pick_quote(4, private, |i| async move { answers(i) }).await;
+        let first = pick_quote(4, private, now_ms, |i| async move { answers(i) }).await;
         assert_eq!(first, (2, vec![(2, HOUR_S)]));
-        let none = pick_quote(2, private, |i| async move { answers(i) }).await;
+        let none = pick_quote(2, private, now_ms, |i| async move { answers(i) }).await;
         assert_eq!(none, (1, vec![]));
     }
 
@@ -1456,8 +1459,24 @@ mod tests {
         // The first quote expired long ago, so the second provider is asked and picked.
         let stale = |i: usize| async move { Some(Some((i, HOUR_S, if i == 0 { 1 } else { 0 }))) };
         let private = Some(PaykitRouteMode::MostPrivate);
-        assert_eq!(pick_quote(3, private, stale).await, (2, vec![(1, HOUR_S)]));
-        assert_eq!(pick_quote(1, None, stale).await, (1, vec![]));
+        assert_eq!(
+            pick_quote(3, private, now_ms, stale).await,
+            (2, vec![(1, HOUR_S)])
+        );
+        assert_eq!(pick_quote(1, None, now_ms, stale).await, (1, vec![]));
+    }
+
+    #[tokio::test]
+    async fn most_private_keeps_the_quote_it_stopped_on() {
+        // Fresh with exactly the margin left when it answers, stale a millisecond later.
+        let clock = std::cell::Cell::new(1_000_000);
+        let now = || clock.replace(clock.get() + 1);
+        let last_moment = |i: usize| async move { Some(Some((i, HOUR_S, 1_005))) };
+        let private = Some(PaykitRouteMode::MostPrivate);
+        assert_eq!(
+            pick_quote(3, private, now, last_moment).await,
+            (1, vec![(0, HOUR_S)])
+        );
     }
 
     #[test]
