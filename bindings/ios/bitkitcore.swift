@@ -32807,9 +32807,9 @@ public func pubkySwapsRestore(providers: [String], sentPayments: [PubkySwapSentP
 }
 /**
  * Pick how to pay a Paykit contact. Returns `Direct` when a balance the wallet holds reaches
- * one of the contact's endpoints, otherwise the cheaper of the request's service legs and the
- * trusted Pubky Swaps providers' firm quotes, or `None` with a reason. The user never picks
- * the route.
+ * one of the contact's endpoints, otherwise the best of the request's service legs and the
+ * trusted Pubky Swaps providers' firm quotes for `request.mode` (`MostPrivate` stops at the
+ * first usable swap quote), or `None` with a reason. The user never picks the route.
  *
  * Each candidate in `request.providers`, at most 30, is asked for its offer over iroh. iroh finds
  * a candidate's address through n0's discovery servers, so n0 sees the keys looked up from the
@@ -34434,7 +34434,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_restore() != 44531) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_swaps_route_paykit_payment() != 45030) {
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_route_paykit_payment() != 24244) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_send_wake_capability() != 19534) {

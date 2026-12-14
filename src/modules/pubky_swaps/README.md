@@ -25,9 +25,11 @@ endpoints, so the app only swaps when it must.
 
 The direct-pay check and the service legs live in the `paykit_route` module
 (`paykit_route_payment`). `pubky_swaps_route_paykit_payment` runs the same check first; when no
-balance reaches the contact, it asks the providers for a swap quote and returns whichever of the
-cheapest live service leg and the swap costs less in fees. A swap wins a tie, since a hash lock
-needs no one's trust.
+balance reaches the contact, it asks the providers for swap quotes and ranks them with the live
+service legs for the request's mode: `Cheapest` (the default) takes whichever costs less in fees,
+`Fastest` a quicker route that costs at most 1% more, and `MostPrivate` stops at the first usable
+swap quote. In `Cheapest`, a swap wins a tie with a trusted leg, since a hash lock needs no one's
+trust.
 
 ## Signed terms
 
