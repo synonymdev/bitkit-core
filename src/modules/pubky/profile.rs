@@ -49,10 +49,15 @@ fn is_not_found(err: &impl std::fmt::Display) -> bool {
     msg.contains("404") || msg.to_lowercase().contains("not found")
 }
 
-/// Read a public file at `addr` (`<z32>/pub/…`), or `None` when it is not published.
-pub(crate) async fn fetch_public_file_if_any(addr: &str) -> Result<Option<Vec<u8>>, PubkyError> {
+/// Read the public file at `path` (`/pub/…`) of `owner` (raw z32 or
+/// `pubky`-prefixed), or `None` when it is not published.
+pub(crate) async fn fetch_public_file_if_any(
+    owner: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    let addr = public_resource(owner, path)?;
     let pubky = get_pubky()?;
-    let response = match pubky.public_storage().get(addr).await {
+    let response = match pubky.public_storage().get(&addr).await {
         Ok(response) => response,
         Err(e) if is_not_found(&e) => return Ok(None),
         Err(e) => {
@@ -72,8 +77,8 @@ pub(crate) async fn fetch_public_file_if_any(addr: &str) -> Result<Option<Vec<u8
 
 /// Fetch and parse a user's `profile.json` by their public key (z32-encoded).
 pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, PubkyError> {
+    let addr = public_resource(&public_key, PROFILE_PATH)?;
     let pubky = get_pubky()?;
-    let addr = format!("{public_key}{PROFILE_PATH}");
 
     let response = pubky.public_storage().get(&addr).await.map_err(|e| {
         if is_not_found(&e) {
@@ -102,8 +107,8 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
 
 /// Fetch the followed public keys for a user. Returns an empty list if the user has no follows.
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
+    let addr = public_resource(&public_key, FOLLOWS_PATH)?;
     let pubky = get_pubky()?;
-    let addr = format!("{public_key}{FOLLOWS_PATH}");
     let storage = pubky.public_storage();
 
     let list_builder = storage.list(&addr).map_err(|e| PubkyError::FetchFailed {
@@ -665,6 +670,12 @@ fn profile_changed() -> PubkyError {
 
 fn resource_uri(owner: &PublicKey, path: &str) -> String {
     format!("pubky://{}{path}", owner.z32())
+}
+
+/// The `pubky://<z32>/…` address of `path` under `owner`, given as raw z32 or
+/// `pubky`-prefixed text. The Pubky storage parser refuses a bare `<z32>/…`.
+pub(crate) fn public_resource(owner: &str, path: &str) -> Result<String, PubkyError> {
+    Ok(resource_uri(&super::keys::parse_public_key(owner)?, path))
 }
 
 fn now_rfc3339() -> String {
