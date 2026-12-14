@@ -13,7 +13,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 
 use super::errors::PubkySwapError;
-use crate::modules::pubky::fetch_public_file_if_any;
+use crate::modules::pubky::{fetch_public_file_if_any, PubkyError};
 
 const AUTHORIZATION_PATH: &str = "/pub/paykit-authority/v0/current-key.json";
 const AUTHORIZATION_KIND: &str = "paykit.noise_key_authorization";
@@ -139,13 +139,13 @@ pub(crate) fn verify_chain(
 /// The capability signing key `provider` (bare z32) publishes, or `None` when it publishes no
 /// authorization or delegation. An error when a published record does not verify.
 pub(crate) async fn resolve(provider: &str) -> Result<Option<String>, PubkySwapError> {
-    let fetch = |path: &str| {
-        let addr = format!("{provider}{path}");
-        async move {
-            fetch_public_file_if_any(&addr)
-                .await
-                .map_err(PubkySwapError::transport)
-        }
+    let fetch = |path: &'static str| async move {
+        fetch_public_file_if_any(provider, path)
+            .await
+            .map_err(|e| match e {
+                PubkyError::KeyError { .. } => invalid("a key is not a pubky"),
+                e => PubkySwapError::transport(e),
+            })
     };
     let Some(authorization) = fetch(AUTHORIZATION_PATH).await? else {
         return Ok(None);
@@ -219,5 +219,11 @@ mod tests {
         )
         .is_err());
         assert!(chain(AUTHORIZATION_1, &edit(DELEGATION_1, "extra", 1.into())).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_is_no_pubky_fails_validation_before_any_read() {
+        let err = resolve("not-a-key").await.unwrap_err();
+        assert!(err.to_string().contains("a key is not a pubky"), "{err}");
     }
 }

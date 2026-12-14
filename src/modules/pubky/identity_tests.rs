@@ -484,6 +484,53 @@ fn only_a_session_rejection_repeats_a_session_call() {
     assert!(!may_be_dead_session(&PubkyError::transport("lost")));
 }
 
+#[test]
+fn a_failed_session_read_keeps_refusals_apart_and_hides_the_answer() {
+    use super::client::may_be_dead_session;
+    use super::session::session_read_error;
+    let body = "/priv/pubky-dispatch/v1/signer-backup.json secret";
+    for status in [401, 403] {
+        let err = session_read_error("read", server_error(status, body));
+        assert!(matches!(err, PubkyError::Identity { .. }), "{err:?}");
+        assert!(may_be_dead_session(&err));
+    }
+    for status in [408, 429, 500, 503] {
+        let err = session_read_error("read", server_error(status, body));
+        assert!(matches!(err, PubkyError::Transport { .. }), "{err:?}");
+    }
+    let err = session_read_error("read", server_error(400, body));
+    assert!(matches!(err, PubkyError::FetchFailed { .. }), "{err:?}");
+    assert!(!format!("{err:?}").contains("priv"), "{err:?}");
+}
+
+#[test]
+fn a_session_read_refuses_paths_pubky_would_encode_twice() {
+    use super::session::plain_session_path;
+    assert!(plain_session_path("/priv/pubky-dispatch/v1/signer-backup.json").is_ok());
+    for path in [
+        "/priv/signer backup",
+        "/priv/signer%20backup",
+        "/priv/naïve",
+    ] {
+        let err = plain_session_path(path).unwrap_err();
+        assert!(
+            matches!(err, PubkyError::InvalidInput { .. }),
+            "{path}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn a_failed_grant_renewal_never_reads_as_a_missing_file() {
+    use super::session::grant_refresh_error;
+    for status in [401, 403, 404] {
+        let err = grant_refresh_error(server_error(status, "UserNotFound"));
+        assert!(matches!(err, PubkyError::Identity { .. }), "{err:?}");
+    }
+    let err = grant_refresh_error(server_error(503, ""));
+    assert!(matches!(err, PubkyError::Transport { .. }), "{err:?}");
+}
+
 #[tokio::test]
 async fn grant_auth_refuses_encryption_key_capabilities() {
     let result =
@@ -860,4 +907,93 @@ fn relay_urls_match_origin_and_inbox_path() {
     assert!(!is_under_relay(&other_path, &relay));
     let sibling = url::Url::parse("http://localhost:15412/inbox2/abc").unwrap();
     assert!(!is_under_relay(&sibling, &relay));
+}
+
+#[test]
+fn a_public_read_addresses_raw_and_prefixed_keys_as_pubky_resources() {
+    let expected: pubky::PubkyResource =
+        format!("pubky://{ABANDON_PUBLIC}/pub/pubky.app/profile.json")
+            .parse()
+            .unwrap();
+    for owner in [ABANDON_PUBLIC.to_string(), format!("pubky{ABANDON_PUBLIC}")] {
+        let addr = super::profile::public_resource(&owner, "/pub/pubky.app/profile.json").unwrap();
+        assert_eq!(addr.parse::<pubky::PubkyResource>().unwrap(), expected);
+    }
+    // The bare form the reads used before is what the storage parser refuses.
+    assert!(format!("{ABANDON_PUBLIC}/pub/pubky.app/profile.json")
+        .parse::<pubky::PubkyResource>()
+        .is_err());
+    assert!(matches!(
+        super::profile::public_resource("not-a-key", "/pub/pubky.app/profile.json"),
+        Err(PubkyError::KeyError { .. })
+    ));
+}
+
+#[test]
+fn an_approved_signup_runs_only_while_no_record_names_a_homeserver() {
+    use super::grant::signup_decision;
+    use pubky::pkarr::dns::rdata::SVCB;
+    let user = pubky::Keypair::random();
+    let requested = pubky::Keypair::random().public_key();
+    let naming = |homeserver: &pubky::PublicKey| {
+        pubky::pkarr::SignedPacket::builder()
+            .https(
+                "_pubky".try_into().unwrap(),
+                SVCB::new(0, homeserver.z32().as_str().try_into().unwrap()),
+                3600,
+            )
+            .sign(&user)
+            .unwrap()
+    };
+    assert!(signup_decision(None, &requested).unwrap());
+    // Another device signed up on the same homeserver meanwhile.
+    assert!(!signup_decision(Some(&naming(&requested)), &requested).unwrap());
+    // Another device moved the identity meanwhile.
+    let other = pubky::Keypair::random().public_key();
+    assert!(matches!(
+        signup_decision(Some(&naming(&other)), &requested),
+        Err(PubkyError::Refused { .. })
+    ));
+    let empty = pubky::pkarr::SignedPacket::builder().sign(&user).unwrap();
+    assert!(matches!(
+        signup_decision(Some(&empty), &requested),
+        Err(PubkyError::Identity { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_grant_approval_refuses_a_relay_it_cannot_post_to_before_any_signup() {
+    use super::grant::check_relay;
+    let relay = |s: &str| url::Url::parse(s).unwrap();
+    assert!(check_relay(&relay("https://relay.example/link")).is_ok());
+    assert!(check_relay(&relay("http://127.0.0.1:8080/link")).is_ok());
+    // The approval fails on its relay before any record lookup or signup,
+    // which would need the network.
+    let key = "kng3psdw3pmrofbt4ggxszqm1m79mabuh6gm3o363g1ersqyruoo";
+    let secret = hex::encode(pubky::Keypair::random().secret());
+    for bad in [
+        "ftp%3A%2F%2Frelay.example%2Finbox",
+        "file%3A%2F%2F%2Ftmp%2Finbox",
+    ] {
+        let params = format!(
+            "caps=%2Fpub%2Fexample.app%2F%3Arw&relay={bad}&cid=example.app&cpk={key}\
+             &secret=aNjvx7TVwk6OCKpZHGpuaaKbHsjM5GsV7Uqg84jKjbc"
+        );
+        for url in [
+            format!("pubkyauth://signin_grant?{params}"),
+            format!("pubkyauth://signup_grant?{params}&hs={key}"),
+        ] {
+            let result = super::grant::pubky_approve_grant_auth(
+                url.clone(),
+                "/pub/example.app/:rw".into(),
+                "example.app".into(),
+                secret.clone(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(PubkyError::InvalidInput { .. })),
+                "{url}: {result:?}"
+            );
+        }
+    }
 }
