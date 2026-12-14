@@ -77,7 +77,9 @@ pub(crate) async fn fetch_public_file_if_any(
 
 /// Fetch and parse a user's `profile.json` by their public key (z32-encoded).
 pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, PubkyError> {
-    let addr = public_resource(&public_key, PROFILE_PATH)?;
+    let addr = public_resource(&public_key, PROFILE_PATH).map_err(|e| PubkyError::FetchFailed {
+        reason: e.to_string(),
+    })?;
     let pubky = get_pubky()?;
 
     let response = pubky.public_storage().get(&addr).await.map_err(|e| {
@@ -107,7 +109,9 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
 
 /// Fetch the followed public keys for a user. Returns an empty list if the user has no follows.
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
-    let addr = public_resource(&public_key, FOLLOWS_PATH)?;
+    let addr = public_resource(&public_key, FOLLOWS_PATH).map_err(|e| PubkyError::FetchFailed {
+        reason: e.to_string(),
+    })?;
     let pubky = get_pubky()?;
     let storage = pubky.public_storage();
 
