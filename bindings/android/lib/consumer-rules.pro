@@ -42,3 +42,6 @@
 -dontwarn java.awt.GraphicsEnvironment
 -dontwarn java.awt.HeadlessException
 -dontwarn java.awt.Window
+
+# rustls-platform-verifier calls its Android verifier classes over JNI by name.
+-keep,includedescriptorclasses class org.rustls.platformverifier.** { *; }

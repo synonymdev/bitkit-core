@@ -1,15 +1,19 @@
-use once_cell::sync::OnceCell;
-use pubky::deep_links::DeepLink;
-use pubky::{AuthFlowKind, Capabilities, PubkyAuthFlow};
-use tokio::sync::Mutex as TokioMutex;
+// The legacy pubkyauth:// flow still serves cookie sessions.
+#![allow(deprecated)]
 
+use once_cell::sync::OnceCell;
+use pubky::deep_links::{DeepLink, GrantRelayChannel};
+use pubky::{AuthFlowKind, Capabilities, PubkyCookieAuthFlow};
+use tokio::sync::Mutex as TokioMutex;
+use url::Url;
+
+use super::client::get_pubky;
 use super::errors::PubkyError;
 use super::keys::keypair_from_hex;
-use super::resolve::get_pubky;
 
-static AUTH_FLOW: OnceCell<TokioMutex<Option<PubkyAuthFlow>>> = OnceCell::new();
+static AUTH_FLOW: OnceCell<TokioMutex<Option<PubkyCookieAuthFlow>>> = OnceCell::new();
 
-fn auth_flow_slot() -> &'static TokioMutex<Option<PubkyAuthFlow>> {
+fn auth_flow_slot() -> &'static TokioMutex<Option<PubkyCookieAuthFlow>> {
     AUTH_FLOW.get_or_init(|| TokioMutex::new(None))
 }
 
@@ -28,11 +32,12 @@ pub async fn start_pubky_auth(caps: String) -> Result<String, PubkyError> {
         });
     }
 
-    let flow = PubkyAuthFlow::start(&capabilities, AuthFlowKind::signin()).map_err(|e| {
-        PubkyError::AuthFailed {
+    let flow = PubkyCookieAuthFlow::builder(&capabilities, AuthFlowKind::signin())
+        .client(get_pubky()?.client().clone())
+        .start()
+        .map_err(|e| PubkyError::AuthFailed {
             reason: e.to_string(),
-        }
-    })?;
+        })?;
 
     let url = flow.authorization_url().to_string();
     *guard = Some(flow);
@@ -61,7 +66,7 @@ pub async fn complete_pubky_auth() -> Result<String, PubkyError> {
             reason: e.to_string(),
         })?;
 
-    Ok(session.export_secret())
+    super::session::export_cookie_secret(&session)
 }
 
 /// The type of a `pubkyauth://` deep-link flow.
@@ -76,7 +81,7 @@ pub enum PubkyAuthKind {
 pub struct PubkyAuthDetails {
     /// Whether this is a signin or signup flow.
     pub kind: PubkyAuthKind,
-    /// Requested capabilities (e.g. `"/pub/pubky.app/:rw"`).
+    /// Requested capabilities (e.g. `"/pub/pubky.app/:rw"`). Canonical text for grant URLs.
     pub capabilities: String,
     /// Relay URL used for the auth exchange.
     pub relay: String,
@@ -84,9 +89,14 @@ pub struct PubkyAuthDetails {
     pub homeserver: Option<String>,
     /// Signup token. Present only for signup flows.
     pub signup_token: Option<String>,
+    /// Application that will own the grant. Present only for grant URLs.
+    pub client_id: Option<String>,
 }
 
 /// Parse a `pubkyauth://` URL and return its details for UI display.
+///
+/// Grant URLs must use a shared-secret relay channel and name each parameter
+/// once; legacy cookie URLs parse as before and carry no client ID.
 pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyError> {
     let deep_link: DeepLink =
         auth_url
@@ -100,32 +110,73 @@ pub fn parse_pubky_auth_url(auth_url: String) -> Result<PubkyAuthDetails, PubkyE
     match deep_link {
         DeepLink::Signin(signin) => Ok(PubkyAuthDetails {
             kind: PubkyAuthKind::Signin,
-            capabilities: signin.capabilities().to_string(),
-            relay: signin.relay().to_string(),
+            capabilities: signin.params().capabilities.to_string(),
+            relay: signin.params().relay.to_string(),
             homeserver: None,
             signup_token: None,
+            client_id: None,
         }),
         DeepLink::Signup(signup) => Ok(PubkyAuthDetails {
             kind: PubkyAuthKind::Signup,
-            capabilities: signup.capabilities().to_string(),
-            relay: signup.relay().to_string(),
-            homeserver: Some(signup.homeserver().z32()),
-            signup_token: signup.signup_token(),
+            capabilities: signup.params().capabilities.to_string(),
+            relay: signup.params().relay.to_string(),
+            homeserver: Some(signup.params().homeserver.z32()),
+            signup_token: signup.params().signup_token.clone(),
+            client_id: None,
         }),
-        DeepLink::SeedExport(_) => Err(PubkyError::AuthFailed {
-            reason: "seed_export deep links are not auth URLs".to_string(),
+        DeepLink::SigninGrant(link) => {
+            validate_unique_query_parameters(
+                &auth_url,
+                &["caps", "relay", "secret", "cid", "cpk"],
+            )?;
+            let params = link.params();
+            validate_grant_relay_channel(params.relay_channel)?;
+            Ok(PubkyAuthDetails {
+                kind: PubkyAuthKind::Signin,
+                capabilities: params.capabilities.clone().normalize().to_string(),
+                relay: params.relay.to_string(),
+                homeserver: None,
+                signup_token: None,
+                client_id: Some(params.client_id.to_string()),
+            })
+        }
+        DeepLink::SignupGrant(link) => {
+            validate_unique_query_parameters(
+                &auth_url,
+                &["caps", "relay", "secret", "hs", "st", "cid", "cpk"],
+            )?;
+            let params = link.params();
+            validate_grant_relay_channel(params.relay_channel)?;
+            Ok(PubkyAuthDetails {
+                kind: PubkyAuthKind::Signup,
+                capabilities: params.capabilities.clone().normalize().to_string(),
+                relay: params.relay.to_string(),
+                homeserver: Some(params.homeserver.z32()),
+                signup_token: params.signup_token.clone(),
+                client_id: Some(params.client_id.to_string()),
+            })
+        }
+        DeepLink::DirectSignup(_) | DeepLink::SeedExport(_) => Err(PubkyError::AuthFailed {
+            reason: "not a Pubky auth URL".to_string(),
         }),
     }
 }
 
-/// Approve a Pubky auth request by signing an AuthToken and posting it to the relay.
+/// Approve a Pubky cookie auth request with the identity's key and post its
+/// AuthToken to the relay. A grant request is refused with `InvalidInput`:
+/// approve it with [`super::pubky_approve_grant_auth`], which checks its
+/// client id and capabilities.
 pub async fn approve_pubky_auth(
     auth_url: String,
     secret_key_hex: String,
 ) -> Result<(), PubkyError> {
+    if let Ok(DeepLink::SigninGrant(_) | DeepLink::SignupGrant(_)) = auth_url.parse::<DeepLink>() {
+        return Err(PubkyError::invalid(
+            "approve a Pubky grant request with pubky_approve_grant_auth",
+        ));
+    }
     let kp = keypair_from_hex(&secret_key_hex)?;
-    let pubky = get_pubky()?;
-    let signer = pubky.signer(kp);
+    let signer = get_pubky()?.signer(kp);
 
     signer
         .approve_auth(&auth_url)
@@ -133,4 +184,26 @@ pub async fn approve_pubky_auth(
         .map_err(|e| PubkyError::AuthFailed {
             reason: e.to_string(),
         })
+}
+
+pub(super) fn validate_grant_relay_channel(channel: GrantRelayChannel) -> Result<(), PubkyError> {
+    match channel {
+        GrantRelayChannel::SharedSecret(_) => Ok(()),
+        GrantRelayChannel::Hpke { .. } => Err(PubkyError::invalid(
+            "only shared-secret Pubky grant auth URLs are supported",
+        )),
+    }
+}
+
+fn validate_unique_query_parameters(auth_url: &str, names: &[&str]) -> Result<(), PubkyError> {
+    let url = Url::parse(auth_url)
+        .map_err(|e| PubkyError::invalid(format!("invalid Pubky auth URL: {e}")))?;
+    for name in names {
+        if url.query_pairs().filter(|(key, _)| key == *name).count() > 1 {
+            return Err(PubkyError::invalid(format!(
+                "Pubky auth URL must not contain duplicate {name} parameters"
+            )));
+        }
+    }
+    Ok(())
 }
