@@ -12,4 +12,6 @@ pub enum UrError {
     InvalidPsbt { reason: String },
     #[error("Invalid Passport account export: {reason}")]
     InvalidPassportExport { reason: String },
+    #[error("Invalid Jade account export: {reason}")]
+    InvalidJadeExport { reason: String },
 }

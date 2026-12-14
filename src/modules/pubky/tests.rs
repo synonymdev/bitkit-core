@@ -400,6 +400,21 @@ async fn session_delete_invalid_session_returns_error() {
 }
 
 #[tokio::test]
+async fn session_get_invalid_session_returns_error() {
+    let result = pubky_session_get("bad-session".into(), "/priv/test".into(), 64).await;
+    match result {
+        Err(PubkyError::AuthFailed { .. }) => {}
+        other => panic!("expected AuthFailed, got: {other:?}"),
+    }
+}
+
+#[test]
+fn a_grant_can_ask_for_a_private_file() {
+    let caps = "/pub/pubky-dispatch/v1/:rw,/priv/pubky-dispatch/v1/signer-backup.json:rw";
+    assert!(super::grant::parse_grant_capabilities(caps).is_ok());
+}
+
+#[tokio::test]
 async fn session_list_invalid_session_returns_error() {
     let result = pubky_session_list("bad-session".into(), "/pub/test/".into()).await;
     assert!(result.is_err());
