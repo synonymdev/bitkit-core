@@ -5,7 +5,7 @@ import PackageDescription
 import Foundation
 
 let tag = "v0.8.0-rc23"
-let checksum = "e040a90e7a1800653d135b9ef833362fd3273942c77917d88daaded3505dc4be"
+let checksum = "bc34a42016a80bd6d498a204afd4eaa67683f80a812187c0258c08b98c3b508b"
 let url = "https://github.com/synonymdev/bitkit-core/releases/download/\(tag)/BitkitCore.xcframework.zip"
 
 let localBinary = ProcessInfo.processInfo.environment["BITKIT_CORE_LOCAL"] == "1"
