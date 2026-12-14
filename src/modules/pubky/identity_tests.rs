@@ -960,3 +960,21 @@ fn an_approved_signup_runs_only_while_no_record_names_a_homeserver() {
         Err(PubkyError::Identity { .. })
     ));
 }
+
+#[test]
+fn a_signup_approval_refuses_a_relay_it_cannot_post_to() {
+    use super::grant::check_relay;
+    let relay = |s: &str| url::Url::parse(s).unwrap();
+    assert!(check_relay(&relay("https://relay.example/link")).is_ok());
+    assert!(check_relay(&relay("http://127.0.0.1:8080/link")).is_ok());
+    for bad in [
+        "ftp://relay.example/link",
+        "file:///tmp/link",
+        "mailto:a@b.c",
+    ] {
+        assert!(matches!(
+            check_relay(&relay(bad)),
+            Err(PubkyError::InvalidInput { .. })
+        ));
+    }
+}
