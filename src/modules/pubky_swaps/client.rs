@@ -116,8 +116,9 @@ fn identity_pubky(secret: &[u8; 32]) -> String {
     pubky::Keypair::from_secret(secret).public_key().to_z32()
 }
 
+/// Trims like the solver's on-chain check, so an endpoint the router accepts parses here too.
 fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, PubkySwapError> {
-    Address::from_str(address)
+    Address::from_str(address.trim())
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))?
         .require_network(network)
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))
@@ -727,7 +728,7 @@ pub async fn commit_route(
         required_confirmations: quote.required_confirmations,
         quote: Some(quote),
         accept: accept.clone(),
-        destination_address: route.endpoint.value.clone(),
+        destination_address: route.endpoint.value.trim().to_string(),
         delivered_sat: route.delivered_sat,
         claim_fee_sat: route.claim_fee_sat,
         claim_txid: None,
@@ -747,7 +748,7 @@ pub async fn commit_route(
         invoice,
         debit_sat: route.debit_sat,
         delivered_sat: route.delivered_sat,
-        destination_address: route.endpoint.value,
+        destination_address: record.destination_address.clone(),
         htlc_address,
         timeout_block_height: accept.timeout_block_height,
         provider_takes_wake: takes_wake,
@@ -1093,6 +1094,7 @@ pub async fn restore_swaps(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRestoreReport, PubkySwapError> {
+    let payout_address = payout_address.trim().to_string();
     let payout = parse_address(&payout_address, network)?.script_pubkey();
     let claim_fee_sat = claim_fee(&payout, fee_rate_sat_vb)?;
     let secret = keys::identity_secret(&mnemonic, bip39_passphrase.as_deref())?;
@@ -1429,6 +1431,15 @@ mod tests {
     const PAYOUT: &str = "bcrt1qdp8zwu9xk08p3dvkz4qyavmfaadkr4lnvwfah2";
 
     const HOUR_S: u64 = 1_200;
+
+    #[test]
+    fn an_address_with_surrounding_spaces_parses() {
+        let padded = parse_address(&format!(" {PAYOUT}\n"), bitcoin::Network::Regtest).unwrap();
+        assert_eq!(
+            padded,
+            parse_address(PAYOUT, bitcoin::Network::Regtest).unwrap()
+        );
+    }
 
     /// Candidates: no offer, a refused quote and two usable quotes.
     fn answers(i: usize) -> Option<Option<(usize, u64, u64)>> {
