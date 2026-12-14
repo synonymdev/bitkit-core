@@ -961,20 +961,39 @@ fn an_approved_signup_runs_only_while_no_record_names_a_homeserver() {
     ));
 }
 
-#[test]
-fn a_signup_approval_refuses_a_relay_it_cannot_post_to() {
+#[tokio::test]
+async fn a_grant_approval_refuses_a_relay_it_cannot_post_to_before_any_signup() {
     use super::grant::check_relay;
     let relay = |s: &str| url::Url::parse(s).unwrap();
     assert!(check_relay(&relay("https://relay.example/link")).is_ok());
     assert!(check_relay(&relay("http://127.0.0.1:8080/link")).is_ok());
+    // The approval fails on its relay before any record lookup or signup,
+    // which would need the network.
+    let key = "kng3psdw3pmrofbt4ggxszqm1m79mabuh6gm3o363g1ersqyruoo";
+    let secret = hex::encode(pubky::Keypair::random().secret());
     for bad in [
-        "ftp://relay.example/link",
-        "file:///tmp/link",
-        "mailto:a@b.c",
+        "ftp%3A%2F%2Frelay.example%2Finbox",
+        "file%3A%2F%2F%2Ftmp%2Finbox",
     ] {
-        assert!(matches!(
-            check_relay(&relay(bad)),
-            Err(PubkyError::InvalidInput { .. })
-        ));
+        let params = format!(
+            "caps=%2Fpub%2Fexample.app%2F%3Arw&relay={bad}&cid=example.app&cpk={key}\
+             &secret=aNjvx7TVwk6OCKpZHGpuaaKbHsjM5GsV7Uqg84jKjbc"
+        );
+        for url in [
+            format!("pubkyauth://signin_grant?{params}"),
+            format!("pubkyauth://signup_grant?{params}&hs={key}"),
+        ] {
+            let result = super::grant::pubky_approve_grant_auth(
+                url.clone(),
+                "/pub/example.app/:rw".into(),
+                "example.app".into(),
+                secret.clone(),
+            )
+            .await;
+            assert!(
+                matches!(result, Err(PubkyError::InvalidInput { .. })),
+                "{url}: {result:?}"
+            );
+        }
     }
 }
