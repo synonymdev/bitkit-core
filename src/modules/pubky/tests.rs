@@ -11,7 +11,7 @@ fn resolve_pubky_uri() {
     let result = resolve_pubky_url(uri).unwrap();
     assert_eq!(
         result,
-        format!("https://_pubky.{pk}/pub/pubky.app/files/0034RC8872KNG")
+        format!("https://_pubky.{pk}/storage/{pk}/pub/pubky.app/files/0034RC8872KNG")
     );
 }
 
@@ -22,7 +22,7 @@ fn resolve_pubky_prefixed_form() {
     let result = resolve_pubky_url(uri).unwrap();
     assert_eq!(
         result,
-        format!("https://_pubky.{pk}/pub/pubky.app/profile.json")
+        format!("https://_pubky.{pk}/storage/{pk}/pub/pubky.app/profile.json")
     );
 }
 
@@ -397,6 +397,21 @@ async fn session_delete_invalid_session_returns_error() {
         PubkyError::AuthFailed { .. } => {}
         other => panic!("expected AuthFailed, got: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn session_get_invalid_session_returns_error() {
+    let result = pubky_session_get("bad-session".into(), "/priv/test".into(), 64).await;
+    match result {
+        Err(PubkyError::AuthFailed { .. }) => {}
+        other => panic!("expected AuthFailed, got: {other:?}"),
+    }
+}
+
+#[test]
+fn a_grant_can_ask_for_a_private_file() {
+    let caps = "/pub/pubky-dispatch/v1/:rw,/priv/pubky-dispatch/v1/signer-backup.json:rw";
+    assert!(super::grant::parse_grant_capabilities(caps).is_ok());
 }
 
 #[tokio::test]
