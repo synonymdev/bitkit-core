@@ -545,6 +545,14 @@ pub(super) async fn approve_checked_auth(
 ) -> Result<(), PubkyError> {
     if let Some(signup) = signup {
         let params = signup.params();
+        // SECURITY: the check in `check_auth_approval` ran before the companion
+        // claim crossed the relay; another device may have published since.
+        if !signup_still_needed(&signer.public_key(), &params.homeserver).await? {
+            return signer
+                .approve_auth(auth_url)
+                .await
+                .map_err(|e| retryable_or_identity("approve Pubky auth flow", e));
+        }
         if let Err(e) = signer
             .signup(&params.homeserver, params.signup_token.as_deref())
             .await
@@ -566,6 +574,51 @@ pub(super) async fn approve_checked_auth(
         .approve_auth(auth_url)
         .await
         .map_err(|e| retryable_or_identity("approve Pubky auth flow", e))
+}
+
+/// Read the identity's newest record again right before an approved signup.
+/// Returns whether the signup still has to run.
+///
+/// This narrows the window to the signup request itself: pubky 0.16.2 publishes
+/// the homeserver after its signup without a compare-and-swap, and PKARR has
+/// none for a record that does not exist yet.
+async fn signup_still_needed(
+    identity: &PublicKey,
+    requested: &PublicKey,
+) -> Result<bool, PubkyError> {
+    let client = get_pubky()?.client().clone();
+    let pkarr = client.pkarr();
+    // Read the caches before network resolution can refresh them.
+    let cached = pkarr.resolve(identity, ResolvePolicy::CacheOnly).await;
+    let network = pkarr.resolve(identity, ResolvePolicy::NetworkOnly).await;
+    signup_decision(
+        newest_record_for_signup(network, cached)?.as_ref(),
+        requested,
+    )
+}
+
+/// Whether an approved signup on `requested` still has to run, given the
+/// identity's newest record: no record signs up; a record naming `requested`
+/// needs no signup; any other record refuses, as `check_auth_approval` would.
+pub(super) fn signup_decision(
+    newest: Option<&pubky::pkarr::SignedPacket>,
+    requested: &PublicKey,
+) -> Result<bool, PubkyError> {
+    let Some(record) = newest else {
+        return Ok(true);
+    };
+    match record_homeserver(record) {
+        Some(published) if PublicKey::try_from_z32(&published).ok().as_ref() == Some(requested) => {
+            Ok(false)
+        }
+        Some(published) => Err(PubkyError::refused(format!(
+            "Pubky auth URL signup homeserver `{}` did not match published homeserver `{published}`",
+            requested.z32(),
+        ))),
+        None => Err(PubkyError::identity(
+            "Pubky identity record names no homeserver; sign up with a trusted homeserver instead of approving a signup request",
+        )),
+    }
 }
 
 /// Fail unless signing up on `requested` keeps the identity's published homeserver.
@@ -668,7 +721,9 @@ async fn ensure_pubky_account(
                     .await
                     .map(drop)
                     .map_err(|e| signup_error("restore Pubky homeserver record", e.into())),
-                // No record names a homeserver to keep.
+                // No record names a homeserver to keep. The check above runs
+                // right before this publish; PKARR offers no compare-and-swap
+                // for it, so a move published in between is not seen.
                 None => signer
                     .pkdns()
                     .publish_homeserver_force(Some(homeserver))
