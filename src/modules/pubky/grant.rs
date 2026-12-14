@@ -491,12 +491,19 @@ pub(super) async fn check_auth_approval(
     }
     let deep_link = DeepLink::from_str(auth_url)
         .map_err(|e| PubkyError::invalid(format!("invalid Pubky auth URL: {e}")))?;
-    let DeepLink::SignupGrant(signup) = deep_link else {
-        return Ok(None);
+    // The approval goes to the relay last; refuse a relay it cannot reach
+    // before a signup creates the account and publishes its record.
+    let signup = match deep_link {
+        DeepLink::SigninGrant(signin) => {
+            check_relay(&signin.params().relay)?;
+            return Ok(None);
+        }
+        DeepLink::SignupGrant(signup) => {
+            check_relay(&signup.params().relay)?;
+            signup
+        }
+        _ => return Ok(None),
     };
-    // The approval goes to this relay after signup; refuse a relay it cannot
-    // reach before the signup creates the account and publishes its record.
-    check_relay(&signup.params().relay)?;
     let identity = signer.public_key();
     let requested = &signup.params().homeserver;
     let mut published = published_homeserver(signer).await?;
