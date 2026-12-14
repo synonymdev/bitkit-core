@@ -908,3 +908,23 @@ fn relay_urls_match_origin_and_inbox_path() {
     let sibling = url::Url::parse("http://localhost:15412/inbox2/abc").unwrap();
     assert!(!is_under_relay(&sibling, &relay));
 }
+
+#[test]
+fn a_public_read_addresses_raw_and_prefixed_keys_as_pubky_resources() {
+    let expected: pubky::PubkyResource =
+        format!("pubky://{ABANDON_PUBLIC}/pub/pubky.app/profile.json")
+            .parse()
+            .unwrap();
+    for owner in [ABANDON_PUBLIC.to_string(), format!("pubky{ABANDON_PUBLIC}")] {
+        let addr = super::profile::public_resource(&owner, "/pub/pubky.app/profile.json").unwrap();
+        assert_eq!(addr.parse::<pubky::PubkyResource>().unwrap(), expected);
+    }
+    // The bare form the reads used before is what the storage parser refuses.
+    assert!(format!("{ABANDON_PUBLIC}/pub/pubky.app/profile.json")
+        .parse::<pubky::PubkyResource>()
+        .is_err());
+    assert!(matches!(
+        super::profile::public_resource("not-a-key", "/pub/pubky.app/profile.json"),
+        Err(PubkyError::KeyError { .. })
+    ));
+}
