@@ -127,3 +127,17 @@ jobs:
         GITHUB_REPO: ${{ github.repository }}
         VERSION: ${{ steps.version.outputs.version }}
       run: ./gradlew publish -Pversion="$VERSION"
+
+    - name: Check every published file downloads
+      env:
+        GITHUB_ACTOR: ${{ github.actor }}
+        GITHUB_TOKEN: ${{ github.token }}
+        GITHUB_REPO: ${{ github.repository }}
+        VERSION: ${{ steps.version.outputs.version }}
+      shell: bash
+      run: |
+        base="https://maven.pkg.github.com/$GITHUB_REPO/com/synonym/bitkit-core-android/$VERSION/bitkit-core-android-$VERSION"
+        for suffix in .aar .pom .module -sources.jar -javadoc.jar -native-debug-symbols.zip; do
+          curl -fsSL -r 0-0 -o /dev/null -u "$GITHUB_ACTOR:$GITHUB_TOKEN" "$base$suffix"
+          echo "ok: bitkit-core-android-$VERSION$suffix"
+        done
