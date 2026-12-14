@@ -494,6 +494,9 @@ pub(super) async fn check_auth_approval(
     let DeepLink::SignupGrant(signup) = deep_link else {
         return Ok(None);
     };
+    // The approval goes to this relay after signup; refuse a relay it cannot
+    // reach before the signup creates the account and publishes its record.
+    check_relay(&signup.params().relay)?;
     let identity = signer.public_key();
     let requested = &signup.params().homeserver;
     let mut published = published_homeserver(signer).await?;
@@ -535,6 +538,16 @@ pub(super) async fn check_auth_approval(
             Ok(Some(signup))
         }
     }
+}
+
+/// Accept only an absolute HTTP(S) relay URL, as the companion claim does.
+pub(super) fn check_relay(relay: &url::Url) -> Result<(), PubkyError> {
+    if !matches!(relay.scheme(), "http" | "https") || relay.host_str().is_none() {
+        return Err(PubkyError::invalid(
+            "Pubky auth URL relay must be an absolute HTTP(S) URL",
+        ));
+    }
+    Ok(())
 }
 
 /// Approve an auth URL that passed [`check_auth_approval`], running its signup first.
