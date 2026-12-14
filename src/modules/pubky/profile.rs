@@ -49,10 +49,15 @@ fn is_not_found(err: &impl std::fmt::Display) -> bool {
     msg.contains("404") || msg.to_lowercase().contains("not found")
 }
 
-/// Read a public file at `addr` (`<z32>/pub/…`), or `None` when it is not published.
-pub(crate) async fn fetch_public_file_if_any(addr: &str) -> Result<Option<Vec<u8>>, PubkyError> {
+/// Read the public file at `path` (`/pub/…`) of `owner` (raw z32 or
+/// `pubky`-prefixed), or `None` when it is not published.
+pub(crate) async fn fetch_public_file_if_any(
+    owner: &str,
+    path: &str,
+) -> Result<Option<Vec<u8>>, PubkyError> {
+    let addr = public_resource(owner, path)?;
     let pubky = get_pubky()?;
-    let response = match pubky.public_storage().get(addr).await {
+    let response = match pubky.public_storage().get(&addr).await {
         Ok(response) => response,
         Err(e) if is_not_found(&e) => return Ok(None),
         Err(e) => {
@@ -72,8 +77,10 @@ pub(crate) async fn fetch_public_file_if_any(addr: &str) -> Result<Option<Vec<u8
 
 /// Fetch and parse a user's `profile.json` by their public key (z32-encoded).
 pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, PubkyError> {
+    let addr = public_resource(&public_key, PROFILE_PATH).map_err(|e| PubkyError::FetchFailed {
+        reason: e.to_string(),
+    })?;
     let pubky = get_pubky()?;
-    let addr = format!("{public_key}{PROFILE_PATH}");
 
     let response = pubky.public_storage().get(&addr).await.map_err(|e| {
         if is_not_found(&e) {
@@ -102,8 +109,10 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
 
 /// Fetch the followed public keys for a user. Returns an empty list if the user has no follows.
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
+    let addr = public_resource(&public_key, FOLLOWS_PATH).map_err(|e| PubkyError::FetchFailed {
+        reason: e.to_string(),
+    })?;
     let pubky = get_pubky()?;
-    let addr = format!("{public_key}{FOLLOWS_PATH}");
     let storage = pubky.public_storage();
 
     let list_builder = storage.list(&addr).map_err(|e| PubkyError::FetchFailed {
@@ -262,6 +271,12 @@ async fn publish_profile_with(
     // them, so neither the layout nor the stored revision moves under the
     // write. The revision is re-checked, so the merge used exactly the stored
     // bytes.
+    //
+    // Limit: the locks hold off writers that check them, not an unlocked
+    // upload the homeserver accepted before the lock was taken. pubky-homeserver
+    // 0.16.2 lets such an upload land after the re-check, and takes no ETag
+    // condition on a write, so this client cannot see it; the next edit's
+    // revision check does.
     let expected = expected_revision;
     let session_ref = &session;
     with_write_lock(&session, PUBKY_PROFILE_PATH, |v0_lock| async move {
@@ -304,7 +319,9 @@ async fn publish_profile_with(
 /// Delete the signed-in identity's Pubky app profile at the revision it was read at.
 ///
 /// The delete holds the locks of both profile paths, pubky.app (v0) first. An
-/// absent profile is already deleted. A changed profile fails with
+/// absent profile is already deleted. As for a publish, an unlocked upload the
+/// homeserver accepted before the locks can still land after the revision
+/// check. A changed profile fails with
 /// [`PubkyError::ConcurrentUpdate`] before anything is deleted. A social v1
 /// identity's pubky.app copy is deleted first. The avatar stays, since other
 /// files may share its content.
@@ -607,6 +624,7 @@ async fn read_own(
     path: &str,
     max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
+    super::session::renew_grant(session).await?;
     match session.storage().get(path).await {
         Ok(response) => read_response(response, max_bytes, "read Pubky file").await,
         Err(e) if is_missing(&e) => Ok(None),
@@ -664,6 +682,12 @@ fn profile_changed() -> PubkyError {
 
 fn resource_uri(owner: &PublicKey, path: &str) -> String {
     format!("pubky://{}{path}", owner.z32())
+}
+
+/// The `pubky://<z32>/…` address of `path` under `owner`, given as raw z32 or
+/// `pubky`-prefixed text. The Pubky storage parser refuses a bare `<z32>/…`.
+pub(crate) fn public_resource(owner: &str, path: &str) -> Result<String, PubkyError> {
+    Ok(resource_uri(&super::keys::parse_public_key(owner)?, path))
 }
 
 fn now_rfc3339() -> String {
