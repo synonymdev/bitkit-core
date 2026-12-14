@@ -1,6 +1,6 @@
 [package]
 name = "bitkitcore"
-version = "0.8.0-rc19"
+version = "0.8.0-rc23"
 edition = "2021"
 rust-version = "1.91"
 
@@ -22,6 +22,7 @@ thiserror = "2.0.11"
 url = "2.5.2"
 regex = "1.11.1"
 async-trait = "0.1.83"
+ciborium = "0.2.2"
 lazy-regex = "3.3.0"
 lnurl-rs = "0.9.0"
 openssl = { version = "0.10", features = ["vendored"] }
@@ -31,8 +32,6 @@ zeroize = "1.8"
 rusqlite = { version = "0.32.1", features = ["bundled", "unlock_notify"] }
 rust-blocktank-client = { version = "0.0.16", features = ["rustls-tls"] }
 reqwest = { version = "0.12.12", features = ["json", "rustls-tls", "rustls-tls-native-roots"], default-features = false }
-r2d2 = "0.8.10"
-r2d2_sqlite = "0.25.0"
 bitcoin-address-generator = "0.2.0"
 uuid = { version = "1.16.0", features = ["v4"] }
 hex = "0.4.3"
@@ -108,6 +107,7 @@ test-case = "3.3.1"
 tempfile = "3.2"
 serial_test = "3.2.0"
 rust_decimal = "1.30"
+proptest = "1.5"
 
 [[bin]]
 name = "example"
