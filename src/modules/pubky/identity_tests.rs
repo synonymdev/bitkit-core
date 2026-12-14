@@ -928,3 +928,35 @@ fn a_public_read_addresses_raw_and_prefixed_keys_as_pubky_resources() {
         Err(PubkyError::KeyError { .. })
     ));
 }
+
+#[test]
+fn an_approved_signup_runs_only_while_no_record_names_a_homeserver() {
+    use super::grant::signup_decision;
+    use pubky::pkarr::dns::rdata::SVCB;
+    let user = pubky::Keypair::random();
+    let requested = pubky::Keypair::random().public_key();
+    let naming = |homeserver: &pubky::PublicKey| {
+        pubky::pkarr::SignedPacket::builder()
+            .https(
+                "_pubky".try_into().unwrap(),
+                SVCB::new(0, homeserver.z32().as_str().try_into().unwrap()),
+                3600,
+            )
+            .sign(&user)
+            .unwrap()
+    };
+    assert!(signup_decision(None, &requested).unwrap());
+    // Another device signed up on the same homeserver meanwhile.
+    assert!(!signup_decision(Some(&naming(&requested)), &requested).unwrap());
+    // Another device moved the identity meanwhile.
+    let other = pubky::Keypair::random().public_key();
+    assert!(matches!(
+        signup_decision(Some(&naming(&other)), &requested),
+        Err(PubkyError::Refused { .. })
+    ));
+    let empty = pubky::pkarr::SignedPacket::builder().sign(&user).unwrap();
+    assert!(matches!(
+        signup_decision(Some(&empty), &requested),
+        Err(PubkyError::Identity { .. })
+    ));
+}
