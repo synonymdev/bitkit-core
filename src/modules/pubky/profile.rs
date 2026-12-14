@@ -267,6 +267,12 @@ async fn publish_profile_with(
     // them, so neither the layout nor the stored revision moves under the
     // write. The revision is re-checked, so the merge used exactly the stored
     // bytes.
+    //
+    // Limit: the locks hold off writers that check them, not an unlocked
+    // upload the homeserver accepted before the lock was taken. pubky-homeserver
+    // 0.16.2 lets such an upload land after the re-check, and takes no ETag
+    // condition on a write, so this client cannot see it; the next edit's
+    // revision check does.
     let expected = expected_revision;
     let session_ref = &session;
     with_write_lock(&session, PUBKY_PROFILE_PATH, |v0_lock| async move {
@@ -309,7 +315,9 @@ async fn publish_profile_with(
 /// Delete the signed-in identity's Pubky app profile at the revision it was read at.
 ///
 /// The delete holds the locks of both profile paths, pubky.app (v0) first. An
-/// absent profile is already deleted. A changed profile fails with
+/// absent profile is already deleted. As for a publish, an unlocked upload the
+/// homeserver accepted before the locks can still land after the revision
+/// check. A changed profile fails with
 /// [`PubkyError::ConcurrentUpdate`] before anything is deleted. A social v1
 /// identity's pubky.app copy is deleted first. The avatar stays, since other
 /// files may share its content.
