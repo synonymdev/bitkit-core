@@ -10,6 +10,7 @@
 use swap_common::messages::SwapOffer;
 use swap_common::SwapDirection;
 
+use paykit_lib::PaymentAmount;
 use paykit_solver::{rank, Atomicity, Candidate, Group};
 
 use crate::modules::paykit_route::{self, network_label, sats, PaykitRouteMode};
@@ -168,19 +169,6 @@ pub(crate) fn cheaper_route(
     let Some(delivered_sat) = swaps.first().map(|(quote, _)| quote.delivered_sat) else {
         return service.map(|leg| PaykitRoute::Service { leg });
     };
-    let candidate = |route_id: String, spend, eta_s, atomicity, custodial, onchain_txs| Candidate {
-        route_id,
-        group: Group::Routed,
-        spend,
-        eta_s,
-        atomicity,
-        custodial,
-        new_party: false,
-        onchain_txs,
-        reusable_endpoint: true,
-        trust_labels: vec![],
-        via: vec![],
-    };
     let mut candidates = vec![];
     if let Some(leg) = &service {
         let leg_spend = (leg.debit.asset == "btc" && leg.delivered.asset == "btc")
@@ -188,25 +176,19 @@ pub(crate) fn cheaper_route(
             .flatten()
             .into_iter()
             .collect();
-        candidates.push(candidate(
+        candidates.push(leg_candidate(
             "service".into(),
+            leg,
             leg_spend,
             paykit_route::leg_eta_s(&leg.endpoint, network),
-            paykit_route::atomicity(&leg.atomicity)?,
-            true,
-            1,
-        ));
+        )?);
     }
     for (i, (quote, eta_s)) in swaps.iter().enumerate() {
-        // Zero-padded, so equal quotes keep the order they were asked in. The provider's lockup
-        // and the wallet's claim are its on-chain transactions.
-        candidates.push(candidate(
+        // Zero-padded, so equal quotes keep the order they were asked in.
+        candidates.push(swap_candidate(
             format!("swap-{i:010}"),
             vec![sats(quote.debit_sat)?],
             Some(*eta_s),
-            Atomicity::Hash,
-            false,
-            2,
         ));
     }
     let first = rank(
@@ -225,6 +207,91 @@ pub(crate) fn cheaper_route(
         },
         None => PaykitRoute::Service { leg: service? },
     })
+}
+
+/// Whether `service`, the leg in hand, ends `most_private`'s search before any swap provider is
+/// asked (solver-modes Section 4.3 item 2): the solver ranks it no worse than a swap on the
+/// privacy facts and then atomicity, the keys before cost, so a quote request would only tell
+/// one more provider about the payment. Every swap has the same facts, known before it is quoted.
+/// Never in the other modes, where a swap may still cost less or settle sooner.
+pub(crate) fn ends_swap_discovery(
+    service: Option<&ServiceRouteLeg>,
+    mode: Option<PaykitRouteMode>,
+    delivered_sat: u64,
+) -> bool {
+    if mode != Some(PaykitRouteMode::MostPrivate) {
+        return false;
+    }
+    let Some(leg) = service else {
+        return false;
+    };
+    // Equal spends and times leave the keys before cost to decide, and the leg's route ID sorts
+    // first, so it ranks first when it ties a swap on them.
+    let first = (|| {
+        let spend = vec![sats(delivered_sat)?];
+        let candidates = vec![
+            leg_candidate("0-service".into(), leg, spend.clone(), None)?,
+            swap_candidate("1-swap".into(), spend, None),
+        ];
+        rank(
+            paykit_route::mode(mode),
+            &sats(delivered_sat)?,
+            &[],
+            &paykit_route::policy(),
+            candidates,
+        )
+        .ok()?
+        .into_iter()
+        .next()
+    })();
+    first.is_some_and(|c| c.route_id == "0-service")
+}
+
+/// The solver's candidate for a service leg, or `None` when Gate 3 refuses its atomicity. A leg
+/// is custodial unless its atomicity says otherwise, and publishes one transaction at most.
+fn leg_candidate(
+    route_id: String,
+    leg: &ServiceRouteLeg,
+    spend: Vec<PaymentAmount>,
+    eta_s: Option<u64>,
+) -> Option<Candidate> {
+    Some(routed_candidate(
+        route_id,
+        spend,
+        eta_s,
+        paykit_route::atomicity(&leg.atomicity)?,
+        true,
+        1,
+    ))
+}
+
+/// The solver's candidate for a Pubky Swaps quote: hash-locked, and the provider's lockup and the
+/// wallet's claim are its on-chain transactions.
+fn swap_candidate(route_id: String, spend: Vec<PaymentAmount>, eta_s: Option<u64>) -> Candidate {
+    routed_candidate(route_id, spend, eta_s, Atomicity::Hash, false, 2)
+}
+
+fn routed_candidate(
+    route_id: String,
+    spend: Vec<PaymentAmount>,
+    eta_s: Option<u64>,
+    atomicity: Atomicity,
+    custodial: bool,
+    onchain_txs: u32,
+) -> Candidate {
+    Candidate {
+        route_id,
+        group: Group::Routed,
+        spend,
+        eta_s,
+        atomicity,
+        custodial,
+        new_party: false,
+        onchain_txs,
+        reusable_endpoint: true,
+        trust_labels: vec![],
+        via: vec![],
+    }
 }
 
 #[cfg(test)]
@@ -508,6 +575,29 @@ mod tests {
             ));
             assert!(cheaper_route(Some(service), vec![], None, REGTEST).is_none());
         }
+    }
+
+    #[test]
+    fn most_private_asks_no_provider_when_the_leg_is_as_private() {
+        let private = Some(PaykitRouteMode::MostPrivate);
+        let ends = |atomicity: &str, mode| {
+            let mut service = leg("spark", "btc-regtest-p2wpkh", 20_000, 20_500, 0);
+            service.atomicity = atomicity.into();
+            ends_swap_discovery(Some(&service), mode, 20_000)
+        };
+        // A hash- or point-locked leg is no more custodial than a swap and publishes one
+        // transaction to its two.
+        assert!(ends("hash", private));
+        assert!(ends("point", private));
+        // A custodial leg, or one Gate 3 refuses, leaves a swap to ask for.
+        for atomicity in ["trusted", "escrow", "fiat_attested", "custom"] {
+            assert!(!ends(atomicity, private), "{atomicity}");
+        }
+        // Only `MostPrivate` stops: elsewhere a swap may cost less or settle sooner.
+        for mode in [None, Some(PaykitRouteMode::Fastest)] {
+            assert!(!ends("hash", mode));
+        }
+        assert!(!ends_swap_discovery(None, private, 20_000));
     }
 
     #[test]
