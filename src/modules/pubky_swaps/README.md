@@ -28,7 +28,9 @@ The direct-pay check and the service legs live in the `paykit_route` module
 balance reaches the contact, it asks the providers for swap quotes and ranks them with the live
 service legs for the request's mode: `Cheapest` (the default) takes whichever costs less in fees,
 `Fastest` a quicker route that costs at most 1% more, and `MostPrivate` stops at the first usable
-swap quote. In `Cheapest`, a swap wins a tie with a trusted leg, since a hash lock needs no one's
+swap quote. `MostPrivate` asks no provider at all when a live leg is no more custodial than a swap
+and publishes fewer transactions (a hash- or point-locked leg), since a quote request tells the
+provider about the payment and no swap could win. In `Cheapest`, a swap wins a tie with a trusted leg, since a hash lock needs no one's
 trust.
 
 ## Signed terms
