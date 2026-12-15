@@ -261,7 +261,9 @@ pub async fn route_paykit_payment(
     let onchain = (request.amount.asset == "btc")
         .then(|| paykit_route::onchain_endpoint(&request.contact_endpoints, network).cloned())
         .flatten();
-    let discovers = onchain.is_some() && !request.providers.is_empty();
+    let discovers = onchain.is_some()
+        && !request.providers.is_empty()
+        && !router::ends_swap_discovery(service.as_ref(), request.mode, request.amount.atomic);
     let mut swap_error = None;
     let swaps = match &onchain {
         Some(onchain) if discovers => {
