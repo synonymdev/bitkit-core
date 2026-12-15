@@ -1046,6 +1046,8 @@ dependencies = [
  "miniscript 12.3.7",
  "once_cell",
  "openssl",
+ "paykit-lib",
+ "paykit-solver",
  "percent-encoding",
  "proptest",
  "prost",
@@ -5019,6 +5021,28 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57c0d7b74b563b49d38dae00a0c37d4d6de9b432382b2892f0574ddcae73fd0a"
 
 [[package]]
+name = "paykit-lib"
+version = "0.2.0-rc1"
+source = "git+https://github.com/pubky/paykit-rs?rev=197d92b8448cfb531a652dd16e60da258cb3c82d#197d92b8448cfb531a652dd16e60da258cb3c82d"
+dependencies = [
+ "pubky-dispatch-core",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.18",
+]
+
+[[package]]
+name = "paykit-solver"
+version = "0.2.0-rc1"
+source = "git+https://github.com/pubky/paykit-rs?rev=197d92b8448cfb531a652dd16e60da258cb3c82d#197d92b8448cfb531a652dd16e60da258cb3c82d"
+dependencies = [
+ "bitcoin 0.32.8",
+ "lightning-invoice",
+ "paykit-lib",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "pbkdf2"
 version = "0.12.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5709,6 +5733,25 @@ dependencies = [
  "subtle",
  "thiserror 2.0.18",
  "url",
+ "zeroize",
+]
+
+[[package]]
+name = "pubky-dispatch-core"
+version = "0.1.0"
+source = "git+https://github.com/pubky/pubky-dispatch?rev=3770317a11d38cb4aa0a84c6320b826704af5195#3770317a11d38cb4aa0a84c6320b826704af5195"
+dependencies = [
+ "base64 0.22.1",
+ "blake3",
+ "chacha20poly1305 0.10.1",
+ "chrono",
+ "curve25519-dalek 5.0.0",
+ "ed25519-dalek 3.0.0",
+ "hpke",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.18",
  "zeroize",
 ]
 
