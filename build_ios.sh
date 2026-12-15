@@ -71,15 +71,17 @@ rm -rf "bindings/ios/ios-arm64-sim"
 
 # Create temporary directories for each architecture
 echo "Creating architecture-specific directories..."
-mkdir -p "bindings/ios/ios-arm64/Headers"
-mkdir -p "bindings/ios/ios-arm64-sim/Headers"
+# Headers go in their own folder: Xcode copies every xcframework's Headers into one include
+# directory, so a top-level module.modulemap collides with another Rust library's (Paykit).
+mkdir -p "bindings/ios/ios-arm64/Headers/bitkitcoreFFI"
+mkdir -p "bindings/ios/ios-arm64-sim/Headers/bitkitcoreFFI"
 
 # Copy headers to architecture-specific directories
 echo "Copying headers to architecture directories..."
-cp bindings/ios/bitkitcoreFFI.h "bindings/ios/ios-arm64/Headers/"
-cp bindings/ios/module.modulemap "bindings/ios/ios-arm64/Headers/"
-cp bindings/ios/bitkitcoreFFI.h "bindings/ios/ios-arm64-sim/Headers/"
-cp bindings/ios/module.modulemap "bindings/ios/ios-arm64-sim/Headers/"
+cp bindings/ios/bitkitcoreFFI.h "bindings/ios/ios-arm64/Headers/bitkitcoreFFI/"
+cp bindings/ios/module.modulemap "bindings/ios/ios-arm64/Headers/bitkitcoreFFI/"
+cp bindings/ios/bitkitcoreFFI.h "bindings/ios/ios-arm64-sim/Headers/bitkitcoreFFI/"
+cp bindings/ios/module.modulemap "bindings/ios/ios-arm64-sim/Headers/bitkitcoreFFI/"
 
 # Create XCFramework
 echo "Creating XCFramework..."
