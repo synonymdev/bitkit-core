@@ -114,19 +114,11 @@ fn fastest_first(
         .iter()
         .enumerate()
         .map(|(i, e)| {
-            Some(Candidate {
-                route_id: format!("{i:010}"),
-                group: Group::Routed,
-                spend: vec![sats(lock_sat.saturating_add(indicative_fee(e, lock_sat)))?],
-                eta_s: eta_s(e),
-                atomicity: Atomicity::Hash,
-                custodial: false,
-                new_party: false,
-                onchain_txs: 2,
-                reusable_endpoint: true,
-                trust_labels: vec![],
-                via: vec![],
-            })
+            Some(swap_candidate(
+                format!("{i:010}"),
+                vec![sats(lock_sat.saturating_add(indicative_fee(e, lock_sat)))?],
+                eta_s(e),
+            ))
         })
         .collect();
     let order: Option<Vec<usize>> = candidates
