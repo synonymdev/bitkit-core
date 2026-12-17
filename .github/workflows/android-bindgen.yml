@@ -60,7 +60,7 @@ jobs:
   android-bindgen:
     name: Android Bindgen
     runs-on: ubuntu-latest
-    # The size-optimized Android build (fat LTO, one codegen unit) takes about twice as long.
+    # The size-optimized Android build (fat LTO, one codegen unit) takes about 1.5 times as long.
     timeout-minutes: 150
 
     steps:
