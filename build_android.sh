@@ -309,7 +309,8 @@ rustup target add \
     i686-linux-android \
     x86_64-linux-android
 
-# Build for all Android architectures
+# Build for all Android architectures. Only the cdylib is built: Cargo runs no LTO for a
+# library that is also an rlib, and the size profile relies on LTO.
 echo "Building for Android architectures..."
 cargo ndk \
     -o "$JNILIBS_DIR" \
@@ -319,7 +320,7 @@ cargo ndk \
     -t arm64-v8a \
     -t x86 \
     -t x86_64 \
-    build --release
+    rustc --profile release-smaller --lib --crate-type cdylib
 
 validate_android_symbols
 create_native_debug_symbols_archive
