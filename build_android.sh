@@ -319,7 +319,7 @@ cargo ndk \
     -t arm64-v8a \
     -t x86 \
     -t x86_64 \
-    build --release
+    build --profile release-smaller
 
 validate_android_symbols
 create_native_debug_symbols_archive

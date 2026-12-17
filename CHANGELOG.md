@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Android: the native library is built for size (opt-level `z`, LTO, one codegen unit), so its arm64 library shrinks from 46.9 MB to 33.8 MB and its armeabi-v7a library from 32.3 MB to 23.0 MB.
 - The iOS package links in one app with Paykit v0.2: its headers sit in their own `bitkitcoreFFI` folder, and BLAKE3 is built as pure Rust, so the two libraries no longer clash over `module.modulemap` or BLAKE3's C symbols.
 - `pubky_swaps_route_paykit_payment` in `MostPrivate` asks no swap provider for a quote when a service leg is at least as private as a swap (hash- or point-locked), and pays through that leg.
 - `paykit_route_payment` takes `paykit-solver` from pubky/paykit-rs master: a service leg whose atomicity is `direct` or `fiat_attested` is no longer taken, and `Fastest` always asks the cheapest swap provider for a quote.

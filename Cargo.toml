@@ -110,6 +110,15 @@ serial_test = "3.2.0"
 rust_decimal = "1.30"
 proptest = "1.5"
 
+# The Android library is built with this profile (build_android.sh) for a smaller download.
+# panic must stay "unwind": UniFFI turns a Rust panic into a Kotlin error only when it unwinds.
+[profile.release-smaller]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "unwind"
+
 [[bin]]
 name = "example"
 path = "example/main.rs"
