@@ -116,7 +116,8 @@ impl JadeTransportCallback for MockCallback {
 #[tokio::test]
 async fn writes_are_split_at_the_reported_chunk_size() {
     let callback = MockCallback::with_chunk_size(4);
-    let transport = CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string());
+    let transport =
+        CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string()).unwrap();
 
     transport
         .write_all(vec![1, 2, 3, 4, 5, 6, 7, 8, 9])
@@ -135,7 +136,8 @@ async fn a_zero_chunk_size_does_not_stall_the_write_loop() {
     // A native implementation can report 0 before the MTU is negotiated.
     // Without clamping, chunks(0) panics and the loop never advances.
     let callback = MockCallback::with_chunk_size(0);
-    let transport = CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string());
+    let transport =
+        CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string()).unwrap();
 
     transport.write_all(vec![1, 2, 3]).await.unwrap();
 
@@ -150,7 +152,8 @@ async fn a_zero_chunk_size_does_not_stall_the_write_loop() {
 #[tokio::test]
 async fn an_oversized_chunk_size_is_capped_to_the_bluetooth_limit() {
     let callback = MockCallback::with_chunk_size(100_000);
-    let transport = CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string());
+    let transport =
+        CallbackTransport::new(Arc::clone(&callback) as Arc<_>, "path".to_string()).unwrap();
 
     let payload = vec![7u8; MAX_CHUNK_BYTES as usize + 10];
     transport.write_all(payload).await.unwrap();
@@ -167,7 +170,7 @@ async fn a_typed_transport_error_survives_the_bridge() {
     // back out, because its upstream crate offers no typed channel. This one
     // carries the code the whole way, so the mapping is exact.
     let callback = MockCallback::failing();
-    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string());
+    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap();
 
     let error = transport.write_all(vec![1]).await.unwrap_err();
     assert_eq!(error, JadeError::DeviceDisconnected);
@@ -178,7 +181,7 @@ async fn an_empty_read_is_not_an_error() {
     // Success with no data means "nothing yet", which is the normal state while
     // the user is deciding on the device.
     let callback = MockCallback::with_chunk_size(64);
-    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string());
+    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap();
 
     let data = transport
         .read_some(Duration::from_millis(10))
@@ -253,10 +256,8 @@ async fn bytes_arriving_after_close_are_discarded() {
         started: Mutex::new(Some(started_tx)),
         release: Mutex::new(Some(release_rx)),
     });
-    let transport = Arc::new(CallbackTransport::new(
-        callback as Arc<_>,
-        "path".to_string(),
-    ));
+    let transport =
+        Arc::new(CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap());
 
     let reader = tokio::spawn({
         let transport = Arc::clone(&transport);
@@ -271,5 +272,141 @@ async fn bytes_arriving_after_close_are_discarded() {
     release_tx.send(()).unwrap();
 
     let error = reader.await.unwrap().unwrap_err();
+    assert_eq!(error, JadeError::DeviceDisconnected);
+}
+
+/// A callback whose chosen methods panic, which is what UniFFI's generated code
+/// does when the Kotlin or Swift implementation throws.
+#[derive(Default)]
+struct ThrowingCallback {
+    chunk_size_throws: bool,
+    write_throws: bool,
+    read_throws: bool,
+    close_throws: bool,
+}
+
+impl JadeTransportCallback for ThrowingCallback {
+    fn scan_devices(&self, _timeout_ms: u32) -> Vec<JadeNativeDevice> {
+        Vec::new()
+    }
+
+    fn open_device(&self, _path: String) -> JadeTransportResult {
+        JadeTransportResult {
+            success: true,
+            error: String::new(),
+            error_code: None,
+        }
+    }
+
+    fn close_device(&self, _path: String) -> JadeTransportResult {
+        if self.close_throws {
+            panic!("close_device threw");
+        }
+        JadeTransportResult {
+            success: true,
+            error: String::new(),
+            error_code: None,
+        }
+    }
+
+    fn write_chunk(&self, _path: String, _data: Vec<u8>) -> JadeTransportResult {
+        if self.write_throws {
+            panic!("write_chunk threw");
+        }
+        JadeTransportResult {
+            success: true,
+            error: String::new(),
+            error_code: None,
+        }
+    }
+
+    fn read_chunk(&self, _path: String, _timeout_ms: u32) -> JadeTransportReadResult {
+        if self.read_throws {
+            panic!("read_chunk threw");
+        }
+        JadeTransportReadResult {
+            success: true,
+            data: Vec::new(),
+            error: String::new(),
+            error_code: None,
+        }
+    }
+
+    fn get_chunk_size(&self, _path: String) -> u32 {
+        if self.chunk_size_throws {
+            panic!("get_chunk_size threw");
+        }
+        64
+    }
+}
+
+fn io_error(error_details: &str) -> JadeError {
+    JadeError::IoError {
+        error_details: error_details.to_string(),
+    }
+}
+
+#[test]
+fn a_throwing_chunk_size_callback_fails_the_transport_instead_of_guessing() {
+    let callback = Arc::new(ThrowingCallback {
+        chunk_size_throws: true,
+        ..Default::default()
+    });
+
+    let error = CallbackTransport::new(callback as Arc<_>, "path".to_string())
+        .err()
+        .expect("no transport without a chunk size");
+    assert_eq!(
+        error,
+        io_error("get_chunk_size callback panicked: get_chunk_size threw")
+    );
+}
+
+#[tokio::test]
+async fn a_throwing_write_callback_is_a_typed_error() {
+    let callback = Arc::new(ThrowingCallback {
+        write_throws: true,
+        ..Default::default()
+    });
+    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap();
+
+    let error = transport.write_all(vec![1, 2, 3]).await.unwrap_err();
+    assert_eq!(
+        error,
+        io_error("Jade write task panicked: write_chunk threw")
+    );
+}
+
+#[tokio::test]
+async fn a_throwing_read_callback_is_a_typed_error() {
+    let callback = Arc::new(ThrowingCallback {
+        read_throws: true,
+        ..Default::default()
+    });
+    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap();
+
+    let error = transport
+        .read_some(Duration::from_millis(10))
+        .await
+        .unwrap_err();
+    assert_eq!(error, io_error("Jade read task panicked: read_chunk threw"));
+}
+
+#[tokio::test]
+async fn a_throwing_close_callback_is_a_typed_error_and_still_closes_the_transport() {
+    let callback = Arc::new(ThrowingCallback {
+        close_throws: true,
+        ..Default::default()
+    });
+    let transport = CallbackTransport::new(callback as Arc<_>, "path".to_string()).unwrap();
+
+    let error = transport.close().await.unwrap_err();
+    assert_eq!(
+        error,
+        io_error("Jade close task panicked: close_device threw")
+    );
+
+    // The path is released on the Rust side: no further native I/O for it.
+    let error = transport.write_all(vec![1]).await.unwrap_err();
     assert_eq!(error, JadeError::DeviceDisconnected);
 }

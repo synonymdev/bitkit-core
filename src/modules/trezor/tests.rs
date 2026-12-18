@@ -938,4 +938,459 @@ mod tests {
         let _ = adapter.on_passphrase_request(true);
         assert_eq!(*mock.last_passphrase_on_device.lock().unwrap(), Some(true));
     }
+
+    // ========================================================================
+    // Panicking (throwing) native callbacks
+    // ========================================================================
+    //
+    // When a Kotlin or Swift callback throws, UniFFI's generated code panics on
+    // the calling thread. The fakes below panic the same way. Every adapter
+    // method and direct call has to turn that into the failure value of the
+    // one call, never into an answer the device would accept.
+
+    use crate::modules::trezor::implementation::{
+        clear_native_credential, close_native_device, enumerate_native_devices, CallbackAdapter,
+    };
+    use crate::modules::trezor::test_transport::{Exchange, TestTransport};
+    use crate::modules::trezor::{
+        NativeDeviceInfo, TrezorCallMessageResult, TrezorGetAddressParams, TrezorTransportCallback,
+        TrezorTransportReadResult, TrezorTransportWriteResult,
+    };
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use trezor_connect_rs::protos::{common, MessageType};
+    use trezor_connect_rs::{CallbackTransport, Transport, TransportCallback};
+
+    /// A native transport that works until told to throw.
+    #[derive(Default)]
+    struct FakeTransportCallback {
+        /// Every method panics.
+        throws: AtomicBool,
+        /// Only `get_chunk_size` panics.
+        chunk_size_throws: AtomicBool,
+        chunk_reads: AtomicUsize,
+        chunk_writes: AtomicUsize,
+    }
+
+    impl FakeTransportCallback {
+        fn working() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        fn throwing() -> Arc<Self> {
+            let callback = Self::default();
+            callback.throws.store(true, Ordering::SeqCst);
+            Arc::new(callback)
+        }
+
+        fn throwing_chunk_size() -> Arc<Self> {
+            let callback = Self::default();
+            callback.chunk_size_throws.store(true, Ordering::SeqCst);
+            Arc::new(callback)
+        }
+
+        fn maybe_throw(&self, method: &str) {
+            if self.throws.load(Ordering::SeqCst) {
+                panic!("{method} threw");
+            }
+        }
+
+        fn ok() -> TrezorTransportWriteResult {
+            TrezorTransportWriteResult {
+                success: true,
+                error: String::new(),
+                error_code: None,
+            }
+        }
+    }
+
+    impl TrezorTransportCallback for FakeTransportCallback {
+        fn enumerate_devices(&self) -> Vec<NativeDeviceInfo> {
+            self.maybe_throw("enumerate_devices");
+            vec![NativeDeviceInfo {
+                path: "usb:fake".to_string(),
+                transport_type: "usb".to_string(),
+                name: None,
+                vendor_id: None,
+                product_id: None,
+            }]
+        }
+
+        fn open_device(&self, _path: String) -> TrezorTransportWriteResult {
+            self.maybe_throw("open_device");
+            Self::ok()
+        }
+
+        fn close_device(&self, _path: String) -> TrezorTransportWriteResult {
+            self.maybe_throw("close_device");
+            Self::ok()
+        }
+
+        fn read_chunk(&self, _path: String) -> TrezorTransportReadResult {
+            self.maybe_throw("read_chunk");
+            self.chunk_reads.fetch_add(1, Ordering::SeqCst);
+            TrezorTransportReadResult {
+                success: true,
+                data: vec![1, 2, 3],
+                error: String::new(),
+                error_code: None,
+            }
+        }
+
+        fn write_chunk(&self, _path: String, _data: Vec<u8>) -> TrezorTransportWriteResult {
+            self.maybe_throw("write_chunk");
+            self.chunk_writes.fetch_add(1, Ordering::SeqCst);
+            Self::ok()
+        }
+
+        fn get_chunk_size(&self, _path: String) -> u32 {
+            self.maybe_throw("get_chunk_size");
+            if self.chunk_size_throws.load(Ordering::SeqCst) {
+                panic!("get_chunk_size threw");
+            }
+            244
+        }
+
+        fn call_message(
+            &self,
+            _path: String,
+            _message_type: u16,
+            _data: Vec<u8>,
+        ) -> Option<TrezorCallMessageResult> {
+            self.maybe_throw("call_message");
+            None
+        }
+
+        fn get_pairing_code(&self) -> String {
+            self.maybe_throw("get_pairing_code");
+            "123456".to_string()
+        }
+
+        fn save_thp_credential(&self, _device_id: String, _credential_json: String) -> bool {
+            self.maybe_throw("save_thp_credential");
+            true
+        }
+
+        fn load_thp_credential(&self, _device_id: String) -> Option<String> {
+            self.maybe_throw("load_thp_credential");
+            Some("{}".to_string())
+        }
+
+        fn log_debug(&self, _tag: String, _message: String) {
+            self.maybe_throw("log_debug");
+        }
+    }
+
+    #[test]
+    fn test_transport_adapter_passes_working_callback_values_through() {
+        let adapter = CallbackAdapter::new(FakeTransportCallback::working());
+
+        assert_eq!(adapter.enumerate_devices().len(), 1);
+        assert!(adapter.open_device("usb:fake").success);
+        assert!(adapter.close_device("usb:fake").success);
+        assert_eq!(adapter.get_chunk_size("usb:fake"), 244);
+        assert!(adapter.write_chunk("usb:fake", &[1]).success);
+        let read = adapter.read_chunk("usb:fake");
+        assert!(read.success);
+        assert_eq!(read.data, vec![1, 2, 3]);
+        assert!(adapter.call_message("usb:fake", 1, &[]).is_none());
+        assert_eq!(adapter.get_pairing_code(), "123456");
+        assert!(adapter.save_thp_credential("usb:fake", "{}"));
+        assert_eq!(
+            adapter.load_thp_credential("usb:fake"),
+            Some("{}".to_string())
+        );
+        adapter.log_debug("TAG", "message");
+    }
+
+    #[test]
+    fn test_transport_adapter_device_calls_fail_when_the_callback_throws() {
+        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+
+        assert!(adapter.enumerate_devices().is_empty());
+
+        let open = adapter.open_device("usb:fake");
+        assert!(!open.success);
+        assert_eq!(
+            open.error,
+            "Trezor open_device callback panicked: open_device threw"
+        );
+
+        let close = adapter.close_device("usb:fake");
+        assert!(!close.success);
+        assert_eq!(
+            close.error,
+            "Trezor close_device callback panicked: close_device threw"
+        );
+    }
+
+    #[test]
+    fn test_transport_adapter_chunk_io_fails_when_the_callback_throws() {
+        let callback = FakeTransportCallback::working();
+        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+        // A known chunk size, so only the read and the write themselves throw.
+        assert_eq!(adapter.get_chunk_size("usb:fake"), 244);
+        callback.throws.store(true, Ordering::SeqCst);
+
+        let read = adapter.read_chunk("usb:fake");
+        assert!(!read.success);
+        assert!(read.data.is_empty());
+        assert_eq!(
+            read.error,
+            "Trezor read_chunk callback panicked: read_chunk threw"
+        );
+
+        let write = adapter.write_chunk("usb:fake", &[1, 2, 3]);
+        assert!(!write.success);
+        assert_eq!(
+            write.error,
+            "Trezor write_chunk callback panicked: write_chunk threw"
+        );
+    }
+
+    #[test]
+    fn test_transport_adapter_refuses_chunk_io_while_the_chunk_size_is_unknown() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+
+        // The library needs a number; it gets the smallest supported size.
+        assert_eq!(adapter.get_chunk_size("usb:fake"), 64);
+
+        // Nothing reaches the device framed with that guess.
+        let write = adapter.write_chunk("usb:fake", &[1, 2, 3]);
+        assert!(!write.success);
+        assert!(
+            write.error.contains("get_chunk_size callback failed"),
+            "{}",
+            write.error
+        );
+        let read = adapter.read_chunk("usb:fake");
+        assert!(!read.success);
+        assert!(read.data.is_empty());
+        assert!(
+            read.error.contains("get_chunk_size callback failed"),
+            "{}",
+            read.error
+        );
+        assert_eq!(callback.chunk_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(callback.chunk_reads.load(Ordering::SeqCst), 0);
+
+        // A later good answer lifts the refusal.
+        callback.chunk_size_throws.store(false, Ordering::SeqCst);
+        assert_eq!(adapter.get_chunk_size("usb:fake"), 244);
+        assert!(adapter.write_chunk("usb:fake", &[1, 2, 3]).success);
+        assert!(adapter.read_chunk("usb:fake").success);
+        assert_eq!(callback.chunk_writes.load(Ordering::SeqCst), 1);
+        assert_eq!(callback.chunk_reads.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn test_transport_adapter_call_message_fails_instead_of_falling_back() {
+        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+
+        // `None` would mean "not supported" and send the library down the
+        // Protocol V1 chunk path.
+        let result = adapter
+            .call_message("ble:fake", 29, &[1])
+            .expect("a failed call, not an unsupported one");
+        assert!(!result.success);
+        assert!(result.data.is_empty());
+        assert_eq!(
+            result.error,
+            "Trezor call_message callback panicked: call_message threw"
+        );
+    }
+
+    #[test]
+    fn test_transport_adapter_pairing_and_credentials_fail_closed_when_the_callback_throws() {
+        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+
+        // Empty is what the library reads as "pairing cancelled by user".
+        assert_eq!(adapter.get_pairing_code(), "");
+        assert!(!adapter.save_thp_credential("ble:fake", "{}"));
+        assert_eq!(adapter.load_thp_credential("ble:fake"), None);
+        // Returns instead of unwinding.
+        adapter.log_debug("TAG", "message");
+    }
+
+    #[tokio::test]
+    async fn test_callback_transport_reports_a_throwing_open_as_a_transport_error() {
+        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(
+            FakeTransportCallback::throwing(),
+        )));
+        transport.init().await.unwrap();
+
+        let error = transport.acquire("usb:fake", None).await.unwrap_err();
+        match TrezorError::from(error) {
+            TrezorError::TransportError { error_details } => assert!(
+                error_details.contains("open_device callback panicked: open_device threw"),
+                "{error_details}"
+            ),
+            other => panic!("expected TransportError, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_callback_transport_writes_nothing_when_the_chunk_size_callback_throws() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(Arc::clone(
+            &callback,
+        )
+            as Arc<_>)));
+        transport.init().await.unwrap();
+
+        // THP detection fails on the refused write and the library falls back
+        // to Protocol V1, so a session is still handed out.
+        let session = transport.acquire("usb:fake", None).await.unwrap();
+
+        let error = transport
+            .call(&session, MessageType::GetAddress as u16, &[1, 2, 3])
+            .await
+            .unwrap_err();
+        match TrezorError::from(error) {
+            TrezorError::TransportError { error_details } => assert!(
+                error_details.contains("get_chunk_size callback failed"),
+                "{error_details}"
+            ),
+            other => panic!("expected TransportError, got {other:?}"),
+        }
+        assert_eq!(callback.chunk_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(callback.chunk_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn test_scan_enumeration_reports_a_throwing_callback_as_a_transport_error() {
+        let working = FakeTransportCallback::working();
+        assert_eq!(enumerate_native_devices(working.as_ref()).unwrap().len(), 1);
+
+        let throwing = FakeTransportCallback::throwing();
+        match enumerate_native_devices(throwing.as_ref()) {
+            Err(TrezorError::TransportError { error_details }) => assert_eq!(
+                error_details,
+                "Trezor enumerate_devices callback panicked: enumerate_devices threw"
+            ),
+            other => panic!("expected TransportError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_disconnect_close_reports_a_throwing_callback_as_a_connection_error() {
+        let working = FakeTransportCallback::working();
+        close_native_device(working.as_ref(), "usb:fake".to_string()).unwrap();
+
+        let throwing = FakeTransportCallback::throwing();
+        match close_native_device(throwing.as_ref(), "usb:fake".to_string()) {
+            Err(TrezorError::ConnectionError { error_details }) => assert_eq!(
+                error_details,
+                "Trezor close_device callback panicked: close_device threw"
+            ),
+            other => panic!("expected ConnectionError, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_clear_credentials_reports_a_throwing_callback_as_an_io_error() {
+        let working = FakeTransportCallback::working();
+        clear_native_credential(working.as_ref(), "ble:fake").unwrap();
+
+        let throwing = FakeTransportCallback::throwing();
+        match clear_native_credential(throwing.as_ref(), "ble:fake") {
+            Err(TrezorError::IoError { error_details }) => assert_eq!(
+                error_details,
+                "Trezor save_thp_credential callback panicked: save_thp_credential threw"
+            ),
+            other => panic!("expected IoError, got {other:?}"),
+        }
+    }
+
+    /// A UI callback whose every method throws.
+    struct ThrowingUiCallback;
+
+    impl crate::TrezorUiCallback for ThrowingUiCallback {
+        fn on_pin_request(&self) -> String {
+            panic!("on_pin_request threw");
+        }
+
+        fn on_passphrase_request(&self, _on_device: bool) -> PassphraseResponse {
+            panic!("on_passphrase_request threw");
+        }
+    }
+
+    fn throwing_ui_adapter() -> Arc<UiCallbackAdapter> {
+        Arc::new(UiCallbackAdapter {
+            callback: Arc::new(ThrowingUiCallback),
+        })
+    }
+
+    #[test]
+    fn test_pin_adapter_throwing_callback_is_cancel() {
+        assert_eq!(throwing_ui_adapter().on_pin_request(), None);
+    }
+
+    #[test]
+    fn test_passphrase_adapter_throwing_callback_is_cancel_not_standard() {
+        // `Standard` would open the standard wallet in place of the one the
+        // user meant to unlock.
+        for on_device in [false, true] {
+            assert_eq!(
+                throwing_ui_adapter().on_passphrase_request(on_device),
+                trezor_connect_rs::PassphraseResponse::Cancel
+            );
+        }
+    }
+
+    fn get_address_params() -> TrezorGetAddressParams {
+        TrezorGetAddressParams {
+            path: "m/84'/0'/0'/0/0".to_string(),
+            coin: None,
+            show_on_trezor: false,
+            script_type: None,
+            cross_chain: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_throwing_pin_callback_cancels_without_answering_the_device() {
+        let (manager, transport) = TestTransport::manager_with_ui(
+            vec![Exchange::new(
+                MessageType::GetAddress,
+                MessageType::PinMatrixRequest,
+                common::PinMatrixRequest { r#type: None },
+            )],
+            Some(throwing_ui_adapter()),
+        );
+
+        let error = manager.get_address(get_address_params()).await.unwrap_err();
+
+        assert!(matches!(error, TrezorError::PinCancelled), "{error:?}");
+        // Only the request went out: no PinMatrixAck with a made-up PIN.
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, MessageType::GetAddress as u16);
+        transport.assert_finished();
+    }
+
+    #[tokio::test]
+    async fn test_throwing_passphrase_callback_cancels_without_answering_the_device() {
+        let (manager, transport) = TestTransport::manager_with_ui(
+            vec![Exchange::new(
+                MessageType::GetAddress,
+                MessageType::PassphraseRequest,
+                common::PassphraseRequest { on_device: None },
+            )],
+            Some(throwing_ui_adapter()),
+        );
+
+        let error = manager.get_address(get_address_params()).await.unwrap_err();
+
+        assert!(
+            matches!(error, TrezorError::PassphraseCancelled),
+            "{error:?}"
+        );
+        // Only the request went out: no PassphraseAck, so no empty passphrase
+        // that would open the standard wallet.
+        let calls = transport.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, MessageType::GetAddress as u16);
+        transport.assert_finished();
+    }
 }

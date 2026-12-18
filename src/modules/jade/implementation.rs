@@ -19,8 +19,9 @@ use bitcoin::psbt::Psbt;
 use jade_client_rs::{CancelHandle, Jade, JadeTransport};
 use tokio::sync::{watch, Mutex, RwLock};
 
-use super::callbacks::{transport_callback, CallbackTransport};
+use super::callbacks::{callback_failure, transport_callback, CallbackTransport};
 use super::types::*;
+use crate::ffi_guard::run_blocking;
 use crate::onchain::AccountType;
 
 /// A device seen by the last scan.
@@ -91,11 +92,12 @@ impl JadeManager {
         let callback = transport_callback();
 
         if let Some(callback) = callback {
-            let found = tokio::task::spawn_blocking(move || callback.scan_devices(timeout_ms))
-                .await
-                .map_err(|error| JadeError::IoError {
-                    error_details: format!("scan task failed: {error}"),
-                })?;
+            let found = run_blocking(
+                "Jade scan",
+                move || Ok(callback.scan_devices(timeout_ms)),
+                callback_failure,
+            )
+            .await?;
             discovered.extend(found.into_iter().map(|device| JadeDeviceInfo {
                 path: device.path,
                 transport: device.transport,
@@ -220,17 +222,38 @@ impl JadeManager {
         let callback = transport_callback().ok_or(JadeError::NotInitialized)?;
         let open_path = path.to_string();
         let opener = Arc::clone(&callback);
-        let result = tokio::task::spawn_blocking(move || opener.open_device(open_path))
-            .await
-            .map_err(|error| JadeError::IoError {
-                error_details: format!("open task failed: {error}"),
-            })?;
+        let result = run_blocking(
+            "Jade open",
+            move || Ok(opener.open_device(open_path)),
+            callback_failure,
+        )
+        .await?;
         if !result.success {
             return Err(JadeError::ConnectionError {
                 error_details: result.error,
             });
         }
-        Ok(Arc::new(CallbackTransport::new(callback, path.to_string())))
+        match CallbackTransport::new(Arc::clone(&callback), path.to_string()) {
+            Ok(transport) => Ok(Arc::new(transport)),
+            Err(error) => {
+                // The native device is open and no transport owns it. Release
+                // it, or the next connect finds the path still held.
+                let close_path = path.to_string();
+                let closed = run_blocking(
+                    "Jade close",
+                    move || {
+                        callback.close_device(close_path);
+                        Ok(())
+                    },
+                    callback_failure,
+                )
+                .await;
+                if let Err(close_error) = closed {
+                    log::debug!("[jade] error closing the device: {close_error}");
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Close the device and clear session state.
