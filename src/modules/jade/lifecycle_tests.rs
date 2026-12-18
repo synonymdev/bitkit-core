@@ -547,7 +547,8 @@ async fn cancel_reports_user_cancelled_when_it_lands_inside_a_read() {
 }
 
 /// A native transport whose chosen methods panic, which is what UniFFI's
-/// generated code does when the Kotlin or Swift implementation throws.
+/// generated code does when UniFFI reports a failure of the call, such as a
+/// Kotlin exception. These Swift protocols cannot throw.
 #[derive(Default)]
 struct ThrowingCallback {
     scan_throws: AtomicBool,

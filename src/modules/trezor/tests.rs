@@ -943,7 +943,8 @@ mod tests {
     // Panicking (throwing) native callbacks
     // ========================================================================
     //
-    // When a Kotlin or Swift callback throws, UniFFI's generated code panics on
+    // When UniFFI reports a callback failure to Rust (a Kotlin exception; the
+    // Swift protocols cannot throw), its generated code panics on
     // the calling thread. The fakes below panic the same way. Every adapter
     // method and direct call has to turn that into the failure value of the
     // one call, never into an answer the device would accept.
