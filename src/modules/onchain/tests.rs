@@ -816,10 +816,9 @@ mod tests {
 
     /// A local Electrum URL nothing listens on, so connecting fails at once.
     fn refused_electrum_url() -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        format!("tcp://{address}")
+        // Port 1 (tcpmux) is reserved and closed on test machines; a port picked
+        // from `bind(":0")` and dropped could be taken by a parallel mock server.
+        "tcp://127.0.0.1:1".to_string()
     }
 
     const GUARD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);

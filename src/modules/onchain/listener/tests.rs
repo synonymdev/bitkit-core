@@ -210,6 +210,8 @@ fn transactions_changed_event_reports_address_derivation_error() {
 #[derive(Default)]
 struct RecordingListener {
     events: StdMutex<Vec<(String, WatcherEvent)>>,
+    /// Whether the watcher id was still registered when each event arrived.
+    registered: StdMutex<Vec<bool>>,
 }
 
 impl RecordingListener {
@@ -220,6 +222,10 @@ impl RecordingListener {
 
 impl EventListener for RecordingListener {
     fn on_event(&self, watcher_id: String, event: WatcherEvent) {
+        self.registered
+            .lock()
+            .unwrap()
+            .push(registered_generation(&watcher_id).is_some());
         self.events.lock().unwrap().push((watcher_id, event));
     }
 }
@@ -324,6 +330,8 @@ fn watcher_thread_panic_after_init_tells_the_listener_and_cleans_up() {
         panic!("expected an error event, got {:?}", events[0].1);
     };
     assert_eq!(message, "Watcher thread panicked and stopped: loop blew up");
+    // Freed before the event, so the listener could restart the watcher from it.
+    assert_eq!(*listener.registered.lock().unwrap(), vec![false]);
     assert_eq!(registered_generation(watcher_id), None);
 }
 
@@ -445,10 +453,9 @@ fn watcher_registry_recovers_from_a_poisoned_lock() {
 
 /// A local Electrum URL nothing listens on, so connecting fails at once.
 fn refused_electrum_url() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    format!("tcp://{address}")
+    // Port 1 (tcpmux) is reserved and closed on test machines; a port picked
+    // from `bind(":0")` and dropped could be taken by a parallel mock server.
+    "tcp://127.0.0.1:1".to_string()
 }
 
 #[tokio::test]

@@ -153,7 +153,9 @@ impl InitReporter {
 ///
 /// A panic before startup was reported fails `start_watcher` with a
 /// `WatcherError`. A panic after it is logged and sent to the listener as
-/// `WatcherEvent::Error`, unless the watcher was already told to stop.
+/// `WatcherEvent::Error`, unless the watcher was already told to stop. The
+/// entry is removed before that event, so the listener can start the watcher
+/// again from it.
 fn run_watcher_thread(
     watcher_id: &str,
     generation: u64,
@@ -165,13 +167,14 @@ fn run_watcher_thread(
     let mut init = InitReporter::new(init_tx);
     let outcome = catch_unwind(AssertUnwindSafe(|| watch(&mut init)));
 
+    let mut last_event = None;
     if let Err(payload) = outcome {
         let panic = panic_message(payload.as_ref());
         if init.reported() {
             let message = format!("Watcher thread panicked and stopped: {panic}");
             log::error!("Watcher '{watcher_id}': {message}");
             if !*shutdown_rx.borrow() {
-                notify_listener(listener, watcher_id, WatcherEvent::Error { message });
+                last_event = Some(WatcherEvent::Error { message });
             }
         } else {
             let error_details = format!("Watcher thread panicked during startup: {panic}");
@@ -181,6 +184,9 @@ fn run_watcher_thread(
     }
 
     remove_watcher_if_generation(watcher_id, generation);
+    if let Some(event) = last_event {
+        notify_listener(listener, watcher_id, event);
+    }
 }
 
 // ============================================================================
