@@ -150,6 +150,25 @@ pub(crate) fn callback_failure(error_details: String) -> JadeError {
     JadeError::IoError { error_details }
 }
 
+/// Close the native device at `path`, returning the failure the app reports.
+pub(super) async fn close_device(
+    callback: Arc<dyn JadeTransportCallback>,
+    path: String,
+) -> Result<(), JadeError> {
+    run_blocking(
+        "Jade close",
+        move || {
+            let result = callback.close_device(path);
+            if !result.success {
+                return Err(to_error(result.error_code, result.error));
+            }
+            Ok(())
+        },
+        callback_failure,
+    )
+    .await
+}
+
 fn to_error(code: Option<JadeTransportErrorCode>, message: String) -> JadeError {
     match code {
         Some(code) => JadeError::from(code),
@@ -265,19 +284,6 @@ impl JadeTransport for CallbackTransport {
 
     async fn close(&self) -> Result<(), JadeError> {
         self.closed.store(true, Ordering::SeqCst);
-        let callback = Arc::clone(&self.callback);
-        let path = self.path.clone();
-        run_blocking(
-            "Jade close",
-            move || {
-                let result = callback.close_device(path);
-                if !result.success {
-                    return Err(to_error(result.error_code, result.error));
-                }
-                Ok(())
-            },
-            callback_failure,
-        )
-        .await
+        close_device(Arc::clone(&self.callback), self.path.clone()).await
     }
 }
