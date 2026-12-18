@@ -192,7 +192,23 @@ impl Scanner {
         if let Some((_, value)) = instructions.iter().find(|(key, _)| key == "lightning") {
             let request = value.to_lowercase();
             if request.starts_with("lnurl") {
-                return Self::decode_lnurl(&request).await;
+                let Some((_, amount)) = instructions.iter().find(|(key, _)| key == "amount") else {
+                    return Self::decode_lnurl(&request).await;
+                };
+                // The result would drop the URI amount, so a pay request takes it as its fixed amount.
+                // Other LNURLs have no amount to pay.
+                let amount_msat = parse_amount_as_millisatoshis(amount)?;
+                return match Self::decode_lnurl(&request).await? {
+                    Scanner::LnurlPay { mut data }
+                        if amount_msat > 0
+                            && (data.min_sendable..=data.max_sendable).contains(&amount_msat) =>
+                    {
+                        data.min_sendable = amount_msat;
+                        data.max_sendable = amount_msat;
+                        Ok(Scanner::LnurlPay { data })
+                    }
+                    _ => Err(DecodingError::InvalidAmount),
+                };
             }
             let invoice =
                 Bolt11Invoice::from_str(&request).map_err(|_| DecodingError::InvalidFormat)?;

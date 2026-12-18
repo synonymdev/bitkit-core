@@ -367,6 +367,76 @@ async fn lightning_instruction_with_lnurl() {
     }
 }
 
+/// Serves the same LNURL-pay response (1 to 100,000 sats) to every request, so pay requests decode offline.
+fn lnurl_pay_server() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            let body = format!(
+                r#"{{"tag":"payRequest","callback":"http://{addr}/callback","minSendable":1000,"maxSendable":100000000,"metadata":"[[\"text/plain\",\"BIP 321\"]]"}}"#
+            );
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    lnurl::lnurl::LnUrl::from_url(format!("http://{addr}/lnurlp")).to_string()
+}
+
+async fn lnurl_pay(uri: &str) -> crate::modules::scanner::LnurlPayData {
+    match decode(uri).await {
+        Ok(Scanner::LnurlPay { data }) => data,
+        other => panic!("expected LNURL-pay for {uri}, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn uri_without_address_fixes_an_lnurl_pay_amount() {
+    let lnurl = lnurl_pay_server();
+    let data = lnurl_pay(&format!("bitcoin:?lightning={lnurl}")).await;
+    assert_eq!((data.min_sendable, data.max_sendable), (1_000, 100_000_000));
+
+    for (amount, msat) in [("0.00042", 42_000_000), ("0.000420005", 42_000_500)] {
+        let uri = format!("bitcoin:?amount={amount}&lightning={lnurl}");
+        let data = lnurl_pay(&uri).await;
+        assert_eq!(
+            (data.min_sendable, data.max_sendable),
+            (msat, msat),
+            "{uri}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn uri_without_address_rejects_an_amount_its_lnurl_cannot_pay() {
+    let pay = lnurl_pay_server();
+    let k1 = "11".repeat(32);
+    let auth = lnurl::lnurl::LnUrl::from_url(format!(
+        "https://auth.example.com/login?tag=login&k1={k1}&action=login"
+    ))
+    .to_string();
+    for uri in [
+        // Outside the service's 1 to 100,000 sat range.
+        format!("bitcoin:?amount=0.000000001&lightning={pay}"),
+        format!("bitcoin:?amount=0.0010001&lightning={pay}"),
+        format!("bitcoin:?amount=0&lightning={pay}"),
+        format!("bitcoin:?amount=1e3&lightning={pay}"),
+        format!("bitcoin:?amount=0.00042BTC&lightning={pay}"),
+        format!("bitcoin:?amount=0.001&lightning={auth}"),
+    ] {
+        assert!(
+            matches!(decode(&uri).await, Err(DecodingError::InvalidAmount)),
+            "{uri}"
+        );
+    }
+}
+
 // Edge cases
 
 #[tokio::test]
