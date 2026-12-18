@@ -230,8 +230,8 @@ impl EventListener for RecordingListener {
     }
 }
 
-/// Stands in for a Kotlin or Swift listener that throws: UniFFI's generated
-/// code panics on the calling thread.
+/// Stands in for a listener whose failure UniFFI reports to Rust, such as a
+/// Kotlin exception: UniFFI's generated code panics on the calling thread.
 struct PanickingListener;
 
 impl EventListener for PanickingListener {

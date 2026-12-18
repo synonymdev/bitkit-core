@@ -115,9 +115,11 @@ fn remove_watcher_if_generation(watcher_id: &str, generation: u64) -> bool {
 
 /// Deliver `event` to the app's listener.
 ///
-/// The listener is implemented in Kotlin or Swift. When it throws, UniFFI's
-/// generated code panics on this thread; that panic is caught and logged here
-/// so it cannot take the watcher thread down.
+/// The listener is implemented in Kotlin or Swift. When UniFFI reports a
+/// failure of the call to Rust (a Kotlin exception; the Swift protocol cannot
+/// throw), the generated code panics on this thread. That panic is caught and
+/// logged here so it cannot take the watcher thread down. A trap in Swift ends
+/// the process before Rust sees it.
 fn notify_listener(listener: &dyn EventListener, watcher_id: &str, event: WatcherEvent) {
     let delivered = catch_panic(
         || {
