@@ -893,20 +893,21 @@ impl TrezorManager {
                 Ok(features) => features,
                 Err(error) => {
                     // Nothing was stored yet, so a device connected before this
-                    // attempt stays the reported and the used one. Release the new
-                    // session the way `disconnect` does, or the next connect finds
-                    // it held. The native device is closed only when no stored
-                    // session still uses it.
-                    if let Err(release_error) = connected.disconnect().await {
-                        log::debug!("[trezor] error releasing the failed session: {release_error}");
-                    }
+                    // attempt stays the reported and the used one.
+                    //
+                    // `disconnect` releases the session through
+                    // `CallbackTransport::release`, which closes the native device.
+                    // When the stored session uses the same path, that would close
+                    // the handle under it, so the failed attempt is only dropped
+                    // (nothing in it releases on drop). Otherwise the release closes
+                    // the device once, and the next connect does not find it held.
                     let still_in_use =
                         self.connected_path.lock().await.as_deref() == Some(device.path.as_str());
                     if !still_in_use {
-                        if let Err(close_error) =
-                            close_native_device(callback.as_ref(), device.path.clone())
-                        {
-                            log::debug!("[trezor] error closing the device: {close_error}");
+                        if let Err(release_error) = connected.disconnect().await {
+                            log::debug!(
+                                "[trezor] error releasing the failed session: {release_error}"
+                            );
                         }
                     }
                     return Err(TrezorError::from(error));
