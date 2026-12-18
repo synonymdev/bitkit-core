@@ -7562,6 +7562,526 @@ public func FfiConverterTypeJadeXpubResponse_lower(_ value: JadeXpubResponse) ->
 }
 
 
+/**
+ * One snapshot. Absence never establishes that a peer is unblocked.
+ */
+public struct LegacyPaykitBackup {
+    /**
+     * Explicitly saved contacts, excluding all blocked peers.
+     */
+    public var contacts: [LegacyPaykitContact]
+    /**
+     * Raw z32 public keys, including blocks without a saved contact.
+     */
+    public var blockedPublicKeys: [String]
+    /**
+     * Historical payer accounting entries. No attempt may be dispatched from this data.
+     */
+    public var paymentAttempts: [LegacyPaykitPaymentAttempt]
+    /**
+     * Previously retrieved receipts and locally issued receipt summaries.
+     */
+    public var receipts: [LegacyPaykitReceipt]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Explicitly saved contacts, excluding all blocked peers.
+         */contacts: [LegacyPaykitContact], 
+        /**
+         * Raw z32 public keys, including blocks without a saved contact.
+         */blockedPublicKeys: [String], 
+        /**
+         * Historical payer accounting entries. No attempt may be dispatched from this data.
+         */paymentAttempts: [LegacyPaykitPaymentAttempt], 
+        /**
+         * Previously retrieved receipts and locally issued receipt summaries.
+         */receipts: [LegacyPaykitReceipt]) {
+        self.contacts = contacts
+        self.blockedPublicKeys = blockedPublicKeys
+        self.paymentAttempts = paymentAttempts
+        self.receipts = receipts
+    }
+}
+
+#if compiler(>=6)
+extension LegacyPaykitBackup: Sendable {}
+#endif
+
+
+extension LegacyPaykitBackup: Equatable, Hashable {
+    public static func ==(lhs: LegacyPaykitBackup, rhs: LegacyPaykitBackup) -> Bool {
+        if lhs.contacts != rhs.contacts {
+            return false
+        }
+        if lhs.blockedPublicKeys != rhs.blockedPublicKeys {
+            return false
+        }
+        if lhs.paymentAttempts != rhs.paymentAttempts {
+            return false
+        }
+        if lhs.receipts != rhs.receipts {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(contacts)
+        hasher.combine(blockedPublicKeys)
+        hasher.combine(paymentAttempts)
+        hasher.combine(receipts)
+    }
+}
+
+extension LegacyPaykitBackup: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitBackup: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitBackup {
+        return
+            try LegacyPaykitBackup(
+                contacts: FfiConverterSequenceTypeLegacyPaykitContact.read(from: &buf), 
+                blockedPublicKeys: FfiConverterSequenceString.read(from: &buf), 
+                paymentAttempts: FfiConverterSequenceTypeLegacyPaykitPaymentAttempt.read(from: &buf), 
+                receipts: FfiConverterSequenceTypeLegacyPaykitReceipt.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LegacyPaykitBackup, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeLegacyPaykitContact.write(value.contacts, into: &buf)
+        FfiConverterSequenceString.write(value.blockedPublicKeys, into: &buf)
+        FfiConverterSequenceTypeLegacyPaykitPaymentAttempt.write(value.paymentAttempts, into: &buf)
+        FfiConverterSequenceTypeLegacyPaykitReceipt.write(value.receipts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitBackup_lift(_ buf: RustBuffer) throws -> LegacyPaykitBackup {
+    return try FfiConverterTypeLegacyPaykitBackup.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitBackup_lower(_ value: LegacyPaykitBackup) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitBackup.lower(value)
+}
+
+
+/**
+ * A saved contact. Preserve newer personal edits in the wallet.
+ */
+public struct LegacyPaykitContact {
+    /**
+     * Raw z32 public key.
+     */
+    public var publicKey: String
+    /**
+     * Local name chosen by the user.
+     */
+    public var label: String?
+    /**
+     * Cached public profile name.
+     */
+    public var displayName: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Raw z32 public key.
+         */publicKey: String, 
+        /**
+         * Local name chosen by the user.
+         */label: String?, 
+        /**
+         * Cached public profile name.
+         */displayName: String?) {
+        self.publicKey = publicKey
+        self.label = label
+        self.displayName = displayName
+    }
+}
+
+#if compiler(>=6)
+extension LegacyPaykitContact: Sendable {}
+#endif
+
+
+extension LegacyPaykitContact: Equatable, Hashable {
+    public static func ==(lhs: LegacyPaykitContact, rhs: LegacyPaykitContact) -> Bool {
+        if lhs.publicKey != rhs.publicKey {
+            return false
+        }
+        if lhs.label != rhs.label {
+            return false
+        }
+        if lhs.displayName != rhs.displayName {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(publicKey)
+        hasher.combine(label)
+        hasher.combine(displayName)
+    }
+}
+
+extension LegacyPaykitContact: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitContact: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitContact {
+        return
+            try LegacyPaykitContact(
+                publicKey: FfiConverterString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf), 
+                displayName: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LegacyPaykitContact, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.publicKey, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.displayName, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitContact_lift(_ buf: RustBuffer) throws -> LegacyPaykitContact {
+    return try FfiConverterTypeLegacyPaykitContact.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitContact_lower(_ value: LegacyPaykitContact) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitContact.lower(value)
+}
+
+
+/**
+ * A historical attempt from the payer's accounting ledger.
+ */
+public struct LegacyPaykitPaymentAttempt {
+    public var counterparty: String
+    public var paymentRequestId: String
+    public var periodStartsAt: String?
+    public var periodEndsAt: String?
+    /**
+     * Local accounting identifier. It does not establish a wallet transaction match.
+     */
+    public var attemptId: String
+    public var amount: String
+    public var asset: String
+    public var admittedAt: String
+    public var outcome: LegacyPaykitPaymentOutcome
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(counterparty: String, paymentRequestId: String, periodStartsAt: String?, periodEndsAt: String?, 
+        /**
+         * Local accounting identifier. It does not establish a wallet transaction match.
+         */attemptId: String, amount: String, asset: String, admittedAt: String, outcome: LegacyPaykitPaymentOutcome) {
+        self.counterparty = counterparty
+        self.paymentRequestId = paymentRequestId
+        self.periodStartsAt = periodStartsAt
+        self.periodEndsAt = periodEndsAt
+        self.attemptId = attemptId
+        self.amount = amount
+        self.asset = asset
+        self.admittedAt = admittedAt
+        self.outcome = outcome
+    }
+}
+
+#if compiler(>=6)
+extension LegacyPaykitPaymentAttempt: Sendable {}
+#endif
+
+
+extension LegacyPaykitPaymentAttempt: Equatable, Hashable {
+    public static func ==(lhs: LegacyPaykitPaymentAttempt, rhs: LegacyPaykitPaymentAttempt) -> Bool {
+        if lhs.counterparty != rhs.counterparty {
+            return false
+        }
+        if lhs.paymentRequestId != rhs.paymentRequestId {
+            return false
+        }
+        if lhs.periodStartsAt != rhs.periodStartsAt {
+            return false
+        }
+        if lhs.periodEndsAt != rhs.periodEndsAt {
+            return false
+        }
+        if lhs.attemptId != rhs.attemptId {
+            return false
+        }
+        if lhs.amount != rhs.amount {
+            return false
+        }
+        if lhs.asset != rhs.asset {
+            return false
+        }
+        if lhs.admittedAt != rhs.admittedAt {
+            return false
+        }
+        if lhs.outcome != rhs.outcome {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(counterparty)
+        hasher.combine(paymentRequestId)
+        hasher.combine(periodStartsAt)
+        hasher.combine(periodEndsAt)
+        hasher.combine(attemptId)
+        hasher.combine(amount)
+        hasher.combine(asset)
+        hasher.combine(admittedAt)
+        hasher.combine(outcome)
+    }
+}
+
+extension LegacyPaykitPaymentAttempt: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitPaymentAttempt: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitPaymentAttempt {
+        return
+            try LegacyPaykitPaymentAttempt(
+                counterparty: FfiConverterString.read(from: &buf), 
+                paymentRequestId: FfiConverterString.read(from: &buf), 
+                periodStartsAt: FfiConverterOptionString.read(from: &buf), 
+                periodEndsAt: FfiConverterOptionString.read(from: &buf), 
+                attemptId: FfiConverterString.read(from: &buf), 
+                amount: FfiConverterString.read(from: &buf), 
+                asset: FfiConverterString.read(from: &buf), 
+                admittedAt: FfiConverterString.read(from: &buf), 
+                outcome: FfiConverterTypeLegacyPaykitPaymentOutcome.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LegacyPaykitPaymentAttempt, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.counterparty, into: &buf)
+        FfiConverterString.write(value.paymentRequestId, into: &buf)
+        FfiConverterOptionString.write(value.periodStartsAt, into: &buf)
+        FfiConverterOptionString.write(value.periodEndsAt, into: &buf)
+        FfiConverterString.write(value.attemptId, into: &buf)
+        FfiConverterString.write(value.amount, into: &buf)
+        FfiConverterString.write(value.asset, into: &buf)
+        FfiConverterString.write(value.admittedAt, into: &buf)
+        FfiConverterTypeLegacyPaykitPaymentOutcome.write(value.outcome, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitPaymentAttempt_lift(_ buf: RustBuffer) throws -> LegacyPaykitPaymentAttempt {
+    return try FfiConverterTypeLegacyPaykitPaymentAttempt.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitPaymentAttempt_lower(_ value: LegacyPaykitPaymentAttempt) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitPaymentAttempt.lower(value)
+}
+
+
+/**
+ * Previously retrieved receipt or locally prepared summary. Neither proves settlement.
+ */
+public struct LegacyPaykitReceipt {
+    public var counterparty: String
+    public var appId: String
+    public var receiptId: String
+    public var paymentReference: String
+    public var paymentRequestId: String?
+    public var periodStartsAt: String?
+    public var periodEndsAt: String?
+    public var paymentEndpointIdentifier: String?
+    public var amount: String?
+    public var asset: String?
+    /**
+     * Local preparation does not imply that the receipt was delivered.
+     */
+    public var preparedLocally: Bool
+    /**
+     * Time of local preparation or successful retrieval.
+     */
+    public var recordedAt: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(counterparty: String, appId: String, receiptId: String, paymentReference: String, paymentRequestId: String?, periodStartsAt: String?, periodEndsAt: String?, paymentEndpointIdentifier: String?, amount: String?, asset: String?, 
+        /**
+         * Local preparation does not imply that the receipt was delivered.
+         */preparedLocally: Bool, 
+        /**
+         * Time of local preparation or successful retrieval.
+         */recordedAt: String) {
+        self.counterparty = counterparty
+        self.appId = appId
+        self.receiptId = receiptId
+        self.paymentReference = paymentReference
+        self.paymentRequestId = paymentRequestId
+        self.periodStartsAt = periodStartsAt
+        self.periodEndsAt = periodEndsAt
+        self.paymentEndpointIdentifier = paymentEndpointIdentifier
+        self.amount = amount
+        self.asset = asset
+        self.preparedLocally = preparedLocally
+        self.recordedAt = recordedAt
+    }
+}
+
+#if compiler(>=6)
+extension LegacyPaykitReceipt: Sendable {}
+#endif
+
+
+extension LegacyPaykitReceipt: Equatable, Hashable {
+    public static func ==(lhs: LegacyPaykitReceipt, rhs: LegacyPaykitReceipt) -> Bool {
+        if lhs.counterparty != rhs.counterparty {
+            return false
+        }
+        if lhs.appId != rhs.appId {
+            return false
+        }
+        if lhs.receiptId != rhs.receiptId {
+            return false
+        }
+        if lhs.paymentReference != rhs.paymentReference {
+            return false
+        }
+        if lhs.paymentRequestId != rhs.paymentRequestId {
+            return false
+        }
+        if lhs.periodStartsAt != rhs.periodStartsAt {
+            return false
+        }
+        if lhs.periodEndsAt != rhs.periodEndsAt {
+            return false
+        }
+        if lhs.paymentEndpointIdentifier != rhs.paymentEndpointIdentifier {
+            return false
+        }
+        if lhs.amount != rhs.amount {
+            return false
+        }
+        if lhs.asset != rhs.asset {
+            return false
+        }
+        if lhs.preparedLocally != rhs.preparedLocally {
+            return false
+        }
+        if lhs.recordedAt != rhs.recordedAt {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(counterparty)
+        hasher.combine(appId)
+        hasher.combine(receiptId)
+        hasher.combine(paymentReference)
+        hasher.combine(paymentRequestId)
+        hasher.combine(periodStartsAt)
+        hasher.combine(periodEndsAt)
+        hasher.combine(paymentEndpointIdentifier)
+        hasher.combine(amount)
+        hasher.combine(asset)
+        hasher.combine(preparedLocally)
+        hasher.combine(recordedAt)
+    }
+}
+
+extension LegacyPaykitReceipt: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitReceipt: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitReceipt {
+        return
+            try LegacyPaykitReceipt(
+                counterparty: FfiConverterString.read(from: &buf), 
+                appId: FfiConverterString.read(from: &buf), 
+                receiptId: FfiConverterString.read(from: &buf), 
+                paymentReference: FfiConverterString.read(from: &buf), 
+                paymentRequestId: FfiConverterOptionString.read(from: &buf), 
+                periodStartsAt: FfiConverterOptionString.read(from: &buf), 
+                periodEndsAt: FfiConverterOptionString.read(from: &buf), 
+                paymentEndpointIdentifier: FfiConverterOptionString.read(from: &buf), 
+                amount: FfiConverterOptionString.read(from: &buf), 
+                asset: FfiConverterOptionString.read(from: &buf), 
+                preparedLocally: FfiConverterBool.read(from: &buf), 
+                recordedAt: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: LegacyPaykitReceipt, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.counterparty, into: &buf)
+        FfiConverterString.write(value.appId, into: &buf)
+        FfiConverterString.write(value.receiptId, into: &buf)
+        FfiConverterString.write(value.paymentReference, into: &buf)
+        FfiConverterOptionString.write(value.paymentRequestId, into: &buf)
+        FfiConverterOptionString.write(value.periodStartsAt, into: &buf)
+        FfiConverterOptionString.write(value.periodEndsAt, into: &buf)
+        FfiConverterOptionString.write(value.paymentEndpointIdentifier, into: &buf)
+        FfiConverterOptionString.write(value.amount, into: &buf)
+        FfiConverterOptionString.write(value.asset, into: &buf)
+        FfiConverterBool.write(value.preparedLocally, into: &buf)
+        FfiConverterString.write(value.recordedAt, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitReceipt_lift(_ buf: RustBuffer) throws -> LegacyPaykitReceipt {
+    return try FfiConverterTypeLegacyPaykitReceipt.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitReceipt_lower(_ value: LegacyPaykitReceipt) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitReceipt.lower(value)
+}
+
+
 public struct LegacyRnCloseRecoveryScanResult {
     /**
      * Total balance found in legacy RN P2WPKH close outputs (in satoshis).
@@ -23385,6 +23905,183 @@ extension JadeTransportKind: Codable {}
 
 
 
+/**
+ * Keep the protected source and retry on failure. No error carries backup data.
+ */
+public enum LegacyPaykitBackupError: Swift.Error {
+
+    
+    
+    case InvalidBackup
+    case UnsupportedVersion
+    case IdentityMismatch
+    case StateUnavailable
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitBackupError: FfiConverterRustBuffer {
+    typealias SwiftType = LegacyPaykitBackupError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitBackupError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .InvalidBackup
+        case 2: return .UnsupportedVersion
+        case 3: return .IdentityMismatch
+        case 4: return .StateUnavailable
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LegacyPaykitBackupError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .InvalidBackup:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .UnsupportedVersion:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .IdentityMismatch:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .StateUnavailable:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitBackupError_lift(_ buf: RustBuffer) throws -> LegacyPaykitBackupError {
+    return try FfiConverterTypeLegacyPaykitBackupError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitBackupError_lower(_ value: LegacyPaykitBackupError) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitBackupError.lower(value)
+}
+
+
+extension LegacyPaykitBackupError: Equatable, Hashable {}
+
+extension LegacyPaykitBackupError: Codable {}
+
+
+
+
+extension LegacyPaykitBackupError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Last recorded outcome. All nonterminal states require independent wallet evidence.
+ */
+
+public enum LegacyPaykitPaymentOutcome {
+    
+    case unresolved
+    case succeeded
+    case failed
+}
+
+
+#if compiler(>=6)
+extension LegacyPaykitPaymentOutcome: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeLegacyPaykitPaymentOutcome: FfiConverterRustBuffer {
+    typealias SwiftType = LegacyPaykitPaymentOutcome
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> LegacyPaykitPaymentOutcome {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unresolved
+        
+        case 2: return .succeeded
+        
+        case 3: return .failed
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: LegacyPaykitPaymentOutcome, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unresolved:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .succeeded:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .failed:
+            writeInt(&buf, Int32(3))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitPaymentOutcome_lift(_ buf: RustBuffer) throws -> LegacyPaykitPaymentOutcome {
+    return try FfiConverterTypeLegacyPaykitPaymentOutcome.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeLegacyPaykitPaymentOutcome_lower(_ value: LegacyPaykitPaymentOutcome) -> RustBuffer {
+    return FfiConverterTypeLegacyPaykitPaymentOutcome.lower(value)
+}
+
+
+extension LegacyPaykitPaymentOutcome: Equatable, Hashable {}
+
+extension LegacyPaykitPaymentOutcome: Codable {}
+
+
+
+
+
+
+
 public enum LnurlError: Swift.Error {
 
     
@@ -28622,6 +29319,30 @@ fileprivate struct FfiConverterOptionTypeJadeVersionInfo: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeLegacyPaykitBackup: FfiConverterRustBuffer {
+    typealias SwiftType = LegacyPaykitBackup?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeLegacyPaykitBackup.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeLegacyPaykitBackup.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeOnchainActivity: FfiConverterRustBuffer {
     typealias SwiftType = OnchainActivity?
 
@@ -29805,6 +30526,81 @@ fileprivate struct FfiConverterSequenceTypeJadeNativeDevice: FfiConverterRustBuf
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeJadeNativeDevice.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeLegacyPaykitContact: FfiConverterRustBuffer {
+    typealias SwiftType = [LegacyPaykitContact]
+
+    public static func write(_ value: [LegacyPaykitContact], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLegacyPaykitContact.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LegacyPaykitContact] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LegacyPaykitContact]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLegacyPaykitContact.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeLegacyPaykitPaymentAttempt: FfiConverterRustBuffer {
+    typealias SwiftType = [LegacyPaykitPaymentAttempt]
+
+    public static func write(_ value: [LegacyPaykitPaymentAttempt], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLegacyPaykitPaymentAttempt.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LegacyPaykitPaymentAttempt] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LegacyPaykitPaymentAttempt]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLegacyPaykitPaymentAttempt.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeLegacyPaykitReceipt: FfiConverterRustBuffer {
+    typealias SwiftType = [LegacyPaykitReceipt]
+
+    public static func write(_ value: [LegacyPaykitReceipt], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeLegacyPaykitReceipt.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [LegacyPaykitReceipt] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [LegacyPaykitReceipt]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeLegacyPaykitReceipt.read(from: &buf))
         }
         return seq
     }
@@ -31219,6 +32015,26 @@ public func entropyToMnemonic(entropy: Data)throws  -> String  {
         FfiConverterData.lower(entropy),$0
     )
 })
+}
+/**
+ * Fetch the current encrypted 3.2 state for a locally owned identity.
+ * Pass the highest generation saved by Bitkit 3.2, or 1 if absent. Never
+ * use this call to assume ownership of an identity managed elsewhere.
+ * A missing file is not evidence that an existing user has no blocks.
+ */
+public func fetchLegacyPaykitState(expectedPublicKey: String, secretKeyHex: String, minimumGeneration: UInt64)async throws  -> LegacyPaykitBackup?  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_fetch_legacy_paykit_state(FfiConverterString.lower(expectedPublicKey),FfiConverterString.lower(secretKeyHex),FfiConverterUInt64.lower(minimumGeneration)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterOptionTypeLegacyPaykitBackup.lift,
+            errorHandler: FfiConverterTypeLegacyPaykitBackupError_lift
+        )
 }
 public func fetchPubkyContacts(publicKey: String)async throws  -> [String]  {
     return
@@ -32881,6 +33697,19 @@ public func rawPubkyPublicKey(value: String)throws  -> String  {
 })
 }
 /**
+ * Read the hex `sdkState` from an authenticated Bitkit 3.2 backup or authorized export.
+ * Pass the expected wallet identity independently, in raw z32 or app-key form.
+ * The input contains secrets. Run off the UI thread and never log the input or the result.
+ */
+public func readLegacyPaykitBackup(sdkStateHex: String, expectedPublicKey: String)throws  -> LegacyPaykitBackup  {
+    return try  FfiConverterTypeLegacyPaykitBackup_lift(try rustCallWithError(FfiConverterTypeLegacyPaykitBackupError_lift) {
+    uniffi_bitkitcore_fn_func_read_legacy_paykit_backup(
+        FfiConverterString.lower(sdkStateHex),
+        FfiConverterString.lower(expectedPublicKey),$0
+    )
+})
+}
+/**
  * Persist a successful outgoing RBF result, including its replacement fee rate, in one transaction.
  * Call after the node has returned the replacement txid; this function does not broadcast anything.
  */
@@ -34089,6 +34918,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_entropy_to_mnemonic() != 26123) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_fetch_legacy_paykit_state() != 52572) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_fetch_pubky_contacts() != 18744) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -34444,6 +35276,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_raw_pubky_public_key() != 55374) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_read_legacy_paykit_backup() != 26531) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_record_rbf_boost() != 15433) {

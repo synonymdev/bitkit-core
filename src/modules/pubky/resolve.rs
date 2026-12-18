@@ -57,9 +57,17 @@ pub async fn fetch_pubky_file_bounded(
     uri: String,
     max_bytes: u64,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
+    fetch_public_resource(&uri, max_bytes.min(MAX_PUBKY_FILE_BYTES) as usize).await
+}
+
+/// Callers choose the bound from the specific data format. The exported
+/// general-purpose file reader retains its smaller cap.
+pub(crate) async fn fetch_public_resource(
+    uri: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, PubkyError> {
     const CONTEXT: &str = "fetch Pubky file";
-    let resource = parse_resource(&uri, CONTEXT)?;
-    let max_bytes = max_bytes.min(MAX_PUBKY_FILE_BYTES) as usize;
+    let resource = parse_resource(uri, CONTEXT)?;
     match get_pubky()?.public_storage().get(resource).await {
         Ok(response) => read_response(response, max_bytes, CONTEXT).await,
         Err(e) if is_not_found(&e) => Ok(None),

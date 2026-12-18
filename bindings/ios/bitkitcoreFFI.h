@@ -969,6 +969,11 @@ RustBuffer uniffi_bitkitcore_fn_func_derive_wallet_id(RustBuffer device_type, Ru
 RustBuffer uniffi_bitkitcore_fn_func_entropy_to_mnemonic(RustBuffer entropy, RustCallStatus *_Nonnull out_status
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_LEGACY_PAYKIT_STATE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_LEGACY_PAYKIT_STATE
+uint64_t uniffi_bitkitcore_fn_func_fetch_legacy_paykit_state(RustBuffer expected_public_key, RustBuffer secret_key_hex, uint64_t minimum_generation
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_CONTACTS
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_CONTACTS
 uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_contacts(RustBuffer public_key
@@ -1581,6 +1586,11 @@ uint64_t uniffi_bitkitcore_fn_func_publish_pubky_profile(RustBuffer session_secr
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RAW_PUBKY_PUBLIC_KEY
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RAW_PUBKY_PUBLIC_KEY
 RustBuffer uniffi_bitkitcore_fn_func_raw_pubky_public_key(RustBuffer value, RustCallStatus *_Nonnull out_status
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_READ_LEGACY_PAYKIT_BACKUP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_READ_LEGACY_PAYKIT_BACKUP
+RustBuffer uniffi_bitkitcore_fn_func_read_legacy_paykit_backup(RustBuffer sdk_state_hex, RustBuffer expected_public_key, RustCallStatus *_Nonnull out_status
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_RECORD_RBF_BOOST
@@ -2498,6 +2508,12 @@ uint16_t uniffi_bitkitcore_checksum_func_entropy_to_mnemonic(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_LEGACY_PAYKIT_STATE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_LEGACY_PAYKIT_STATE
+uint16_t uniffi_bitkitcore_checksum_func_fetch_legacy_paykit_state(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_CONTACTS
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_FETCH_PUBKY_CONTACTS
 uint16_t uniffi_bitkitcore_checksum_func_fetch_pubky_contacts(void
@@ -3209,6 +3225,12 @@ uint16_t uniffi_bitkitcore_checksum_func_publish_pubky_profile(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RAW_PUBKY_PUBLIC_KEY
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_RAW_PUBKY_PUBLIC_KEY
 uint16_t uniffi_bitkitcore_checksum_func_raw_pubky_public_key(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_READ_LEGACY_PAYKIT_BACKUP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_READ_LEGACY_PAYKIT_BACKUP
+uint16_t uniffi_bitkitcore_checksum_func_read_legacy_paykit_backup(void
     
 );
 #endif
