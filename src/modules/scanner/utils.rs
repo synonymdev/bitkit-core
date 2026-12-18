@@ -179,8 +179,12 @@ mod tests {
     #[test]
     fn empty_amounts_in_the_bip321_grammar_are_invalid() {
         for amount in ["", "."] {
-            assert!(parse_amount_as_satoshis(amount).is_err(), "{amount:?}");
-            assert!(parse_amount_as_millisatoshis(amount).is_err(), "{amount:?}");
+            for parse in [parse_amount_as_satoshis, parse_amount_as_millisatoshis] {
+                assert!(
+                    matches!(parse(amount), Err(DecodingError::InvalidAmount)),
+                    "{amount:?}"
+                );
+            }
         }
     }
 }
