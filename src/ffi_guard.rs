@@ -129,6 +129,7 @@ where
 }
 
 /// Runs `task` and turns a panic in it into `on_panic(message)`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn catch_panic<T, E>(
     task: impl FnOnce() -> Result<T, E>,
     on_panic: impl FnOnce(String) -> E,

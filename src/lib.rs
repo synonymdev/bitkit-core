@@ -3242,10 +3242,8 @@ mod tests {
     /// the rest of the process: every later call panicked on `lock().unwrap()`.
     #[test]
     fn activity_db_lock_recovers_after_a_panic() {
-        let base_path =
-            std::env::temp_dir().join(format!("bitkitcore_lib_test_{}", rand::random::<u64>()));
-        std::fs::create_dir_all(&base_path).unwrap();
-        init_db(base_path.to_string_lossy().into_owned()).unwrap();
+        // `init_db` would also move the Pubky Swaps store under running tests.
+        DB.get_or_init(|| StdMutex::new(DatabaseConnections { activity_db: None }));
 
         let _ = std::thread::spawn(|| {
             let _guard = DB.get().unwrap().lock().unwrap();
@@ -3255,7 +3253,6 @@ mod tests {
 
         assert!(get_activity_db().is_ok());
         assert!(!DB.get().unwrap().is_poisoned());
-        init_db(base_path.to_string_lossy().into_owned()).unwrap();
     }
 
     /// Exported async calls run their work on the shared runtime; a panic there
