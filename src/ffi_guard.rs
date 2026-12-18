@@ -2,15 +2,16 @@
 //!
 //! UniFFI already runs every exported call, and every poll of an exported
 //! future, inside `catch_unwind`: a panic there reaches Kotlin as
-//! `InternalException` and Swift as `InternalError`, as long as the library
-//! unwinds (`scripts/check_panic_unwind.py`). These helpers cover the rest:
+//! `InternalException` and Swift as an internal `rustPanic` error, as long as
+//! the library unwinds (`scripts/check_panic_unwind.py`). These helpers cover the rest:
 //! work on other threads, joins of spawned tasks, native callbacks and poisoned
 //! locks. They turn each failure into a typed error with a readable message,
 //! and log it.
 //!
-//! Nothing here can stop an `abort()`, a panic while already panicking, a
-//! segfault or an out-of-memory kill: those end the process before Rust code
-//! can react.
+//! Nothing here can stop an `abort()`, a panic while already panicking (a
+//! panicking `Drop` of a panic payload or of a value dropped while unwinding
+//! included), a segfault or an out-of-memory kill: those end the process before
+//! Rust code can react.
 
 use std::any::Any;
 use std::future::Future;

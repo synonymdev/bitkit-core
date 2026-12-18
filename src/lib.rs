@@ -139,11 +139,28 @@ fn get_activity_db() -> Result<std::sync::MutexGuard<'static, DatabaseConnection
     Ok(lock_or_recover(cell, "activity database"))
 }
 
+/// The error an exported `decode` returns when its task fails. The variant has
+/// no message; `run_on_runtime` logs it.
+fn decode_runtime_error(_message: String) -> DecodingError {
+    DecodingError::RequestFailed
+}
+
+/// The error the exported LNURL calls return when their task fails.
+fn lnurl_runtime_error(_message: String) -> lnurl::LnurlError {
+    lnurl::LnurlError::RequestFailed
+}
+
+/// The error `wipe_all_databases` returns when its task fails.
+fn db_runtime_error(error_details: String) -> DbError {
+    DbError::InitializationError { error_details }
+}
+
 #[uniffi::export]
 pub async fn decode(invoice: String) -> Result<Scanner, DecodingError> {
-    run_on_runtime(async move { Scanner::decode(invoice).await }, |_| {
-        DecodingError::RequestFailed
-    })
+    run_on_runtime(
+        async move { Scanner::decode(invoice).await },
+        decode_runtime_error,
+    )
     .await
 }
 
@@ -154,7 +171,7 @@ pub async fn get_lnurl_invoice(
 ) -> Result<String, lnurl::LnurlError> {
     run_on_runtime(
         async move { lnurl::get_lnurl_invoice(&address, amount_satoshis).await },
-        |_| lnurl::LnurlError::RequestFailed,
+        lnurl_runtime_error,
     )
     .await
 }
@@ -167,7 +184,7 @@ pub async fn get_lnurl_invoice_for_pay_data(
 ) -> Result<String, lnurl::LnurlError> {
     run_on_runtime(
         async move { lnurl::get_lnurl_invoice_for_pay_data(data, amount_msats, comment).await },
-        |_| lnurl::LnurlError::RequestFailed,
+        lnurl_runtime_error,
     )
     .await
 }
@@ -246,9 +263,10 @@ pub async fn lnurl_auth(
         hashing_key: hashing_key_bytes,
     };
 
-    run_on_runtime(async move { lnurl::lnurl_auth(params).await }, |_| {
-        lnurl::LnurlError::RequestFailed
-    })
+    run_on_runtime(
+        async move { lnurl::lnurl_auth(params).await },
+        lnurl_runtime_error,
+    )
     .await
 }
 
@@ -509,8 +527,7 @@ pub fn init_db(base_path: String) -> Result<String, DbError> {
         ASYNC_DB.get_or_init(|| TokioMutex::new(AsyncDatabaseConnections { blocktank_db: None }));
 
     // Create runtime for async operations
-    let rt = ffi_guard::runtime()
-        .map_err(|error_details| DbError::InitializationError { error_details })?;
+    let rt = ffi_guard::runtime().map_err(db_runtime_error)?;
     // Create database connections
     let activity_db = ActivityDB::new(&format!("{}/activity.db", base_path))?;
     let blocktank_db = rt
@@ -1447,7 +1464,7 @@ pub async fn wipe_all_databases() -> Result<String, DbError> {
                 })?;
             Ok::<(), DbError>(())
         },
-        |error_details| DbError::InitializationError { error_details },
+        db_runtime_error,
     )
     .await?;
 
@@ -3255,10 +3272,12 @@ mod tests {
         assert!(!DB.get().unwrap().is_poisoned());
     }
 
-    /// Exported async calls run their work on the shared runtime; a panic there
-    /// must come back as the call's typed error, not unwind through the join.
+    /// The error mappers the exported calls hand to `run_on_runtime`: a panic in
+    /// the task comes back as that call's typed error. This checks the mappers
+    /// and the helper, not each exported call; no exported call can be made to
+    /// panic from a test.
     #[tokio::test]
-    async fn exported_join_failures_map_to_typed_errors() {
+    async fn runtime_error_mappers_return_typed_errors() {
         let sweep: Result<(), SweepError> =
             run_on_runtime(async { panic!("sweep task") }, SweepError::SweepFailed).await;
         assert!(matches!(
@@ -3267,21 +3286,27 @@ mod tests {
         ));
 
         let decode: Result<Scanner, DecodingError> =
-            run_on_runtime(async { panic!("decode task") }, |_| {
-                DecodingError::RequestFailed
-            })
-            .await;
+            run_on_runtime(async { panic!("decode task") }, decode_runtime_error).await;
         assert!(matches!(decode, Err(DecodingError::RequestFailed)));
 
+        let lnurl: Result<String, lnurl::LnurlError> =
+            run_on_runtime(async { panic!("lnurl task") }, lnurl_runtime_error).await;
+        assert!(matches!(lnurl, Err(lnurl::LnurlError::RequestFailed)));
+
         let wipe: Result<(), DbError> =
-            run_on_runtime(async { panic!("wipe task") }, |error_details| {
-                DbError::InitializationError { error_details }
-            })
-            .await;
+            run_on_runtime(async { panic!("wipe task") }, db_runtime_error).await;
         assert!(matches!(
             wipe,
             Err(DbError::InitializationError { ref error_details })
                 if error_details.contains("wipe task")
+        ));
+
+        let swap: Result<(), PubkySwapError> =
+            run_on_runtime(async { panic!("swap task") }, pubky_swaps_runtime_err).await;
+        assert!(matches!(
+            swap,
+            Err(PubkySwapError::Transport { ref error_details })
+                if error_details.contains("swap task")
         ));
     }
 

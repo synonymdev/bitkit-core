@@ -50,7 +50,7 @@ Android bindings use ktlint via Gradle plugin (`org.jlleitschuh.gradle.ktlint`),
 
 ## Native abort hazards
 
-Kotlin and Swift reach this library through UniFFI, which catches a panic on the calling thread and raises `InternalException` / `InternalError`. Anything else can kill the app. When changing code the apps reach:
+Kotlin and Swift reach this library through UniFFI, which catches a panic on the calling thread and raises Kotlin `InternalException` / a Swift `rustPanic` error. Anything else can kill the app. When changing code the apps reach:
 
 - Run spawned tasks with `ffi_guard::run_on_runtime` (or `run_on_runtime_or` for plain return values), never `.await.unwrap()` on a `JoinHandle`.
 - Wrap work on other threads (`spawn_blocking`, `std::thread`) and calls into native callbacks with `ffi_guard::catch_panic`, and map the failure to the function's error type.
