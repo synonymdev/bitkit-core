@@ -892,16 +892,22 @@ impl TrezorManager {
             let features = match connected.initialize().await {
                 Ok(features) => features,
                 Err(error) => {
-                    // Nothing was stored yet, so the device does not read as
-                    // connected. Release the session and the native device the
-                    // way `disconnect` does, or the next connect finds them held.
+                    // Nothing was stored yet, so a device connected before this
+                    // attempt stays the reported and the used one. Release the new
+                    // session the way `disconnect` does, or the next connect finds
+                    // it held. The native device is closed only when no stored
+                    // session still uses it.
                     if let Err(release_error) = connected.disconnect().await {
                         log::debug!("[trezor] error releasing the failed session: {release_error}");
                     }
-                    if let Err(close_error) =
-                        close_native_device(callback.as_ref(), device.path.clone())
-                    {
-                        log::debug!("[trezor] error closing the device: {close_error}");
+                    let still_in_use =
+                        self.connected_path.lock().await.as_deref() == Some(device.path.as_str());
+                    if !still_in_use {
+                        if let Err(close_error) =
+                            close_native_device(callback.as_ref(), device.path.clone())
+                        {
+                            log::debug!("[trezor] error closing the device: {close_error}");
+                        }
                     }
                     return Err(TrezorError::from(error));
                 }
