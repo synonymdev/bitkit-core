@@ -145,7 +145,8 @@ pub(crate) fn transport_callback() -> Option<Arc<dyn JadeTransportCallback>> {
 }
 
 /// The error for a native callback that panicked, which is what UniFFI's
-/// generated code does when the Kotlin or Swift implementation throws.
+/// generated code does when UniFFI reports a failure of the call, such as a
+/// Kotlin exception. These Swift protocols cannot throw.
 pub(crate) fn callback_failure(error_details: String) -> JadeError {
     JadeError::IoError { error_details }
 }

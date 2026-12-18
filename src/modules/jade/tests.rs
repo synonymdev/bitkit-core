@@ -276,7 +276,7 @@ async fn bytes_arriving_after_close_are_discarded() {
 }
 
 /// A callback whose chosen methods panic, which is what UniFFI's generated code
-/// does when the Kotlin or Swift implementation throws.
+/// does when UniFFI reports a failure of the call, such as a Kotlin exception.
 #[derive(Default)]
 struct ThrowingCallback {
     chunk_size_throws: bool,
