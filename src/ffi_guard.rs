@@ -26,9 +26,21 @@ static RUNTIME: OnceCell<Runtime> = OnceCell::new();
 
 /// The shared Tokio runtime, created on first use.
 pub(crate) fn runtime() -> Result<&'static Runtime, String> {
-    RUNTIME
-        .get_or_try_init(Runtime::new)
-        .map_err(|e| format!("Runtime error: failed to create the Tokio runtime: {e}"))
+    init_runtime(&RUNTIME, Runtime::new)
+}
+
+/// Creates the runtime in `cell` with `build`. Tokio panics instead of
+/// returning an error when the OS refuses its first worker thread, so a panic
+/// is an error here too. A failed attempt leaves `cell` empty for the next call.
+fn init_runtime(
+    cell: &OnceCell<Runtime>,
+    build: impl FnOnce() -> std::io::Result<Runtime>,
+) -> Result<&Runtime, String> {
+    cell.get_or_try_init(|| match catch_unwind(AssertUnwindSafe(build)) {
+        Ok(built) => built.map_err(|e| e.to_string()),
+        Err(payload) => Err(format!("panicked: {}", panic_message(payload.as_ref()))),
+    })
+    .map_err(|e| format!("Runtime error: failed to create the Tokio runtime: {e}"))
 }
 
 /// The text of a panic payload, for `panic!("...")` and `panic!("{x}")` alike.
@@ -160,6 +172,32 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     struct Failure(String);
+
+    #[test]
+    fn init_runtime_turns_a_startup_panic_into_an_error_and_retries() {
+        let cell = OnceCell::new();
+
+        let panicked = init_runtime(&cell, || panic!("OS can't spawn worker thread"));
+        assert_eq!(
+            panicked.err().as_deref(),
+            Some("Runtime error: failed to create the Tokio runtime: panicked: OS can't spawn worker thread")
+        );
+        assert!(cell.get().is_none());
+
+        let failed = init_runtime(&cell, || Err(std::io::Error::other("no threads")));
+        assert_eq!(
+            failed.err().as_deref(),
+            Some("Runtime error: failed to create the Tokio runtime: no threads")
+        );
+        assert!(cell.get().is_none());
+
+        assert!(
+            init_runtime(&cell, || tokio::runtime::Builder::new_current_thread()
+                .build())
+            .is_ok()
+        );
+        assert!(cell.get().is_some());
+    }
 
     #[test]
     fn panic_message_reads_str_and_string_payloads() {
