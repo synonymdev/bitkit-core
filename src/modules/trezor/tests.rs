@@ -968,6 +968,8 @@ mod tests {
         throws: AtomicBool,
         /// Only `get_chunk_size` panics.
         chunk_size_throws: AtomicBool,
+        /// `close_device` reports a failure without throwing.
+        close_refused: AtomicBool,
         chunk_reads: AtomicUsize,
         chunk_writes: AtomicUsize,
     }
@@ -1023,6 +1025,13 @@ mod tests {
 
         fn close_device(&self, _path: String) -> TrezorTransportWriteResult {
             self.maybe_throw("close_device");
+            if self.close_refused.load(Ordering::SeqCst) {
+                return TrezorTransportWriteResult {
+                    success: false,
+                    error: "device busy".to_string(),
+                    error_code: None,
+                };
+            }
             Self::ok()
         }
 
@@ -1121,6 +1130,50 @@ mod tests {
         assert_eq!(
             close.error,
             "Trezor close_device callback panicked: close_device threw"
+        );
+    }
+
+    /// Keeps the warnings logged on this thread, so tests running in parallel
+    /// cannot add to what one test reads.
+    struct WarningLog;
+
+    thread_local! {
+        static WARNINGS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    impl log::Log for WarningLog {
+        fn enabled(&self, metadata: &log::Metadata) -> bool {
+            metadata.level() <= log::Level::Warn
+        }
+
+        fn log(&self, record: &log::Record) {
+            if self.enabled(record.metadata()) {
+                WARNINGS.with(|w| w.borrow_mut().push(record.args().to_string()));
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn test_transport_adapter_logs_a_close_the_app_refused() {
+        // Host tests install no other logger, so this one is the process logger.
+        let _ = log::set_logger(&WarningLog);
+        log::set_max_level(log::LevelFilter::Warn);
+
+        let callback = FakeTransportCallback::working();
+        callback.close_refused.store(true, Ordering::SeqCst);
+        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+
+        let close = adapter.close_device("usb:fake");
+
+        assert!(!close.success);
+        let warnings = WARNINGS.with(|w| w.borrow().clone());
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w == "[trezor] close_device(usb:fake) failed: device busy"),
+            "{warnings:?}"
         );
     }
 

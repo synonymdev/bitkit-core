@@ -338,6 +338,11 @@ impl TransportCallback for CallbackAdapter {
             "close_device",
             || {
                 let result = self.callback.close_device(path.to_string());
+                // `CallbackTransport::release` drops this result, so log a
+                // refused close here or the reason the handle stayed open is lost.
+                if !result.success {
+                    log::warn!("[trezor] close_device({path}) failed: {}", result.error);
+                }
                 CallbackResult {
                     success: result.success,
                     error: encode_callback_transport_error(result.error, result.error_code),
