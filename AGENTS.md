@@ -54,6 +54,7 @@ Kotlin and Swift reach this library through UniFFI, which catches a panic on the
 
 - Run spawned tasks with `ffi_guard::run_on_runtime` (or `run_on_runtime_or` for plain return values), never `.await.unwrap()` on a `JoinHandle`.
 - Run blocking work with `ffi_guard::run_blocking`, never a bare `spawn_blocking`. Wrap a `std::thread` body in `catch_unwind` and report the panic to whoever waits on the thread, and wrap calls into native or foreign callbacks (a UniFFI `with_foreign` listener included) with `ffi_guard::catch_panic`. Map each failure to the function's error type.
+- When a foreign callback has no error to return, map its panic to the value the caller reads as a failure or a cancel, never to one it would accept as an answer (an empty PIN, `PassphraseResponse::Standard`, a guessed chunk size).
 - Never let a panic leave an `extern "C"` / `extern "system"` function: Rust aborts the process.
 - Lock shared state with `ffi_guard::lock_or_recover` when the data stays valid after a panic, or map poisoning to a typed error. No `lock().unwrap()`.
 - Return a typed error for bad input or persisted data instead of `unwrap`, `expect`, indexing or `parse().unwrap()`. Keep `expect` for invariants the code itself guarantees, and say why in the message.
