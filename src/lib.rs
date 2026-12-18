@@ -150,7 +150,7 @@ fn lnurl_runtime_error(_message: String) -> lnurl::LnurlError {
     lnurl::LnurlError::RequestFailed
 }
 
-/// The error `wipe_all_databases` returns when its task fails.
+/// The `DbError` returned when the shared runtime cannot start or a database task fails.
 fn db_runtime_error(error_details: String) -> DbError {
     DbError::InitializationError { error_details }
 }
