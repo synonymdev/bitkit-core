@@ -260,6 +260,8 @@ fn registered_generation(watcher_id: &str) -> Option<u64> {
 }
 
 #[test]
+// `RecordingListener` reads the registry, which clears a poisoned lock.
+#[serial_test::serial(watcher_registry)]
 fn notify_listener_contains_a_panicking_listener() {
     notify_listener(
         &PanickingListener,
@@ -531,4 +533,16 @@ async fn start_watcher_reports_a_startup_failure_and_frees_the_id() {
     );
     assert!(listener.events().is_empty());
     assert_eq!(registered_generation(watcher_id), None);
+
+    // The caller removes the entry too, so wait for the worker thread to end
+    // (it drops its listener last): its own cleanup locks the registry and
+    // must not run during a later test.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    while Arc::strong_count(&listener) > 1 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "watcher thread still running"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
