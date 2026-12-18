@@ -3433,7 +3433,7 @@ pub fn paykit_route_filter_endpoints(
 
 /// Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
 /// the contact's endpoints, otherwise a service leg, or `None` with a reason. A bitcoin amount is
-/// ranked by Paykit's route solver in `request.mode` (cheapest by default). The user never picks
+/// ranked by the Paykit Router in `request.mode` (cheapest by default). The user never picks
 /// the route.
 #[uniffi::export]
 pub fn paykit_route_payment(

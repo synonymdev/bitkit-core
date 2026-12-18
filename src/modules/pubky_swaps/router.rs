@@ -11,7 +11,7 @@ use swap_common::messages::SwapOffer;
 use swap_common::SwapDirection;
 
 use paykit_lib::PaymentAmount;
-use paykit_solver::{rank, Atomicity, Candidate, Group};
+use paykit_router::{rank, Atomicity, Candidate, Group};
 
 use crate::modules::paykit_route::{self, network_label, sats, PaykitRouteMode};
 
@@ -66,10 +66,10 @@ pub(crate) fn indicative_fee(edge: &SwapRouteEdge, amount_sat: u64) -> u64 {
         .saturating_add(edge.onchain_fee_sat)
 }
 
-/// Reverse edges that deliver to `endpoint`, can lock `lock_sat`, stay within the client's fee
-/// cap (swap-common refuses a quote above it) and that the wallet can afford over Lightning,
-/// cheapest first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the solver's order instead,
-/// by `eta_s` within its premium over the cheapest for delivering `mode`'s amount, so a quicker
+/// Reverse edges that deliver to `endpoint`, can lock `lock_sat`, stay within the client's fee cap
+/// (swap-common refuses a quote above it) and that the wallet can afford over Lightning, cheapest
+/// first, at most [`FANOUT_BUDGET`]. In `fastest` they go in the Paykit Router's order instead, by
+/// `eta_s` within its premium over the cheapest for delivering `mode`'s amount, so a quicker
 /// provider is asked too, and the cheapest keeps the last place when it would miss the budget.
 pub(crate) fn rank_reverse_edges(
     edges: Vec<SwapRouteEdge>,
@@ -102,8 +102,8 @@ pub(crate) fn rank_reverse_edges(
     usable
 }
 
-/// `edges` in the order the solver ranks them in `fastest` for delivering `delivered_sat`, by
-/// indicative debit and `eta_s`; as given when it can't rank them.
+/// `edges` in the order the Paykit Router ranks them in `fastest` for delivering `delivered_sat`,
+/// by indicative debit and `eta_s`; as given when it can't rank them.
 fn fastest_first(
     edges: Vec<SwapRouteEdge>,
     lock_sat: u64,
@@ -143,14 +143,13 @@ fn fastest_first(
         .collect()
 }
 
-/// The best of a service leg and swap quotes that deliver the same amount, each with its
-/// expected seconds, ranked together as Paykit's route solver ranks them in `mode` (cheapest when
-/// none). In `cheapest` the one that debits least wins, and a hash-locked swap wins a tie with a
-/// leg, since the wallet trusts no one to complete it; so does a swap against a leg debiting
-/// another asset than bitcoin, which no rate prices. In `most_private` a swap beats a custodial
-/// leg. In `fastest` the quickest wins within the solver's premium over the cheapest: a leg's
-/// `eta_s` follows its endpoint's rail. A leg whose `atomicity` the solver doesn't know is
-/// ineligible.
+/// The best of a service leg and swap quotes that deliver the same amount, each with its expected
+/// seconds, ranked together as the Paykit Router ranks them in `mode` (cheapest when none). In
+/// `cheapest` the one that debits least wins, and a hash-locked swap wins a tie with a leg, since
+/// the wallet trusts no one to complete it; so does a swap against a leg debiting another asset
+/// than bitcoin, which no rate prices. In `most_private` a swap beats a custodial leg. In `fastest`
+/// the quickest wins within the Paykit Router's premium over the cheapest: a leg's `eta_s` follows
+/// its endpoint's rail. A leg whose `atomicity` the Paykit Router doesn't know is ineligible.
 pub(crate) fn cheaper_route(
     service: Option<ServiceRouteLeg>,
     swaps: Vec<(PubkySwapRouteQuote, u64)>,
@@ -202,7 +201,7 @@ pub(crate) fn cheaper_route(
 }
 
 /// Whether `service`, the leg in hand, ends `most_private`'s search before any swap provider is
-/// asked (solver-modes Section 4.3 item 2): the solver ranks it no worse than a swap on the
+/// asked (router-modes Section 4.3 item 2): the Paykit Router ranks it no worse than a swap on the
 /// privacy facts and then atomicity, the keys before cost, so a quote request would only tell
 /// one more provider about the payment. Every swap has the same facts, known before it is quoted.
 /// Never in the other modes, where a swap may still cost less or settle sooner.
@@ -239,8 +238,8 @@ pub(crate) fn ends_swap_discovery(
     first.is_some_and(|c| c.route_id == "0-service")
 }
 
-/// The solver's candidate for a service leg, or `None` when Gate 3 refuses its atomicity. A leg
-/// is custodial unless its atomicity says otherwise, and publishes one transaction at most.
+/// The Paykit Router's candidate for a service leg, or `None` when Gate 3 refuses its atomicity. A
+/// leg is custodial unless its atomicity says otherwise, and publishes one transaction at most.
 fn leg_candidate(
     route_id: String,
     leg: &ServiceRouteLeg,
@@ -257,8 +256,8 @@ fn leg_candidate(
     ))
 }
 
-/// The solver's candidate for a Pubky Swaps quote: hash-locked, and the provider's lockup and the
-/// wallet's claim are its on-chain transactions.
+/// The Paykit Router's candidate for a Pubky Swaps quote: hash-locked, and the provider's lockup
+/// and the wallet's claim are its on-chain transactions.
 fn swap_candidate(route_id: String, spend: Vec<PaymentAmount>, eta_s: Option<u64>) -> Candidate {
     routed_candidate(route_id, spend, eta_s, Atomicity::Hash, false, 2)
 }
@@ -523,7 +522,7 @@ mod tests {
 
     #[test]
     fn fastest_takes_a_quicker_quote_within_the_premium() {
-        // 50 sats dearer on a 20,000-sat payment is within the solver's 1% premium.
+        // 50 sats dearer on a 20,000-sat payment is within the Paykit Router's 1% premium.
         let quote = |fee, eta_s| (swap_quote(fee), eta_s);
         let pick = |mode, swaps: Vec<_>| match cheaper_route(None, swaps, mode, REGTEST) {
             Some(PaykitRoute::Swap { quote }) => quote.total_fee_sat,
