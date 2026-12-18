@@ -37,6 +37,7 @@ use super::router;
 use super::store::{self, SwapRecord};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
+use crate::ffi_guard::{join_error_message, lock_or_recover, run_blocking};
 use crate::modules::paykit_route::{self, PaykitRouteMode};
 use paykit_router::bitcoin::BITCOIN_CONFIRMATION_S;
 
@@ -58,7 +59,12 @@ const MAX_LIST_PAGES: usize = 100;
 const WAKE_CAPABILITY_VERSION: u16 = 1;
 
 /// Quotes the router fetched, kept until the wallet commits to one of them.
+///
+/// Locked with `lock_or_recover`: entries are inserted and removed whole, and a quote taken from
+/// here is checked again against the provider's contract before anything is saved or paid.
 static QUOTES: Lazy<Mutex<HashMap<String, CachedQuote>>> = Lazy::new(Default::default);
+
+const QUOTES_LOCK: &str = "pubky swaps quotes";
 
 #[derive(Clone)]
 struct CachedQuote {
@@ -368,10 +374,7 @@ async fn best_swap_route(
             (provider, offer)
         });
     }
-    while let Some(probe) = probes.join_next().await {
-        let Ok((provider, offer)) = probe else {
-            continue;
-        };
+    while let Some((provider, offer)) = next_joined(&mut probes, "offer probe").await {
         match offer {
             Ok(Ok(offer)) if bare_pubky(&offer.provider_pkarr) != provider => {
                 log::warn!("pubky swaps: {provider} answered with another provider's offer")
@@ -432,7 +435,7 @@ async fn best_swap_route(
     // Closing can take a while, and the quotes' margin would run down meanwhile.
     tokio::spawn(client.close());
 
-    let mut quotes = QUOTES.lock().unwrap();
+    let mut quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
     let now = now_unix();
     quotes.retain(|_, cached| !cached.quote.is_expired(now));
     let mut routes = vec![];
@@ -628,9 +631,7 @@ pub async fn commit_route(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
-    let cached = QUOTES
-        .lock()
-        .unwrap()
+    let cached = lock_or_recover(&QUOTES, QUOTES_LOCK)
         .get(&quote_id)
         .cloned()
         .ok_or_else(|| PubkySwapError::NotFound {
@@ -695,9 +696,7 @@ pub async fn commit_route(
 
     let tip = {
         let url = electrum_url.clone();
-        tokio::task::spawn_blocking(move || chain_tip(&url))
-            .await
-            .map_err(PubkySwapError::chain)??
+        run_blocking("chain tip", move || chain_tip(&url), PubkySwapError::chain).await?
     };
     let policy = policy(network);
     validate_accept(&accept, &quote, Some(tip), &policy).map_err(PubkySwapError::validation)?;
@@ -747,7 +746,7 @@ pub async fn commit_route(
         created_at_unix: now_unix(),
     };
     store::create(&record)?;
-    QUOTES.lock().unwrap().remove(&quote_id);
+    lock_or_recover(&QUOTES, QUOTES_LOCK).remove(&quote_id);
 
     Ok(PubkySwapRoutePayment {
         swap_id: record.swap_id,
@@ -1038,16 +1037,35 @@ fn is_refusal(error: &electrum_client::Error) -> bool {
 
 /// One advance at a time per swap, so two overlapping calls cannot save a stale record over the
 /// claim, while a slow call for one swap does not hold up the others.
+///
+/// Both the map and each swap's lock are taken over after a panic (`lock_or_recover`). A swap's
+/// lock guards no data: the holder works on a record it loaded from disk under the lock, and the
+/// store replaces a record's file whole. A holder that panicked has stopped, so the next one runs
+/// alone and starts from the last record saved, as it would after the app was killed at that
+/// point. Refusing the lock instead would stop the swap's claim until the app restarts.
 static ADVANCING: Lazy<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> =
     Lazy::new(Default::default);
+const ADVANCING_LOCK: &str = "pubky swaps advance";
 
 fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
-    ADVANCING
-        .lock()
-        .unwrap()
+    lock_or_recover(&ADVANCING, "pubky swaps advance list")
         .entry(swap_id.to_string())
         .or_default()
         .clone()
+}
+
+/// The next task of `tasks` that finished with a value, or `None` once all are done. A task that
+/// panicked or was cancelled is logged and skipped, so it never fails the caller.
+async fn next_joined<T: 'static>(tasks: &mut tokio::task::JoinSet<T>, what: &str) -> Option<T> {
+    loop {
+        match tasks.join_next().await? {
+            Ok(value) => return Some(value),
+            Err(error) => log::warn!(
+                "pubky swaps: {what} task failed: {}",
+                join_error_message(error)
+            ),
+        }
+    }
 }
 
 /// A swap on record whose claim the provider lists, and whose payment the wallet's node now
@@ -1067,7 +1085,7 @@ fn promote_listed_claim(
     }
     let swap_id = snapshot.accept.swap_id.to_string();
     let lock = advancing_lock(&swap_id);
-    let _advancing = lock.lock().unwrap();
+    let _advancing = lock_or_recover(&lock, ADVANCING_LOCK);
     let mut record = store::load(&swap_id)?;
     // The listed hash must be the record's own, derived from the wallet's keys.
     if record.claim_listed
@@ -1131,10 +1149,8 @@ pub async fn restore_swaps(
         });
     }
     let mut listings = vec![];
-    while let Some(list) = lists.join_next().await {
-        let Ok((provider, listing)) = list else {
-            continue;
-        };
+    // A provider whose task panicked stays in `pending`, and so is reported incomplete.
+    while let Some((provider, listing)) = next_joined(&mut lists, "swap list").await {
         pending.remove(&provider);
         if !listing.complete {
             report.incomplete_providers.push(provider.clone());
@@ -1415,14 +1431,17 @@ pub async fn advance_swap(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
-    tokio::task::spawn_blocking(move || {
-        let lock = advancing_lock(&swap_id);
-        let _advancing = lock.lock().unwrap();
-        let record = store::load(&swap_id)?;
-        advance_blocking(record, &mnemonic, bip39_passphrase.as_deref())
-    })
+    run_blocking(
+        "swap advance",
+        move || {
+            let lock = advancing_lock(&swap_id);
+            let _advancing = lock_or_recover(&lock, ADVANCING_LOCK);
+            let record = store::load(&swap_id)?;
+            advance_blocking(record, &mnemonic, bip39_passphrase.as_deref())
+        },
+        PubkySwapError::chain,
+    )
     .await
-    .map_err(PubkySwapError::chain)?
 }
 
 #[cfg(test)]
@@ -1637,6 +1656,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(pubky_swaps_store)]
     fn refuses_a_new_swap_that_reuses_a_saved_swap_id() {
         let dir = std::env::temp_dir().join(format!("pubky-swaps-{}", Uuid::new_v4()));
         store::init(dir.to_str().unwrap()).unwrap();
@@ -1656,6 +1676,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial(pubky_swaps_store)]
     fn marks_a_known_swap_once_its_payment_settles() {
         let dir = std::env::temp_dir().join(format!("pubky-swaps-{}", Uuid::new_v4()));
         store::init(dir.to_str().unwrap()).unwrap();
@@ -1690,6 +1711,131 @@ mod tests {
         let settled = wallet(true);
         promote_listed_claim(&snapshot, &restoring(&settled)).unwrap();
         assert!(store::load(&record.swap_id).unwrap().claim_listed);
+    }
+
+    const TEST_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    fn poison<T: Send>(mutex: &Mutex<T>) {
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(|| {
+                    let _guard = mutex.lock().unwrap();
+                    panic!("poison the lock");
+                })
+                .join();
+        });
+    }
+
+    /// A panic while the quote cache was locked used to make every later route and commit panic
+    /// on `lock().unwrap()`.
+    #[tokio::test]
+    async fn commit_reads_the_quote_cache_after_a_panic_poisoned_it() {
+        // Not asserted poisoned here: a routing test running beside this one may recover it first.
+        poison(&QUOTES);
+        let committed = tokio::time::timeout(
+            TEST_WAIT,
+            commit_route("no such quote".into(), String::new(), SEED.into(), None),
+        )
+        .await
+        .expect("commit_route answered in time");
+        assert!(
+            matches!(committed, Err(PubkySwapError::NotFound { ref error_details })
+                if error_details == "quote no such quote"),
+            "{committed:?}"
+        );
+        assert!(!QUOTES.is_poisoned());
+    }
+
+    /// A panic during an advance used to poison the swap's lock, and every later advance of that
+    /// swap panicked on a blocking thread instead of claiming.
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn advances_a_swap_after_a_panic_poisoned_its_locks() {
+        let dir = std::env::temp_dir().join(format!("pubky-swaps-{}", Uuid::new_v4()));
+        store::init(dir.to_str().unwrap()).unwrap();
+        let mut snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
+        snapshot.claim_observed_txid_hex = Some("ab".repeat(32));
+        let record = restore(&snapshot).expect("restored");
+        store::save(&record).unwrap();
+
+        let lock = advancing_lock(&record.swap_id);
+        poison(&lock);
+        poison(&ADVANCING);
+        assert!(lock.is_poisoned() && ADVANCING.is_poisoned());
+
+        // The restore path takes the same lock and still updates the record.
+        let paid = HashMap::from([(
+            snapshot.payment_hash_hex.clone(),
+            PubkySwapSentPayment {
+                payment_hash_hex: snapshot.payment_hash_hex.clone(),
+                amount_sat: 20_500,
+                settled: true,
+            },
+        )]);
+        let wallet = Restoring {
+            electrum_url: "",
+            payout_address: PAYOUT,
+            claim_fee_sat: 300,
+            network: bitcoin::Network::Regtest,
+            mnemonic: SEED,
+            passphrase: None,
+            paid: &paid,
+        };
+        promote_listed_claim(&snapshot, &wallet).unwrap();
+        assert!(store::load(&record.swap_id).unwrap().claim_listed);
+        assert!(!lock.is_poisoned() && !ADVANCING.is_poisoned());
+
+        // `advance_swap` gets past the lock and fails on its own terms: the record's Electrum
+        // URL is empty, so it stops at the chain with a typed error and saves nothing.
+        poison(&lock);
+        let advanced = tokio::time::timeout(
+            TEST_WAIT,
+            advance_swap(record.swap_id.clone(), SEED.into(), None),
+        )
+        .await
+        .expect("advance_swap answered in time");
+        assert!(
+            matches!(advanced, Err(PubkySwapError::Chain { .. })),
+            "{advanced:?}"
+        );
+        assert!(!lock.is_poisoned());
+
+        let missing = tokio::time::timeout(
+            TEST_WAIT,
+            advance_swap("no such swap".into(), SEED.into(), None),
+        )
+        .await
+        .expect("advance_swap answered in time");
+        assert!(
+            matches!(missing, Err(PubkySwapError::NotFound { .. })),
+            "{missing:?}"
+        );
+    }
+
+    /// One provider's probe or list task that panics is skipped: the others' answers still
+    /// arrive and the caller neither panics nor waits forever.
+    #[tokio::test]
+    async fn next_joined_skips_a_task_that_panicked() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for provider in ["first", "broken", "last"] {
+            tasks.spawn(async move {
+                if provider == "broken" {
+                    panic!("probe blew up");
+                }
+                provider
+            });
+        }
+        let mut answered = vec![];
+        let drained = tokio::time::timeout(TEST_WAIT, async {
+            while let Some(provider) = next_joined(&mut tasks, "test probe").await {
+                answered.push(provider);
+            }
+        })
+        .await;
+        assert!(drained.is_ok(), "the tasks did not finish in time");
+        answered.sort_unstable();
+        assert_eq!(answered, ["first", "last"]);
+        assert!(next_joined(&mut tasks, "test probe").await.is_none());
     }
 
     #[test]
@@ -1969,6 +2115,7 @@ mod live_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "needs a running regtest Pubky Swaps provider"]
+    #[serial_test::serial(pubky_swaps_store)]
     async fn routes_an_onchain_contact_through_the_provider_and_commits() {
         let provider = std::env::var("PUBKY_SWAPS_PROVIDER").unwrap();
         let electrum = std::env::var("PUBKY_SWAPS_ELECTRUM").unwrap();

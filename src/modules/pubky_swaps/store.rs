@@ -14,10 +14,17 @@ use swap_common::messages::{Quote, SwapAccept};
 use swap_common::paykit_cap::ContractReply;
 
 use super::errors::PubkySwapError;
+use crate::ffi_guard::lock_or_recover;
 
 /// The current base path; `init_db` may move it, like every other store it opens.
+///
+/// Read and written through a poisoned lock too: the path is replaced in one assignment, so a
+/// panic elsewhere cannot leave it half-written.
 static BASE: RwLock<Option<PathBuf>> = RwLock::new(None);
+/// One write at a time. It guards no data, and `write_atomic` leaves either the old file or the
+/// new one, so a panic under it leaves nothing to repair and the next writer takes the lock over.
 static LOCK: Mutex<()> = Mutex::new(());
+const LOCK_NAME: &str = "pubky swaps store";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwapRecord {
@@ -65,13 +72,15 @@ pub(crate) struct SwapRecord {
 pub(crate) fn init(base_path: &str) -> Result<(), PubkySwapError> {
     let dir = Path::new(base_path).join("pubky_swaps");
     fs::create_dir_all(&dir)?;
-    *BASE.write().unwrap() = Some(dir);
+    *BASE
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(dir);
     Ok(())
 }
 
 fn dir() -> Result<PathBuf, PubkySwapError> {
     BASE.read()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .ok_or_else(|| PubkySwapError::storage("Database not initialized. Call init_db first."))
 }
@@ -89,7 +98,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
 }
 
 pub(crate) fn save(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
     let path = dir()?.join(format!("{}.json", record.swap_id));
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
 }
@@ -97,7 +106,7 @@ pub(crate) fn save(record: &SwapRecord) -> Result<(), PubkySwapError> {
 /// Saves a new swap, refusing an id already on file: the provider names the id, so an acceptance
 /// that reused an earlier swap's would otherwise replace its contract, key index and saved claim.
 pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = LOCK.lock().unwrap();
+    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
     let path = dir()?.join(format!("{}.json", record.swap_id));
     if path.try_exists()? {
         return Err(PubkySwapError::storage(format!(
@@ -134,5 +143,48 @@ pub(crate) fn load(swap_id: &str) -> Result<SwapRecord, PubkySwapError> {
             error_details: swap_id.to_string(),
         }),
         Err(e) => Err(e.into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic while a store lock was held used to poison it, and every later save, load or
+    /// `init_db` panicked on `unwrap()`.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn store_locks_recover_after_a_panic() {
+        let base = std::env::temp_dir().join(format!("pubky-swaps-{}", uuid::Uuid::new_v4()));
+        init(base.to_str().unwrap()).unwrap();
+        let _ = std::thread::spawn(|| {
+            let _base = BASE.write().unwrap();
+            let _writing = LOCK.lock().unwrap();
+            panic!("poison the store locks");
+        })
+        .join();
+        assert!(BASE.is_poisoned() && LOCK.is_poisoned());
+
+        // The path set before the panic is still the one in use.
+        assert_eq!(dir().unwrap(), base.join("pubky_swaps"));
+        assert!(matches!(
+            load("missing"),
+            Err(PubkySwapError::NotFound { .. })
+        ));
+        let path = dir().unwrap().join("probe.json");
+        {
+            let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+            write_atomic(&path, b"{}").unwrap();
+        }
+        assert!(!LOCK.is_poisoned());
+        assert_eq!(fs::read(&path).unwrap(), b"{}");
+        // No record parses from the probe file, and listing skips it instead of failing.
+        assert!(list().unwrap().is_empty());
+
+        // `init_db` can still move the store.
+        let moved = std::env::temp_dir().join(format!("pubky-swaps-{}", uuid::Uuid::new_v4()));
+        init(moved.to_str().unwrap()).unwrap();
+        assert_eq!(dir().unwrap(), moved.join("pubky_swaps"));
+        BASE.clear_poison();
     }
 }
