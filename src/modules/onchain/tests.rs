@@ -887,18 +887,14 @@ mod tests {
         .await
         .expect("scan_legacy_rn_native_segwit_recovery_funds returns");
 
-        for message in [
-            balances.unwrap_err().to_string(),
-            scan.unwrap_err().to_string(),
-        ] {
-            assert!(
-                message.starts_with("Sweep operation failed: "),
-                "unexpected error: {message}"
-            );
-            assert!(
-                !message.contains("task panicked") && !message.contains("task was cancelled"),
-                "the task's own error was replaced: {message}"
-            );
+        for error in [balances.unwrap_err(), scan.unwrap_err()] {
+            match error {
+                SweepError::SweepFailed(details) => assert!(
+                    details.starts_with("Failed to connect to Electrum: "),
+                    "the task's own error was replaced: {details}"
+                ),
+                other => panic!("Expected SweepFailed, got: {other:?}"),
+            }
         }
     }
 
