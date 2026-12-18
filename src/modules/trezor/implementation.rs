@@ -9,8 +9,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use crate::ffi_guard::catch_panic;
-
 use crate::modules::trezor::{
     TrezorAddressResponse, TrezorCoinType, TrezorDeviceInfo, TrezorError, TrezorFeatures,
     TrezorGetAddressParams, TrezorGetPublicKeyParams, TrezorPublicKeyResponse,
@@ -236,10 +234,16 @@ fn guard_callback<T>(
     call: impl FnOnce() -> T,
     on_panic: impl FnOnce(String) -> T,
 ) -> T {
-    match catch_panic(|| Ok(call()), |message| message) {
+    // `catch_unwind` directly rather than `catch_panic`, so each panic is
+    // logged once, with the method named: the library retries some calls tens
+    // of times per operation.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
         Ok(value) => value,
-        Err(message) => {
-            let message = format!("Trezor {method} callback {message}");
+        Err(payload) => {
+            let message = format!(
+                "Trezor {method} callback panicked: {}",
+                crate::ffi_guard::panic_message(payload.as_ref())
+            );
             log::error!("{message}");
             on_panic(message)
         }
