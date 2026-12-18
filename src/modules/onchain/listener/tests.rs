@@ -277,6 +277,7 @@ fn notify_listener_contains_a_panicking_listener() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_before_init_reports_a_watcher_error_and_cleans_up() {
     let watcher_id = "guard-panic-before-init";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -304,6 +305,7 @@ fn watcher_thread_panic_before_init_reports_a_watcher_error_and_cleans_up() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_after_init_tells_the_listener_and_cleans_up() {
     let watcher_id = "guard-panic-after-init";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -342,6 +344,7 @@ fn watcher_thread_panic_after_init_tells_the_listener_and_cleans_up() {
 /// A stop that lands after the thread read the shutdown flag still removed the
 /// entry first; the thread must not report a panic for a watcher already stopped.
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_racing_a_stop_sends_no_event() {
     let watcher_id = "guard-panic-racing-stop";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -367,6 +370,7 @@ fn watcher_thread_panic_racing_a_stop_sends_no_event() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_after_init_survives_a_panicking_listener() {
     let watcher_id = "guard-panic-after-init-bad-listener";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -389,6 +393,7 @@ fn watcher_thread_panic_after_init_survives_a_panicking_listener() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_after_stop_sends_no_event() {
     let watcher_id = "guard-panic-after-stop";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -413,6 +418,7 @@ fn watcher_thread_panic_after_stop_sends_no_event() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_panic_leaves_a_newer_watcher_with_the_same_id() {
     let watcher_id = "guard-panic-newer-generation";
     let (old_generation, old_shutdown_rx) = register_test_watcher(watcher_id);
@@ -434,6 +440,7 @@ fn watcher_thread_panic_leaves_a_newer_watcher_with_the_same_id() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_thread_without_a_panic_reports_what_the_body_reported() {
     let watcher_id = "guard-no-panic";
     let (generation, shutdown_rx) = register_test_watcher(watcher_id);
@@ -464,15 +471,20 @@ fn watcher_thread_without_a_panic_reports_what_the_body_reported() {
 }
 
 #[test]
+#[serial_test::serial(watcher_registry)]
 fn watcher_registry_recovers_from_a_poisoned_lock() {
+    // Register before poisoning, so `stop_watcher` is the first to take the
+    // poisoned lock. Every test that locks the registry is serialized on
+    // `watcher_registry`, so none can clear the poison in between.
+    let (_, shutdown_rx) = register_test_watcher("guard-poisoned-stop");
     let _ = std::thread::spawn(|| {
         let _guard = get_watchers().lock();
         panic!("poison the watcher registry");
     })
     .join();
+    assert!(get_watchers().is_poisoned());
 
     // Start, stop and cleanup paths all go through `lock_watchers`.
-    let (_, shutdown_rx) = register_test_watcher("guard-poisoned-stop");
     stop_watcher("guard-poisoned-stop").unwrap();
     assert_eq!(registered_generation("guard-poisoned-stop"), None);
     assert!(*shutdown_rx.borrow());
@@ -490,6 +502,7 @@ fn refused_electrum_url() -> String {
 }
 
 #[tokio::test]
+#[serial_test::serial(watcher_registry)]
 async fn start_watcher_reports_a_startup_failure_and_frees_the_id() {
     let watcher_id = "guard-start-refused";
     let mut xpub = ExtendedPubKey::from_str(TEST_TPUB).unwrap();
