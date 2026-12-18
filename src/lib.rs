@@ -21,6 +21,7 @@ fn init_android_logger() {
     });
 }
 
+mod ffi_guard;
 mod modules;
 
 use once_cell::sync::OnceCell;
@@ -109,12 +110,12 @@ pub use modules::usdt::{
     UsdtWallet,
 };
 
+use crate::ffi_guard::{lock_or_recover, run_on_runtime, run_on_runtime_or, JoinOutcome};
 use bip39::Mnemonic;
 use bitcoin::bip32::Xpriv;
 use bitcoin::Network as BitcoinNetwork;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex as StdMutex};
-use tokio::runtime::Runtime;
 use tokio::sync::Mutex as TokioMutex;
 
 pub struct DatabaseConnections {
@@ -127,28 +128,40 @@ pub struct AsyncDatabaseConnections {
 // Two separate global states for sync and async connections
 static DB: OnceCell<StdMutex<DatabaseConnections>> = OnceCell::new();
 static ASYNC_DB: OnceCell<TokioMutex<AsyncDatabaseConnections>> = OnceCell::new();
-static RUNTIME: OnceCell<Runtime> = OnceCell::new();
 static TREZOR_MANAGER: OnceCell<TrezorManager> = OnceCell::new();
 static JADE_MANAGER: OnceCell<JadeManager> = OnceCell::new();
-
-fn ensure_runtime() -> &'static Runtime {
-    RUNTIME.get_or_init(|| Runtime::new().expect("Failed to create Tokio runtime"))
-}
 
 /// Helper function to get a reference to the activity database connections
 fn get_activity_db() -> Result<std::sync::MutexGuard<'static, DatabaseConnections>, ActivityError> {
     let cell = DB.get().ok_or(ActivityError::ConnectionError {
         error_details: "Database not initialized. Call init_db first.".to_string(),
     })?;
-    Ok(cell.lock().unwrap())
+    Ok(lock_or_recover(cell, "activity database"))
+}
+
+/// The error an exported `decode` returns when its task fails. The variant has
+/// no message; `run_on_runtime` logs it.
+fn decode_runtime_error(_message: String) -> DecodingError {
+    DecodingError::RequestFailed
+}
+
+/// The error the exported LNURL calls return when their task fails.
+fn lnurl_runtime_error(_message: String) -> lnurl::LnurlError {
+    lnurl::LnurlError::RequestFailed
+}
+
+/// The `DbError` returned when the shared runtime cannot start or a database task fails.
+fn db_runtime_error(error_details: String) -> DbError {
+    DbError::InitializationError { error_details }
 }
 
 #[uniffi::export]
 pub async fn decode(invoice: String) -> Result<Scanner, DecodingError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { Scanner::decode(invoice).await })
-        .await
-        .unwrap()
+    run_on_runtime(
+        async move { Scanner::decode(invoice).await },
+        decode_runtime_error,
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -156,10 +169,11 @@ pub async fn get_lnurl_invoice(
     address: String,
     amount_satoshis: u64,
 ) -> Result<String, lnurl::LnurlError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { lnurl::get_lnurl_invoice(&address, amount_satoshis).await })
-        .await
-        .unwrap()
+    run_on_runtime(
+        async move { lnurl::get_lnurl_invoice(&address, amount_satoshis).await },
+        lnurl_runtime_error,
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -168,12 +182,11 @@ pub async fn get_lnurl_invoice_for_pay_data(
     amount_msats: u64,
     comment: Option<String>,
 ) -> Result<String, lnurl::LnurlError> {
-    let rt = ensure_runtime();
-    rt.spawn(
+    run_on_runtime(
         async move { lnurl::get_lnurl_invoice_for_pay_data(data, amount_msats, comment).await },
+        lnurl_runtime_error,
     )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
@@ -250,10 +263,11 @@ pub async fn lnurl_auth(
         hashing_key: hashing_key_bytes,
     };
 
-    let rt = ensure_runtime();
-    rt.spawn(async move { lnurl::lnurl_auth(params).await })
-        .await
-        .unwrap()
+    run_on_runtime(
+        async move { lnurl::lnurl_auth(params).await },
+        lnurl_runtime_error,
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -385,18 +399,19 @@ pub async fn check_sweepable_balances(
     bip39_passphrase: Option<String>,
     electrum_url: String,
 ) -> Result<SweepableBalances, SweepError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        onchain::BitcoinAddressValidator::check_sweepable_balances(
-            &mnemonic_phrase,
-            network.unwrap_or(Network::Bitcoin).into(),
-            bip39_passphrase.as_deref(),
-            &electrum_url,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            onchain::BitcoinAddressValidator::check_sweepable_balances(
+                &mnemonic_phrase,
+                network.unwrap_or(Network::Bitcoin).into(),
+                bip39_passphrase.as_deref(),
+                &electrum_url,
+            )
+            .await
+        },
+        SweepError::SweepFailed,
+    )
     .await
-    .unwrap()
 }
 
 // One-time legacy React Native close recovery exports.
@@ -408,19 +423,20 @@ pub async fn scan_legacy_rn_native_segwit_recovery_funds(
     index_limit: u32,
     bip39_passphrase: Option<String>,
 ) -> Result<LegacyRnCloseRecoveryScanResult, SweepError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        onchain::BitcoinAddressValidator::scan_legacy_rn_native_segwit_recovery_funds(
-            &mnemonic_phrase,
-            network.unwrap_or(Network::Bitcoin).into(),
-            &electrum_url,
-            index_limit,
-            bip39_passphrase.as_deref(),
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            onchain::BitcoinAddressValidator::scan_legacy_rn_native_segwit_recovery_funds(
+                &mnemonic_phrase,
+                network.unwrap_or(Network::Bitcoin).into(),
+                &electrum_url,
+                index_limit,
+                bip39_passphrase.as_deref(),
+            )
+            .await
+        },
+        SweepError::SweepFailed,
+    )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
@@ -433,21 +449,22 @@ pub async fn prepare_legacy_rn_native_segwit_recovery_sweep(
     index_limit: u32,
     bip39_passphrase: Option<String>,
 ) -> Result<LegacyRnCloseRecoverySweepPreview, SweepError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        onchain::BitcoinAddressValidator::prepare_legacy_rn_native_segwit_recovery_sweep(
-            &mnemonic_phrase,
-            network.unwrap_or(Network::Bitcoin).into(),
-            &electrum_url,
-            &destination_address,
-            fee_rate_sats_per_vbyte,
-            index_limit,
-            bip39_passphrase.as_deref(),
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            onchain::BitcoinAddressValidator::prepare_legacy_rn_native_segwit_recovery_sweep(
+                &mnemonic_phrase,
+                network.unwrap_or(Network::Bitcoin).into(),
+                &electrum_url,
+                &destination_address,
+                fee_rate_sats_per_vbyte,
+                index_limit,
+                bip39_passphrase.as_deref(),
+            )
+            .await
+        },
+        SweepError::SweepFailed,
+    )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
@@ -459,20 +476,21 @@ pub async fn prepare_sweep_transaction(
     destination_address: String,
     fee_rate_sats_per_vbyte: Option<u32>,
 ) -> Result<SweepTransactionPreview, SweepError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        onchain::BitcoinAddressValidator::prepare_sweep_transaction(
-            &mnemonic_phrase,
-            network.unwrap_or(Network::Bitcoin).into(),
-            bip39_passphrase.as_deref(),
-            &electrum_url,
-            &destination_address,
-            fee_rate_sats_per_vbyte,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            onchain::BitcoinAddressValidator::prepare_sweep_transaction(
+                &mnemonic_phrase,
+                network.unwrap_or(Network::Bitcoin).into(),
+                bip39_passphrase.as_deref(),
+                &electrum_url,
+                &destination_address,
+                fee_rate_sats_per_vbyte,
+            )
+            .await
+        },
+        SweepError::SweepFailed,
+    )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
@@ -483,31 +501,33 @@ pub async fn broadcast_sweep_transaction(
     bip39_passphrase: Option<String>,
     electrum_url: String,
 ) -> Result<SweepResult, SweepError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        onchain::BitcoinAddressValidator::broadcast_sweep_transaction(
-            &psbt,
-            &mnemonic_phrase,
-            network.unwrap_or(Network::Bitcoin).into(),
-            bip39_passphrase.as_deref(),
-            &electrum_url,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            onchain::BitcoinAddressValidator::broadcast_sweep_transaction(
+                &psbt,
+                &mnemonic_phrase,
+                network.unwrap_or(Network::Bitcoin).into(),
+                bip39_passphrase.as_deref(),
+                &electrum_url,
+            )
+            .await
+        },
+        SweepError::SweepFailed,
+    )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
 pub fn init_db(base_path: String) -> Result<String, DbError> {
     // Initialize sync database state
-    DB.get_or_init(|| StdMutex::new(DatabaseConnections { activity_db: None }));
+    let sync_db = DB.get_or_init(|| StdMutex::new(DatabaseConnections { activity_db: None }));
 
     // Initialize async database state
-    ASYNC_DB.get_or_init(|| TokioMutex::new(AsyncDatabaseConnections { blocktank_db: None }));
+    let async_db =
+        ASYNC_DB.get_or_init(|| TokioMutex::new(AsyncDatabaseConnections { blocktank_db: None }));
 
     // Create runtime for async operations
-    let rt = ensure_runtime();
+    let rt = ffi_guard::runtime().map_err(db_runtime_error)?;
     // Create database connections
     let activity_db = ActivityDB::new(&format!("{}/activity.db", base_path))?;
     let blocktank_db = rt
@@ -518,13 +538,12 @@ pub fn init_db(base_path: String) -> Result<String, DbError> {
 
     // Initialize sync database
     {
-        let mut guard = DB.get().unwrap().lock().unwrap();
+        let mut guard = lock_or_recover(sync_db, "activity database");
         guard.activity_db = Some(activity_db);
     }
 
     // Initialize async database
     {
-        let async_db = ASYNC_DB.get().unwrap();
         rt.block_on(async {
             let mut guard = async_db.lock().await;
             guard.blocktank_db = Some(blocktank_db);
@@ -1106,59 +1125,53 @@ pub fn wipe_all_closed_channels() -> Result<(), ActivityError> {
 
 #[uniffi::export]
 pub async fn update_blocktank_url(new_url: String) -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
     // Use spawn_blocking instead of block_on to avoid deadlocks
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let mut guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_mut()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        db.update_blocktank_url(&new_url).await
-    })
+            let mut guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_mut()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
+            db.update_blocktank_url(&new_url).await
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn get_info(refresh: Option<bool>) -> Result<Option<IBtInfo>, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
 
-        let onchain = if refresh.unwrap_or(false) {
-            Some(db.fetch_and_store_info().await?)
-        } else {
-            db.get_info().await?
-        };
-        Ok(onchain.map(|onchain| IBtInfo {
-            onchain: onchain.into(),
-        }))
-    })
+            let onchain = if refresh.unwrap_or(false) {
+                Some(db.fetch_and_store_info().await?)
+            } else {
+                db.get_info().await?
+            };
+            Ok(onchain.map(|onchain| IBtInfo {
+                onchain: onchain.into(),
+            }))
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
@@ -1166,29 +1179,26 @@ pub async fn get_orders(
     order_ids: Option<Vec<String>>,
     filter: Option<BtOrderState2>,
 ) -> Result<Vec<IBtOrder>, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
 
-        db.get_orders(order_ids.as_deref(), filter.map(|f| f.into()))
-            .await
-            .map(|orders| orders.into_iter().map(|order| order.into()).collect())
-    })
+            db.get_orders(order_ids.as_deref(), filter.map(|f| f.into()))
+                .await
+                .map(|orders| orders.into_iter().map(|order| order.into()).collect())
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
@@ -1196,29 +1206,26 @@ pub async fn get_cjit_entries(
     entry_ids: Option<Vec<String>>,
     filter: Option<CJitStateEnum>,
 ) -> Result<Vec<ICJitEntry>, BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
 
-        db.get_cjit_entries(entry_ids.as_deref(), filter.map(|f| f.into()))
-            .await
-            .map(|entries| entries.into_iter().map(|entry| entry.into()).collect())
-    })
+            db.get_cjit_entries(entry_ids.as_deref(), filter.map(|f| f.into()))
+                .await
+                .map(|entries| entries.into_iter().map(|entry| entry.into()).collect())
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
@@ -1328,113 +1335,103 @@ pub fn wipe_all_transaction_details() -> Result<(), ActivityError> {
 
 #[uniffi::export]
 pub async fn blocktank_wipe_all() -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        db.wipe_all().await
-    })
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
+            db.wipe_all().await
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap()
 }
 
 #[uniffi::export]
 pub async fn upsert_info(info: IBtInfo) -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        let onchain: rust_blocktank_client::IBtInfoOnchain = info.onchain.into();
-        db.upsert_info(&onchain).await
-    })
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
+            let onchain: rust_blocktank_client::IBtInfoOnchain = info.onchain.into();
+            db.upsert_info(&onchain).await
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn upsert_orders(orders: Vec<IBtOrder>) -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
 
-        let external_orders: Vec<rust_blocktank_client::IBtOrder> =
-            orders.into_iter().map(|order| order.into()).collect();
-        db.upsert_orders(&external_orders).await
-    })
+            let external_orders: Vec<rust_blocktank_client::IBtOrder> =
+                orders.into_iter().map(|order| order.into()).collect();
+            db.upsert_orders(&external_orders).await
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn upsert_cjit_entries(entries: Vec<ICJitEntry>) -> Result<(), BlocktankError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(BlocktankError::ConnectionError {
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(BlocktankError::ConnectionError {
                 error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(BlocktankError::ConnectionError {
+                    error_details: "Database not initialized. Call init_db first.".to_string(),
+                })?;
 
-        let external_entries: Vec<rust_blocktank_client::ICJitEntry> =
-            entries.into_iter().map(|e| e.into()).collect();
-        db.upsert_cjit_entries(&external_entries).await
-    })
+            let external_entries: Vec<rust_blocktank_client::ICJitEntry> =
+                entries.into_iter().map(|e| e.into()).collect();
+            db.upsert_cjit_entries(&external_entries).await
+        },
+        |error_details| BlocktankError::ConnectionError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(BlocktankError::ConnectionError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn wipe_all_databases() -> Result<String, DbError> {
-    let rt = ensure_runtime();
-
     // Wipe activity database - require it to be initialized
     {
         let cell = DB.get().ok_or(DbError::InitializationError {
             error_details: "Database not initialized. Call init_db first.".to_string(),
         })?;
-        let mut guard = cell.lock().unwrap();
+        let mut guard = lock_or_recover(cell, "activity database");
         let db = guard
             .activity_db
             .as_mut()
@@ -1447,27 +1444,29 @@ pub async fn wipe_all_databases() -> Result<String, DbError> {
     }
 
     // Wipe blocktank database - require it to be initialized
-    rt.spawn(async move {
-        let cell = ASYNC_DB.get().ok_or(DbError::InitializationError {
-            error_details: "Database not initialized. Call init_db first.".to_string(),
-        })?;
-        let guard = cell.lock().await;
-        let db = guard
-            .blocktank_db
-            .as_ref()
-            .ok_or(DbError::InitializationError {
-                error_details: "Blocktank database not initialized. Call init_db first."
-                    .to_string(),
+    run_on_runtime(
+        async move {
+            let cell = ASYNC_DB.get().ok_or(DbError::InitializationError {
+                error_details: "Database not initialized. Call init_db first.".to_string(),
             })?;
-        db.wipe_all()
-            .await
-            .map_err(|e| DbError::InitializationError {
-                error_details: format!("Failed to wipe blocktank database: {}", e),
-            })?;
-        Ok::<(), DbError>(())
-    })
-    .await
-    .unwrap()?;
+            let guard = cell.lock().await;
+            let db = guard
+                .blocktank_db
+                .as_ref()
+                .ok_or(DbError::InitializationError {
+                    error_details: "Blocktank database not initialized. Call init_db first."
+                        .to_string(),
+                })?;
+            db.wipe_all()
+                .await
+                .map_err(|e| DbError::InitializationError {
+                    error_details: format!("Failed to wipe blocktank database: {}", e),
+                })?;
+            Ok::<(), DbError>(())
+        },
+        db_runtime_error,
+    )
+    .await?;
 
     Ok("All databases wiped successfully".to_string())
 }
@@ -1483,50 +1482,38 @@ pub fn resolve_pubky_url(uri: String) -> Result<String, PubkyError> {
 
 #[uniffi::export]
 pub async fn fetch_pubky_file(uri: String) -> Result<Vec<u8>, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::fetch_pubky_file(uri).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::ResolutionFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::fetch_pubky_file(uri).await },
+        |reason| PubkyError::ResolutionFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
 pub async fn start_pubky_auth(caps: String) -> Result<String, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::start_pubky_auth(caps).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::AuthFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::start_pubky_auth(caps).await },
+        |reason| PubkyError::AuthFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
 pub async fn cancel_pubky_auth() -> Result<(), PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::cancel_pubky_auth().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::AuthFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::cancel_pubky_auth().await },
+        |reason| PubkyError::AuthFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
 pub async fn complete_pubky_auth() -> Result<String, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::complete_pubky_auth().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::AuthFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::complete_pubky_auth().await },
+        |reason| PubkyError::AuthFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -1543,52 +1530,38 @@ pub async fn approve_pubky_auth(
     auth_url: String,
     secret_key_hex: String,
 ) -> Result<(), PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(
+    run_on_runtime(
         async move { crate::modules::pubky::approve_pubky_auth(auth_url, secret_key_hex).await },
+        |reason| PubkyError::AuthFailed { reason },
     )
     .await
-    .unwrap_or_else(|e| {
-        Err(PubkyError::AuthFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::fetch_pubky_profile(public_key).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::FetchFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::fetch_pubky_profile(public_key).await },
+        |reason| PubkyError::FetchFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::fetch_pubky_contacts(public_key).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::FetchFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::fetch_pubky_contacts(public_key).await },
+        |reason| PubkyError::FetchFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
 pub async fn fetch_pubky_file_string(uri: String) -> Result<String, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::fetch_pubky_file_string(uri).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::FetchFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::fetch_pubky_file_string(uri).await },
+        |reason| PubkyError::FetchFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -1607,29 +1580,27 @@ pub async fn pubky_sign_up(
     homeserver_public_key_z32: String,
     signup_code: Option<String>,
 ) -> Result<String, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::pubky::pubky_sign_up(secret_key_hex, homeserver_public_key_z32, signup_code)
+    run_on_runtime(
+        async move {
+            crate::modules::pubky::pubky_sign_up(
+                secret_key_hex,
+                homeserver_public_key_z32,
+                signup_code,
+            )
             .await
-    })
+        },
+        |reason| PubkyError::AuthFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(PubkyError::AuthFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
 pub async fn pubky_sign_in(secret_key_hex: String) -> Result<String, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::pubky_sign_in(secret_key_hex).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::AuthFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::pubky_sign_in(secret_key_hex).await },
+        |reason| PubkyError::AuthFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -1638,16 +1609,9 @@ pub async fn pubky_session_put(
     path: String,
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
+    run_on_runtime(async move {
         crate::modules::pubky::pubky_session_put(session_secret, path, content).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(PubkyError::WriteFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
+    }, |reason| PubkyError::WriteFailed { reason }).await
 }
 
 /// Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
@@ -1669,14 +1633,11 @@ pub async fn pubky_session_get(
 
 #[uniffi::export]
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::pubky::pubky_session_delete(session_secret, path).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(PubkyError::WriteFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::pubky::pubky_session_delete(session_secret, path).await },
+        |reason| PubkyError::WriteFailed { reason },
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -1685,16 +1646,13 @@ pub async fn pubky_put_with_secret_key(
     path: String,
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::pubky::pubky_put_with_secret_key(secret_key_hex, path, content).await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::pubky::pubky_put_with_secret_key(secret_key_hex, path, content).await
+        },
+        |reason| PubkyError::WriteFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(PubkyError::WriteFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 #[uniffi::export]
@@ -1702,16 +1660,11 @@ pub async fn pubky_session_list(
     session_secret: String,
     dir_path: String,
 ) -> Result<Vec<String>, PubkyError> {
-    let rt = ensure_runtime();
-    rt.spawn(
+    run_on_runtime(
         async move { crate::modules::pubky::pubky_session_list(session_secret, dir_path).await },
+        |reason| PubkyError::FetchFailed { reason },
     )
     .await
-    .unwrap_or_else(|e| {
-        Err(PubkyError::FetchFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 // ============================================================================
@@ -1726,10 +1679,7 @@ where
     E: Send + 'static,
     F: std::future::Future<Output = Result<T, E>> + Send + 'static,
 {
-    ensure_runtime()
-        .spawn(future)
-        .await
-        .unwrap_or_else(|e| Err(runtime_error(format!("Runtime error: {e}"))))
+    run_on_runtime(future, runtime_error).await
 }
 
 /// Run a Pubky read on the shared runtime, stopped when the caller drops the
@@ -1747,10 +1697,12 @@ where
             self.0.abort();
         }
     }
-    let mut task = AbortOnDrop(ensure_runtime().spawn(future));
-    (&mut task.0)
-        .await
-        .unwrap_or_else(|e| Err(pubky_runtime_error(format!("Runtime error: {e}"))))
+    let runtime = match ffi_guard::runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => return Err(pubky_runtime_error(message)),
+    };
+    let mut task = AbortOnDrop(runtime.spawn(future));
+    (&mut task.0).await.or_task_error(pubky_runtime_error)
 }
 
 fn pubky_runtime_error(reason: String) -> PubkyError {
@@ -1960,10 +1912,11 @@ pub async fn pubky_await_grant_auth(
 /// for later awaits.
 #[uniffi::export]
 pub async fn pubky_cancel_grant_auth(request_id: String) -> bool {
-    ensure_runtime()
-        .spawn(crate::modules::pubky::pubky_cancel_grant_auth(request_id))
-        .await
-        .unwrap_or(false)
+    run_on_runtime_or(
+        crate::modules::pubky::pubky_cancel_grant_auth(request_id),
+        false,
+    )
+    .await
 }
 
 /// Deliver a signed app-defined claim, then approve a Pubky grant auth URL.
@@ -2184,14 +2137,11 @@ pub fn wake_decrypt_v1(
 /// Read the gateway's audience, clock and version.
 #[uniffi::export]
 pub async fn wake_server_info(gateway_url: String) -> Result<WakeServerInfo, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_server_info(gateway_url).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_server_info(gateway_url).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// Register the device, or update its registration, with one proof per identity.
@@ -2201,14 +2151,11 @@ pub async fn wake_register(
     request: WakeRegistrationRequest,
     proofs: Vec<WakeIdentityProof>,
 ) -> Result<WakeRegistration, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_register(gateway_url, request, proofs).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_register(gateway_url, request, proofs).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// Acknowledge a wake by the id from its envelope.
@@ -2219,16 +2166,13 @@ pub async fn wake_ack(
     wake_id: String,
     outcome: WakeAckOutcome,
 ) -> Result<(), WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::wake::wake_ack(gateway_url, device_secret, wake_id, outcome).await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::wake::wake_ack(gateway_url, device_secret, wake_id, outcome).await
+        },
+        |reason| WakeError::RequestFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Mark the app as in use for `ttl_secs` (clamped to 15..=300). Returns the expiry, unix seconds.
@@ -2238,16 +2182,13 @@ pub async fn wake_set_presence(
     device_secret: String,
     ttl_secs: u32,
 ) -> Result<u64, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::wake::wake_set_presence(gateway_url, device_secret, ttl_secs).await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::wake::wake_set_presence(gateway_url, device_secret, ttl_secs).await
+        },
+        |reason| WakeError::RequestFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// End presence early.
@@ -2256,16 +2197,11 @@ pub async fn wake_clear_presence(
     gateway_url: String,
     device_secret: String,
 ) -> Result<(), WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(
+    run_on_runtime(
         async move { crate::modules::wake::wake_clear_presence(gateway_url, device_secret).await },
+        |reason| WakeError::RequestFailed { reason },
     )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Replace the device's topics. Returns the stored topics and the exact names the gateway does not know.
@@ -2275,16 +2211,9 @@ pub async fn wake_set_topics(
     device_secret: String,
     topics: Vec<String>,
 ) -> Result<WakeSubscription, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
+    run_on_runtime(async move {
         crate::modules::wake::wake_set_topics(gateway_url, device_secret, topics).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
+    }, |reason| WakeError::RequestFailed { reason }).await
 }
 
 /// Read the device as the gateway stores it.
@@ -2293,14 +2222,11 @@ pub async fn wake_get_device(
     gateway_url: String,
     device_secret: String,
 ) -> Result<WakeDevice, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_get_device(gateway_url, device_secret).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_get_device(gateway_url, device_secret).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// Send the gateway's built-in `wake.test` to this device alone. Returns the queued wake's id.
@@ -2309,40 +2235,31 @@ pub async fn wake_send_test(
     gateway_url: String,
     device_secret: String,
 ) -> Result<String, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_send_test(gateway_url, device_secret).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_send_test(gateway_url, device_secret).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// Unregister the device and revoke its secret.
 #[uniffi::export]
 pub async fn wake_unregister(gateway_url: String, device_secret: String) -> Result<(), WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_unregister(gateway_url, device_secret).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_unregister(gateway_url, device_secret).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// List the topics devices can subscribe to.
 #[uniffi::export]
 pub async fn wake_list_topics(gateway_url: String) -> Result<Vec<WakeTopic>, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { crate::modules::wake::wake_list_topics(gateway_url).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(WakeError::RequestFailed {
-                reason: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { crate::modules::wake::wake_list_topics(gateway_url).await },
+        |reason| WakeError::RequestFailed { reason },
+    )
+    .await
 }
 
 /// Let peers wake `recipient`, an identity this device registered, on the peer
@@ -2360,25 +2277,22 @@ pub async fn wake_create_grant(
     per_day: Option<u32>,
     expires_in_days: Option<u32>,
 ) -> Result<WakeGrant, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::wake::wake_create_grant(
-            gateway_url,
-            device_secret,
-            recipient,
-            topics,
-            per_hour,
-            per_day,
-            expires_in_days,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::wake::wake_create_grant(
+                gateway_url,
+                device_secret,
+                recipient,
+                topics,
+                per_hour,
+                per_day,
+                expires_in_days,
+            )
+            .await
+        },
+        |reason| WakeError::RequestFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// List the grants of this device's identities, live, revoked and expired,
@@ -2388,16 +2302,11 @@ pub async fn wake_list_grants(
     gateway_url: String,
     device_secret: String,
 ) -> Result<Vec<WakeGrantSummary>, WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(
+    run_on_runtime(
         async move { crate::modules::wake::wake_list_grants(gateway_url, device_secret).await },
+        |reason| WakeError::RequestFailed { reason },
     )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Revoke a grant by id. Takes effect at once, and repeating it is harmless.
@@ -2407,16 +2316,13 @@ pub async fn wake_revoke_grant(
     device_secret: String,
     grant_id: String,
 ) -> Result<(), WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::wake::wake_revoke_grant(gateway_url, device_secret, grant_id).await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::wake::wake_revoke_grant(gateway_url, device_secret, grant_id).await
+        },
+        |reason| WakeError::RequestFailed { reason },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Wake the recipient of a grant a peer handed this app, on a topic the grant
@@ -2430,16 +2336,9 @@ pub async fn wake_send_peer_wake(
     grant_token: String,
     topic: String,
 ) -> Result<(), WakeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
+    run_on_runtime(async move {
         crate::modules::wake::wake_send_peer_wake(gateway_url, grant_token, topic).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(WakeError::RequestFailed {
-            reason: format!("Runtime error: {}", e),
-        })
-    })
+    }, |reason| WakeError::RequestFailed { reason }).await
 }
 
 // ============================================================================
@@ -2472,18 +2371,26 @@ pub extern "system" fn Java_to_bitkit_services_BluetoothInit_nativeInit(
         return jni::sys::JNI_TRUE;
     }
 
-    // Initialize btleplug with the JNI environment
-    match btleplug::platform::init(&env) {
-        Ok(()) => {
-            set_ble_initialized(true);
-            jni::sys::JNI_TRUE
-        }
-        Err(e) => {
-            // Log the error - this will be visible in logcat
-            log::error!("Failed to initialize btleplug: {:?}", e);
-            jni::sys::JNI_FALSE
-        }
-    }
+    // A panic cannot unwind out of an `extern "system"` function: Rust would
+    // abort the app. Report it to Java as a failed init instead.
+    ffi_guard::catch_panic(
+        || {
+            // Initialize btleplug with the JNI environment
+            match btleplug::platform::init(&env) {
+                Ok(()) => {
+                    set_ble_initialized(true);
+                    Ok(jni::sys::JNI_TRUE)
+                }
+                Err(e) => {
+                    // Log the error - this will be visible in logcat
+                    log::error!("Failed to initialize btleplug: {:?}", e);
+                    Ok(jni::sys::JNI_FALSE)
+                }
+            }
+        },
+        |_| (),
+    )
+    .unwrap_or(jni::sys::JNI_FALSE)
 }
 
 /// Initialize the Trezor manager with optional credential storage.
@@ -2494,14 +2401,11 @@ pub extern "system" fn Java_to_bitkit_services_BluetoothInit_nativeInit(
 /// NOTE: On Android, you must call the native initBle() function first!
 #[uniffi::export]
 pub async fn trezor_initialize(credential_path: Option<String>) -> Result<(), TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().initialize(credential_path).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().initialize(credential_path).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Scan for available Trezor devices (USB + Bluetooth).
@@ -2510,27 +2414,21 @@ pub async fn trezor_initialize(credential_path: Option<String>) -> Result<(), Tr
 /// Returns a list of discovered devices.
 #[uniffi::export]
 pub async fn trezor_scan() -> Result<Vec<TrezorDeviceInfo>, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().scan().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().scan().await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// List previously discovered devices without triggering a new scan.
 #[uniffi::export]
 pub async fn trezor_list_devices() -> Result<Vec<TrezorDeviceInfo>, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().list_devices().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().list_devices().await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Connect to a Trezor device by its ID.
@@ -2547,14 +2445,11 @@ pub async fn trezor_connect(
     device_id: String,
     selection: WalletSelection,
 ) -> Result<TrezorFeatures, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().connect(&device_id, selection).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().connect(&device_id, selection).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Get a Bitcoin address from the connected Trezor device.
@@ -2562,14 +2457,11 @@ pub async fn trezor_connect(
 pub async fn trezor_get_address(
     params: TrezorGetAddressParams,
 ) -> Result<TrezorAddressResponse, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().get_address(params).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().get_address(params).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Get a normalized xpub/tpub and display fields from the connected Trezor.
@@ -2582,54 +2474,51 @@ pub async fn trezor_get_address(
 pub async fn trezor_get_public_key(
     params: TrezorGetPublicKeyParams,
 ) -> Result<TrezorPublicKeyResponse, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().get_public_key(params).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().get_public_key(params).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Disconnect from the currently connected Trezor device.
 #[uniffi::export]
 pub async fn trezor_disconnect() -> Result<(), TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().disconnect().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().disconnect().await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Check if the Trezor manager is initialized.
 #[uniffi::export]
 pub async fn trezor_is_initialized() -> bool {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().is_initialized().await })
-        .await
-        .unwrap_or(false)
+    run_on_runtime_or(
+        async move { get_trezor_manager().is_initialized().await },
+        false,
+    )
+    .await
 }
 
 /// Check if a Trezor device is currently connected.
 #[uniffi::export]
 pub async fn trezor_is_connected() -> bool {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().is_connected().await })
-        .await
-        .unwrap_or(false)
+    run_on_runtime_or(
+        async move { get_trezor_manager().is_connected().await },
+        false,
+    )
+    .await
 }
 
 /// Get information about the currently connected Trezor device.
 #[uniffi::export]
 pub async fn trezor_get_connected_device() -> Option<TrezorDeviceInfo> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().get_connected_device().await })
-        .await
-        .unwrap_or(None)
+    run_on_runtime_or(
+        async move { get_trezor_manager().get_connected_device().await },
+        None,
+    )
+    .await
 }
 
 /// Get the cached features of the currently connected Trezor device.
@@ -2638,10 +2527,11 @@ pub async fn trezor_get_connected_device() -> Option<TrezorDeviceInfo> {
 /// triggering any device interaction. Returns None if no device is connected.
 #[uniffi::export]
 pub async fn trezor_get_features() -> Option<TrezorFeatures> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().get_features().await })
-        .await
-        .unwrap_or(None)
+    run_on_runtime_or(
+        async move { get_trezor_manager().get_features().await },
+        None,
+    )
+    .await
 }
 
 /// Refresh features from the currently connected Trezor device.
@@ -2651,14 +2541,11 @@ pub async fn trezor_get_features() -> Option<TrezorFeatures> {
 /// if there is no connected device.
 #[uniffi::export]
 pub async fn trezor_refresh_features() -> Result<TrezorFeatures, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().refresh_features().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().refresh_features().await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Sign a message with the connected Trezor device.
@@ -2666,40 +2553,31 @@ pub async fn trezor_refresh_features() -> Result<TrezorFeatures, TrezorError> {
 pub async fn trezor_sign_message(
     params: TrezorSignMessageParams,
 ) -> Result<TrezorSignedMessageResponse, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().sign_message(params).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().sign_message(params).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Verify a message signature with the connected Trezor device.
 #[uniffi::export]
 pub async fn trezor_verify_message(params: TrezorVerifyMessageParams) -> Result<bool, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().verify_message(params).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().verify_message(params).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Sign a Bitcoin transaction with the connected Trezor device.
 #[uniffi::export]
 pub async fn trezor_sign_tx(params: TrezorSignTxParams) -> Result<TrezorSignedTx, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().sign_tx(params).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().sign_tx(params).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Get the device's master root fingerprint as an 8-character hex string.
@@ -2708,14 +2586,11 @@ pub async fn trezor_sign_tx(params: TrezorSignTxParams) -> Result<TrezorSignedTx
 /// Requires a connected device.
 #[uniffi::export]
 pub async fn trezor_get_device_fingerprint() -> Result<String, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().get_device_fingerprint().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().get_device_fingerprint().await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 /// Sign a Bitcoin transaction from a PSBT (base64-encoded).
@@ -2731,18 +2606,15 @@ pub async fn trezor_sign_tx_from_psbt(
     psbt_base64: String,
     network: Option<TrezorCoinType>,
 ) -> Result<TrezorSignedTx, TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_trezor_manager()
-            .sign_tx_from_psbt(psbt_base64, network)
-            .await
-    })
+    run_on_runtime(
+        async move {
+            get_trezor_manager()
+                .sign_tx_from_psbt(psbt_base64, network)
+                .await
+        },
+        |error_details| TrezorError::IoError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(TrezorError::IoError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Clear stored Bluetooth pairing credentials for a specific Trezor device.
@@ -2751,14 +2623,11 @@ pub async fn trezor_sign_tx_from_psbt(
 /// Useful when a device has been reset or credentials have become stale.
 #[uniffi::export]
 pub async fn trezor_clear_credentials(device_id: String) -> Result<(), TrezorError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_trezor_manager().clear_credentials(&device_id).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(TrezorError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_trezor_manager().clear_credentials(&device_id).await },
+        |error_details| TrezorError::IoError { error_details },
+    )
+    .await
 }
 
 // ============================================================================
@@ -2777,23 +2646,21 @@ fn get_jade_manager() -> &'static JadeManager {
 /// Bluetooth scan during an active link drops it on Android.
 #[uniffi::export]
 pub async fn jade_scan(timeout_ms: u32) -> Result<Vec<JadeDeviceInfo>, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().scan(timeout_ms).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().scan(timeout_ms).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// The devices found by the last scan, without starting a new one.
 #[uniffi::export]
 pub async fn jade_list_devices() -> Vec<JadeDeviceInfo> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().list_devices().await })
-        .await
-        .unwrap_or_default()
+    run_on_runtime_or(
+        async move { get_jade_manager().list_devices().await },
+        Default::default(),
+    )
+    .await
 }
 
 /// Open a device and read its firmware and state summary.
@@ -2809,14 +2676,11 @@ pub async fn jade_connect(
     transport: JadeTransportKind,
     path: String,
 ) -> Result<JadeVersionInfo, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().connect(transport, &path).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().connect(transport, &path).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Close the device and clear session state.
@@ -2825,14 +2689,11 @@ pub async fn jade_connect(
 /// request returns `UserCancelled` promptly rather than running out its deadline.
 #[uniffi::export]
 pub async fn jade_disconnect() -> Result<(), JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().disconnect().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().disconnect().await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Abort the operation in flight.
@@ -2844,14 +2705,11 @@ pub async fn jade_disconnect() -> Result<(), JadeError> {
 /// flag or the closed link first, so a cancel never surfaces as a disconnection.
 #[uniffi::export]
 pub async fn jade_cancel() -> Result<(), JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().cancel().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().cancel().await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Tell the library that the native layer saw the device disconnect.
@@ -2861,10 +2719,11 @@ pub async fn jade_cancel() -> Result<(), JadeError> {
 /// pending when a reconnect to that path completes closes the new connection.
 #[uniffi::export]
 pub async fn jade_notify_disconnected(path: String) {
-    let rt = ensure_runtime();
-    let _ = rt
-        .spawn(async move { get_jade_manager().notify_disconnected(&path).await })
-        .await;
+    run_on_runtime_or(
+        async move { get_jade_manager().notify_disconnected(&path).await },
+        (),
+    )
+    .await
 }
 
 #[uniffi::export]
@@ -2874,10 +2733,11 @@ pub fn jade_is_connected() -> bool {
 
 #[uniffi::export]
 pub async fn jade_get_connected_device() -> Option<JadeDeviceInfo> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().connected_device().await })
-        .await
-        .unwrap_or(None)
+    run_on_runtime_or(
+        async move { get_jade_manager().connected_device().await },
+        None,
+    )
+    .await
 }
 
 /// The version summary read at connect or by the last refresh.
@@ -2885,36 +2745,27 @@ pub async fn jade_get_connected_device() -> Option<JadeDeviceInfo> {
 /// Neither touches the device nor waits for an operation in flight.
 #[uniffi::export]
 pub async fn jade_get_version_info() -> Option<JadeVersionInfo> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().version_info().await })
-        .await
-        .unwrap_or(None)
+    run_on_runtime_or(async move { get_jade_manager().version_info().await }, None).await
 }
 
 /// Re-read the version summary from the device.
 #[uniffi::export]
 pub async fn jade_refresh_version_info() -> Result<JadeVersionInfo, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().refresh_version_info().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().refresh_version_info().await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Check whether the device is idle, busy, or waiting on the user.
 #[uniffi::export]
 pub async fn jade_ping() -> Result<JadePingStatus, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().ping().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().ping().await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Unlock the device for a network.
@@ -2923,27 +2774,21 @@ pub async fn jade_ping() -> Result<JadePingStatus, JadeError> {
 /// network access. The PIN is entered on the device and never reaches the host.
 #[uniffi::export]
 pub async fn jade_unlock(network: JadeNetwork) -> Result<(), JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().unlock(network).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().unlock(network).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Lock the device and zero its in-memory key material.
 #[uniffi::export]
 pub async fn jade_logout() -> Result<(), JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().logout().await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().logout().await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Fetch an extended public key, echoed back with the path and fingerprint.
@@ -2952,14 +2797,11 @@ pub async fn jade_get_xpub(
     network: JadeNetwork,
     derivation_path: String,
 ) -> Result<JadeXpubResponse, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().get_xpub(network, derivation_path).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().get_xpub(network, derivation_path).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// The device's master fingerprint, eight lowercase hex characters.
@@ -2968,14 +2810,11 @@ pub async fn jade_get_xpub(
 /// resulting PSBT carries no BIP32 key origins and the device signs nothing.
 #[uniffi::export]
 pub async fn jade_get_master_fingerprint(network: JadeNetwork) -> Result<String, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().master_fingerprint(network).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().master_fingerprint(network).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Fetch the account keys an import needs in one call.
@@ -2989,18 +2828,15 @@ pub async fn jade_get_account_export(
     account_index: u32,
     account_types: Vec<AccountType>,
 ) -> Result<JadeAccountExport, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_jade_manager()
-            .account_export(network, account_index, account_types)
-            .await
-    })
+    run_on_runtime(
+        async move {
+            get_jade_manager()
+                .account_export(network, account_index, account_types)
+                .await
+        },
+        |error_details| JadeError::IoError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(JadeError::IoError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Display an address on the device and check it against the expected one.
@@ -3015,18 +2851,15 @@ pub async fn jade_verify_address(
     derivation_path: String,
     expected_address: String,
 ) -> Result<(), JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_jade_manager()
-            .verify_address(network, variant, derivation_path, expected_address)
-            .await
-    })
+    run_on_runtime(
+        async move {
+            get_jade_manager()
+                .verify_address(network, variant, derivation_path, expected_address)
+                .await
+        },
+        |error_details| JadeError::IoError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(JadeError::IoError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Sign a message, returning the signature with the address that verifies it.
@@ -3036,18 +2869,15 @@ pub async fn jade_sign_message(
     derivation_path: String,
     message: String,
 ) -> Result<JadeSignedMessage, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_jade_manager()
-            .sign_message(network, derivation_path, message)
-            .await
-    })
+    run_on_runtime(
+        async move {
+            get_jade_manager()
+                .sign_message(network, derivation_path, message)
+                .await
+        },
+        |error_details| JadeError::IoError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(JadeError::IoError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Sign a PSBT, returning the signed PSBT base64 encoded.
@@ -3057,14 +2887,11 @@ pub async fn jade_sign_message(
 /// `onchain_broadcast_raw_tx`.
 #[uniffi::export]
 pub async fn jade_sign_psbt(network: JadeNetwork, psbt: String) -> Result<String, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_jade_manager().sign_psbt(network, psbt).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(JadeError::IoError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_jade_manager().sign_psbt(network, psbt).await },
+        |error_details| JadeError::IoError { error_details },
+    )
+    .await
 }
 
 /// Answer the PIN request a locked Jade shows in QR mode.
@@ -3075,16 +2902,13 @@ pub async fn jade_sign_psbt(network: JadeNetwork, psbt: String) -> Result<String
 /// animated QR for the Jade to scan. Needs no connection to the device.
 #[uniffi::export]
 pub async fn jade_qr_pin_reply(request: Vec<u8>) -> Result<Vec<String>, JadeError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        crate::modules::jade::qr_pin_reply(&request, &jade_client_rs::ReqwestPinServer).await
-    })
+    run_on_runtime(
+        async move {
+            crate::modules::jade::qr_pin_reply(&request, &jade_client_rs::ReqwestPinServer).await
+        },
+        |error_details| JadeError::IoError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(JadeError::IoError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Map a generic account type onto Jade's descriptor variant.
@@ -3107,23 +2931,20 @@ pub async fn onchain_get_account_info(
     gap_limit: Option<u32>,
     script_type: Option<AccountType>,
 ) -> Result<AccountInfoResult, AccountInfoError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_account_info(
-            &extended_key,
-            &electrum_url,
-            network,
-            gap_limit,
-            script_type,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            get_account_info(
+                &extended_key,
+                &electrum_url,
+                network,
+                gap_limit,
+                script_type,
+            )
+            .await
+        },
+        |error_details| AccountInfoError::SyncError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(AccountInfoError::SyncError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Query transaction history and balance for an extended public key via Electrum.
@@ -3134,16 +2955,9 @@ pub async fn onchain_get_transaction_history(
     network: Option<Network>,
     script_type: Option<AccountType>,
 ) -> Result<TransactionHistoryResult, AccountInfoError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
+    run_on_runtime(async move {
         get_transaction_history(&extended_key, &electrum_url, network, script_type).await
-    })
-    .await
-    .unwrap_or_else(|e| {
-        Err(AccountInfoError::SyncError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
+    }, |error_details| AccountInfoError::SyncError { error_details }).await
 }
 
 /// Get full details for a single transaction by txid.
@@ -3155,16 +2969,13 @@ pub async fn onchain_get_transaction_detail(
     network: Option<Network>,
     script_type: Option<AccountType>,
 ) -> Result<TransactionDetail, AccountInfoError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        get_transaction_detail(&extended_key, &electrum_url, &txid, network, script_type).await
-    })
+    run_on_runtime(
+        async move {
+            get_transaction_detail(&extended_key, &electrum_url, &txid, network, script_type).await
+        },
+        |error_details| AccountInfoError::SyncError { error_details },
+    )
     .await
-    .unwrap_or_else(|e| {
-        Err(AccountInfoError::SyncError {
-            error_details: format!("Runtime error: {}", e),
-        })
-    })
 }
 
 /// Query balance and UTXOs for a single Bitcoin address via Electrum.
@@ -3174,14 +2985,11 @@ pub async fn onchain_get_address_info(
     electrum_url: String,
     network: Option<Network>,
 ) -> Result<SingleAddressInfoResult, AccountInfoError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { get_address_info(&address, &electrum_url, network).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(AccountInfoError::SyncError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { get_address_info(&address, &electrum_url, network).await },
+        |error_details| AccountInfoError::SyncError { error_details },
+    )
+    .await
 }
 
 /// Convert an account type to its corresponding Trezor script type.
@@ -3202,17 +3010,19 @@ pub fn trezor_account_type_to_script_type(account_type: AccountType) -> TrezorSc
 /// PSBT-compatible signer (Trezor, Ledger, software wallet, etc.).
 #[uniffi::export]
 pub async fn onchain_compose_transaction(params: ComposeParams) -> Vec<ComposeResult> {
-    let rt = ensure_runtime();
     let num_rates = params.fee_rates.len();
-    rt.spawn(async move { compose_transaction(params).await })
+    let fallback = |error: String| vec![ComposeResult::Error { error }; num_rates];
+    let runtime = match ffi_guard::runtime() {
+        Ok(runtime) => runtime,
+        Err(message) => return fallback(message),
+    };
+    runtime
+        .spawn(async move { compose_transaction(params).await })
         .await
-        .unwrap_or_else(|e| {
-            vec![
-                ComposeResult::Error {
-                    error: format!("Runtime error: {}", e),
-                };
-                num_rates
-            ]
+        .unwrap_or_else(|error| {
+            let message = ffi_guard::join_error_message(error);
+            log::error!("{message}");
+            fallback(message)
         })
 }
 
@@ -3225,14 +3035,11 @@ pub async fn onchain_broadcast_raw_tx(
     serialized_tx: String,
     electrum_url: String,
 ) -> Result<String, BroadcastError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { broadcast_raw_tx(serialized_tx, &electrum_url).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(BroadcastError::TaskError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { broadcast_raw_tx(serialized_tx, &electrum_url).await },
+        |error_details| BroadcastError::TaskError { error_details },
+    )
+    .await
 }
 
 // ============================================================================
@@ -3247,14 +3054,11 @@ pub async fn onchain_start_watcher(
     params: WatcherParams,
     listener: Arc<dyn EventListener>,
 ) -> Result<(), AccountInfoError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { start_watcher(params, listener).await })
-        .await
-        .unwrap_or_else(|e| {
-            Err(AccountInfoError::WatcherError {
-                error_details: format!("Runtime error: {}", e),
-            })
-        })
+    run_on_runtime(
+        async move { start_watcher(params, listener).await },
+        |error_details| AccountInfoError::WatcherError { error_details },
+    )
+    .await
 }
 
 /// Stop a specific xpub watcher by ID.
@@ -3273,10 +3077,8 @@ pub fn onchain_stop_all_watchers() {
 // Pubky Swaps as Paykit routes
 // ============================================================================
 
-fn pubky_swaps_runtime_err(e: tokio::task::JoinError) -> PubkySwapError {
-    PubkySwapError::Transport {
-        error_details: format!("Runtime error: {}", e),
-    }
+fn pubky_swaps_runtime_err(error_details: String) -> PubkySwapError {
+    PubkySwapError::Transport { error_details }
 }
 
 /// The `swap/1` edges a Pubky Swaps provider advertises right now, read from its live offer
@@ -3287,12 +3089,9 @@ pub async fn pubky_swaps_provider_edges(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<Vec<SwapRouteEdge>, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
+    run_on_runtime(async move {
         pubky_swaps::provider_edges(provider_pubky, mnemonic, bip39_passphrase).await
-    })
-    .await
-    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
+    }, pubky_swaps_runtime_err).await
 }
 
 /// Pick how to pay a Paykit contact. Returns `Direct` when a balance the wallet holds reaches
@@ -3311,12 +3110,14 @@ pub async fn pubky_swaps_route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        pubky_swaps::route_paykit_payment(request, network.into(), mnemonic, bip39_passphrase).await
-    })
+    run_on_runtime(
+        async move {
+            pubky_swaps::route_paykit_payment(request, network.into(), mnemonic, bip39_passphrase)
+                .await
+        },
+        pubky_swaps_runtime_err,
+    )
     .await
-    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
 /// Commit to a routed quote and get the hold invoice to pay. The provider's contract and invoice
@@ -3328,12 +3129,13 @@ pub async fn pubky_swaps_commit_route(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        pubky_swaps::commit_route(quote_id, electrum_url, mnemonic, bip39_passphrase).await
-    })
+    run_on_runtime(
+        async move {
+            pubky_swaps::commit_route(quote_id, electrum_url, mnemonic, bip39_passphrase).await
+        },
+        pubky_swaps_runtime_err,
+    )
     .await
-    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
 /// Advance a committed route: once the provider's lockup has its confirmations, claim it to the
@@ -3344,10 +3146,11 @@ pub async fn pubky_swaps_advance(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move { pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase).await })
-        .await
-        .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
+    run_on_runtime(
+        async move { pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase).await },
+        pubky_swaps_runtime_err,
+    )
+    .await
 }
 
 /// Hand a committed swap's provider a wake grant, so it wakes this device once the swap can be
@@ -3366,20 +3169,21 @@ pub async fn pubky_swaps_send_wake_capability(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<bool, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        pubky_swaps::send_wake_capability(
-            swap_id,
-            gateway_url,
-            token,
-            expires_at,
-            mnemonic,
-            bip39_passphrase,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            pubky_swaps::send_wake_capability(
+                swap_id,
+                gateway_url,
+                token,
+                expires_at,
+                mnemonic,
+                bip39_passphrase,
+            )
+            .await
+        },
+        pubky_swaps_runtime_err,
+    )
     .await
-    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
 /// Rebuild the swaps this wallet started, for a wallet restored from its seed. Each of
@@ -3401,22 +3205,23 @@ pub async fn pubky_swaps_restore(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRestoreReport, PubkySwapError> {
-    let rt = ensure_runtime();
-    rt.spawn(async move {
-        pubky_swaps::restore_swaps(
-            providers,
-            sent_payments,
-            electrum_url,
-            payout_address,
-            fee_rate_sat_vb,
-            network.into(),
-            mnemonic,
-            bip39_passphrase,
-        )
-        .await
-    })
+    run_on_runtime(
+        async move {
+            pubky_swaps::restore_swaps(
+                providers,
+                sent_payments,
+                electrum_url,
+                payout_address,
+                fee_rate_sat_vb,
+                network.into(),
+                mnemonic,
+                bip39_passphrase,
+            )
+            .await
+        },
+        pubky_swaps_runtime_err,
+    )
     .await
-    .unwrap_or_else(|e| Err(pubky_swaps_runtime_err(e)))
 }
 
 /// Split a contact's endpoints into those the Paykit router can pay on `network` and those it
@@ -3449,6 +3254,61 @@ pub fn paykit_route_payment(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A panic while holding the activity database lock used to poison it for
+    /// the rest of the process: every later call panicked on `lock().unwrap()`.
+    #[test]
+    fn activity_db_lock_recovers_after_a_panic() {
+        // `init_db` would also move the Pubky Swaps store under running tests.
+        DB.get_or_init(|| StdMutex::new(DatabaseConnections { activity_db: None }));
+
+        let _ = std::thread::spawn(|| {
+            let _guard = DB.get().unwrap().lock().unwrap();
+            panic!("poison the activity database lock");
+        })
+        .join();
+
+        assert!(get_activity_db().is_ok());
+        assert!(!DB.get().unwrap().is_poisoned());
+    }
+
+    /// The error mappers the exported calls hand to `run_on_runtime`: a panic in
+    /// the task comes back as that call's typed error. This checks the mappers
+    /// and the helper, not each exported call; no exported call can be made to
+    /// panic from a test.
+    #[tokio::test]
+    async fn runtime_error_mappers_return_typed_errors() {
+        let sweep: Result<(), SweepError> =
+            run_on_runtime(async { panic!("sweep task") }, SweepError::SweepFailed).await;
+        assert!(matches!(
+            sweep,
+            Err(SweepError::SweepFailed(ref message)) if message.contains("sweep task")
+        ));
+
+        let decode: Result<Scanner, DecodingError> =
+            run_on_runtime(async { panic!("decode task") }, decode_runtime_error).await;
+        assert!(matches!(decode, Err(DecodingError::RequestFailed)));
+
+        let lnurl: Result<String, lnurl::LnurlError> =
+            run_on_runtime(async { panic!("lnurl task") }, lnurl_runtime_error).await;
+        assert!(matches!(lnurl, Err(lnurl::LnurlError::RequestFailed)));
+
+        let wipe: Result<(), DbError> =
+            run_on_runtime(async { panic!("wipe task") }, db_runtime_error).await;
+        assert!(matches!(
+            wipe,
+            Err(DbError::InitializationError { ref error_details })
+                if error_details.contains("wipe task")
+        ));
+
+        let swap: Result<(), PubkySwapError> =
+            run_on_runtime(async { panic!("swap task") }, pubky_swaps_runtime_err).await;
+        assert!(matches!(
+            swap,
+            Err(PubkySwapError::Transport { ref error_details })
+                if error_details.contains("swap task")
+        ));
+    }
 
     /// Drives the exported entry points through the global database, so a
     /// wrapper that dropped `wallet_id` or fell back to an unscoped getter
