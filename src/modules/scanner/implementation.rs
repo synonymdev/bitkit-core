@@ -137,7 +137,9 @@ impl Scanner {
     /// `params`. Without one, the URI must carry a payment instruction in its query:
     /// - a segwit address in the parameter named after its human-readable part (`bc`, `tb`, `bcrt`), decoded
     ///   as on-chain with that address,
-    /// - otherwise a `lightning` BOLT11 invoice (or LNURL), decoded as Lightning.
+    /// - otherwise a `lightning` BOLT11 invoice (or LNURL), decoded as Lightning. A BOLT11 invoice must state
+    ///   the URI's `amount`, if it has one. With an LNURL-pay a nonzero `amount` within its range becomes the
+    ///   fixed amount; any other LNURL, or an amount the pay request cannot take, gives `InvalidAmount`.
     ///
     /// Instructions Bitkit cannot pay (`lno`, `sp`, `pay`) give `UnsupportedType`, and no instruction at all
     /// gives `InvalidAddress`.
@@ -187,11 +189,40 @@ impl Scanner {
 
         if let Some((_, value)) = instructions.iter().find(|(key, _)| key == "lightning") {
             let request = value.to_lowercase();
-            return if request.starts_with("lnurl") {
-                Self::decode_lnurl(&request).await
-            } else {
-                Self::decode_lightning(&request)
-            };
+            if request.starts_with("lnurl") {
+                let Some((_, amount)) = instructions.iter().find(|(key, _)| key == "amount") else {
+                    return Self::decode_lnurl(&request).await;
+                };
+                // The result would drop the URI amount, so a pay request takes it as its fixed amount.
+                // Other LNURLs have no amount to pay.
+                let amount_msat = parse_amount_as_millisatoshis(amount)?;
+                if amount_msat == 0 {
+                    return Err(DecodingError::InvalidAmount);
+                }
+                return match Self::decode_lnurl(&request).await? {
+                    Scanner::LnurlPay { mut data }
+                        if (data.min_sendable..=data.max_sendable).contains(&amount_msat) =>
+                    {
+                        data.min_sendable = amount_msat;
+                        data.max_sendable = amount_msat;
+                        Ok(Scanner::LnurlPay { data })
+                    }
+                    _ => Err(DecodingError::InvalidAmount),
+                };
+            }
+            let invoice =
+                Bolt11Invoice::from_str(&request).map_err(|_| DecodingError::InvalidFormat)?;
+            // The result carries only the invoice, so a URI amount it does not match would be lost.
+            // Compare with the signed amount, since the decoded one is rounded up to whole sats.
+            if let Some((_, amount)) = instructions.iter().find(|(key, _)| key == "amount") {
+                // BOLT 11 amounts are positive, so a signed zero states no amount.
+                let invoice_msat = invoice.amount_milli_satoshis().filter(|msat| *msat > 0);
+                let uri_msat = Some(parse_amount_as_millisatoshis(amount)?);
+                if invoice_msat.is_none() || uri_msat != invoice_msat {
+                    return Err(DecodingError::InvalidAmount);
+                }
+            }
+            return Ok(Self::lightning_from_invoice(&invoice, &request));
         }
 
         if instructions
@@ -322,7 +353,10 @@ impl Scanner {
     fn decode_lightning(invoice_str: &str) -> Result<Self, DecodingError> {
         let bolt11_invoice =
             Bolt11Invoice::from_str(invoice_str).map_err(|_| DecodingError::InvalidFormat)?;
+        Ok(Self::lightning_from_invoice(&bolt11_invoice, invoice_str))
+    }
 
+    fn lightning_from_invoice(bolt11_invoice: &Bolt11Invoice, invoice_str: &str) -> Self {
         let network = NetworkType::from(bolt11_invoice.network());
         let amount_msat: u64 = bolt11_invoice.amount_milli_satoshis().unwrap_or(0);
         let amount_satoshis: u64 = amount_msat.div_ceil(1000);
@@ -344,7 +378,7 @@ impl Scanner {
 
         let expiry = bolt11_invoice.expiry_time();
 
-        Ok(Scanner::Lightning {
+        Scanner::Lightning {
             invoice: LightningInvoice {
                 bolt11: invoice_str.to_string(),
                 payment_hash,
@@ -356,7 +390,7 @@ impl Scanner {
                 network_type: network,
                 payee_node_id: Some(payee_node_id),
             },
-        })
+        }
     }
 
     fn handle_node_id(invoice_str: &str) -> Result<Self, DecodingError> {
