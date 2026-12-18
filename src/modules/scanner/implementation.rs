@@ -198,10 +198,12 @@ impl Scanner {
                 // The result would drop the URI amount, so a pay request takes it as its fixed amount.
                 // Other LNURLs have no amount to pay.
                 let amount_msat = parse_amount_as_millisatoshis(amount)?;
+                if amount_msat == 0 {
+                    return Err(DecodingError::InvalidAmount);
+                }
                 return match Self::decode_lnurl(&request).await? {
                     Scanner::LnurlPay { mut data }
-                        if amount_msat > 0
-                            && (data.min_sendable..=data.max_sendable).contains(&amount_msat) =>
+                        if (data.min_sendable..=data.max_sendable).contains(&amount_msat) =>
                     {
                         data.min_sendable = amount_msat;
                         data.max_sendable = amount_msat;

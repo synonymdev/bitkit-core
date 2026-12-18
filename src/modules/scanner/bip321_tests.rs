@@ -437,6 +437,32 @@ async fn uri_without_address_rejects_an_amount_its_lnurl_cannot_pay() {
     }
 }
 
+/// An LNURL whose endpoint refuses connections, so a decode that reaches the network fails with `InvalidFormat`.
+fn unreachable_lnurl() -> String {
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    lnurl::lnurl::LnUrl::from_url(format!("http://127.0.0.1:{port}/lnurlp")).to_string()
+}
+
+#[tokio::test]
+async fn uri_without_address_rejects_an_invalid_lnurl_amount_before_fetching() {
+    let lnurl = unreachable_lnurl();
+    assert!(matches!(
+        decode(&format!("bitcoin:?lightning={lnurl}")).await,
+        Err(DecodingError::InvalidFormat)
+    ));
+    for amount in ["0", "0.000", "1e3"] {
+        let uri = format!("bitcoin:?amount={amount}&lightning={lnurl}");
+        assert!(
+            matches!(decode(&uri).await, Err(DecodingError::InvalidAmount)),
+            "{uri}"
+        );
+    }
+}
+
 // Edge cases
 
 #[tokio::test]
