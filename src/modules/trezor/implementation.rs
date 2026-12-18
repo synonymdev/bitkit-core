@@ -850,12 +850,6 @@ impl TrezorManager {
                 .await
                 .map_err(TrezorError::from)?;
 
-            // Store connected path
-            {
-                let mut connected_path = self.connected_path.lock().await;
-                *connected_path = Some(device.path.clone());
-            }
-
             // Determine transport type from cached device info
             let transport_type = match device.transport_type {
                 TrezorTransportType::Bluetooth => TransportType::Bluetooth,
@@ -895,12 +889,32 @@ impl TrezorManager {
                 connected.set_ui_callback(adapter);
             }
 
-            let features = connected.initialize().await.map_err(TrezorError::from)?;
+            let features = match connected.initialize().await {
+                Ok(features) => features,
+                Err(error) => {
+                    // Nothing was stored yet, so the device does not read as
+                    // connected. Release the session and the native device the
+                    // way `disconnect` does, or the next connect finds them held.
+                    if let Err(release_error) = connected.disconnect().await {
+                        log::debug!("[trezor] error releasing the failed session: {release_error}");
+                    }
+                    if let Err(close_error) =
+                        close_native_device(callback.as_ref(), device.path.clone())
+                    {
+                        log::debug!("[trezor] error closing the device: {close_error}");
+                    }
+                    return Err(TrezorError::from(error));
+                }
+            };
 
-            // Store the connected device for reuse
+            // Store the connected device and its path only once it is usable.
             {
                 let mut stored_device = self.connected_device.lock().await;
                 *stored_device = Some(connected);
+            }
+            {
+                let mut connected_path = self.connected_path.lock().await;
+                *connected_path = Some(device.path.clone());
             }
 
             Ok(TrezorFeatures::from(features))
