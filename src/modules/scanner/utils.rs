@@ -68,28 +68,31 @@ mod tests {
         }
     }
 
-    /// Writes `sats` as decimal BTC, with all eight fraction digits or with trailing zeros trimmed.
-    fn btc(sats: u64, trim: bool) -> String {
-        let fraction = format!("{:08}", sats % 100_000_000);
+    /// Writes `units` of `10^-unit_digits` BTC as decimal BTC, with every fraction digit or with
+    /// trailing zeros trimmed.
+    fn btc(units: u64, unit_digits: u32, trim: bool) -> String {
+        let per_btc = 10u64.pow(unit_digits);
+        let fraction = format!("{:0width$}", units % per_btc, width = unit_digits as usize);
         let fraction = if trim {
             fraction.trim_end_matches('0')
         } else {
             &fraction
         };
         match fraction {
-            "" => (sats / 100_000_000).to_string(),
-            fraction => format!("{}.{fraction}", sats / 100_000_000),
+            "" => (units / per_btc).to_string(),
+            fraction => format!("{}.{fraction}", units / per_btc),
         }
     }
 
-    #[test]
-    fn every_satoshi_amount_round_trips() {
-        let mut sats_values = vec![
+    /// Round-trips edge values and 20,000 values spread over the `u64` range, in both decimal forms.
+    fn assert_round_trips(unit_digits: u32, parse: fn(&str) -> Result<u64, DecodingError>) {
+        let per_btc = 10u64.pow(unit_digits);
+        let mut values = vec![
             0,
             1,
-            99_999_999,
-            100_000_000,
-            100_000_001,
+            per_btc - 1,
+            per_btc,
+            per_btc + 1,
             u64::MAX - 1,
             u64::MAX,
         ];
@@ -99,21 +102,30 @@ mod tests {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
-            sats_values.push(state >> (state % 64));
+            values.push(state >> (state % 64));
         }
-        for sats in sats_values {
+        for units in values {
             for trim in [false, true] {
-                let amount = btc(sats, trim);
-                assert_eq!(
-                    parse_amount_as_satoshis(&amount).ok(),
-                    Some(sats),
-                    "{amount}"
-                );
+                let amount = btc(units, unit_digits, trim);
+                assert_eq!(parse(&amount).ok(), Some(units), "{amount}");
             }
         }
-        assert_eq!(btc(u64::MAX, false), "184467440737.09551615");
+    }
+
+    #[test]
+    fn every_satoshi_amount_round_trips() {
+        assert_round_trips(8, parse_amount_as_satoshis);
+        assert_eq!(btc(u64::MAX, 8, false), "184467440737.09551615");
         assert!(parse_amount_as_satoshis("184467440737.09551616").is_err());
         assert!(parse_amount_as_satoshis("184467440738").is_err());
+    }
+
+    #[test]
+    fn every_millisatoshi_amount_round_trips() {
+        assert_round_trips(11, parse_amount_as_millisatoshis);
+        assert_eq!(btc(u64::MAX, 11, false), "184467440.73709551615");
+        assert!(parse_amount_as_millisatoshis("184467440.73709551616").is_err());
+        assert!(parse_amount_as_millisatoshis("184467441").is_err());
     }
 
     #[test]
