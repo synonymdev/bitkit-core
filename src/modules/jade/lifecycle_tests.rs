@@ -553,6 +553,7 @@ struct ThrowingCallback {
     scan_throws: AtomicBool,
     open_throws: AtomicBool,
     chunk_size_throws: AtomicBool,
+    close_fails: AtomicBool,
     opened: Mutex<Vec<String>>,
     closed: Mutex<Vec<String>>,
 }
@@ -588,6 +589,13 @@ impl JadeTransportCallback for ThrowingCallback {
 
     fn close_device(&self, path: String) -> JadeTransportResult {
         self.closed.lock().unwrap().push(path);
+        if self.close_fails.load(Ordering::SeqCst) {
+            return JadeTransportResult {
+                success: false,
+                error: "device busy".to_string(),
+                error_code: None,
+            };
+        }
         success()
     }
 
@@ -689,4 +697,37 @@ async fn a_throwing_chunk_size_callback_fails_the_connect_and_closes_the_opened_
     // The device opened for this attempt was released again.
     assert_eq!(*callback.opened.lock().unwrap(), vec!["jade".to_string()]);
     assert_eq!(*callback.closed.lock().unwrap(), vec!["jade".to_string()]);
+}
+
+#[tokio::test]
+#[serial_test::serial(jade_callback)]
+async fn close_device_returns_the_failure_the_app_reports() {
+    let callback = ThrowingCallback::register();
+    callback.close_fails.store(true, Ordering::SeqCst);
+
+    let closed = super::callbacks::close_device(callback.clone(), "jade".to_string()).await;
+
+    assert_eq!(
+        closed,
+        Err(JadeError::TransportError {
+            error_details: "device busy".to_string()
+        })
+    );
+    assert_eq!(*callback.closed.lock().unwrap(), vec!["jade".to_string()]);
+
+    // A failed close after a chunk-size failure still returns the original error.
+    callback.chunk_size_throws.store(true, Ordering::SeqCst);
+    let error = tokio::time::timeout(
+        Duration::from_secs(2),
+        JadeManager::new().connect(JadeTransportKind::Bluetooth, "jade"),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert_eq!(
+        error,
+        JadeError::IoError {
+            error_details: "get_chunk_size callback panicked: get_chunk_size threw".to_string()
+        }
+    );
 }

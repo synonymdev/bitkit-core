@@ -19,7 +19,7 @@ use bitcoin::psbt::Psbt;
 use jade_client_rs::{CancelHandle, Jade, JadeTransport};
 use tokio::sync::{watch, Mutex, RwLock};
 
-use super::callbacks::{callback_failure, transport_callback, CallbackTransport};
+use super::callbacks::{callback_failure, close_device, transport_callback, CallbackTransport};
 use super::types::*;
 use crate::ffi_guard::run_blocking;
 use crate::onchain::AccountType;
@@ -238,17 +238,7 @@ impl JadeManager {
             Err(error) => {
                 // The native device is open and no transport owns it. Release
                 // it, or the next connect finds the path still held.
-                let close_path = path.to_string();
-                let closed = run_blocking(
-                    "Jade close",
-                    move || {
-                        callback.close_device(close_path);
-                        Ok(())
-                    },
-                    callback_failure,
-                )
-                .await;
-                if let Err(close_error) = closed {
+                if let Err(close_error) = close_device(callback, path.to_string()).await {
                     log::debug!("[jade] error closing the device: {close_error}");
                 }
                 Err(error)
