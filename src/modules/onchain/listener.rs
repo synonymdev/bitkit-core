@@ -159,9 +159,9 @@ impl InitReporter {
 ///
 /// A panic before startup was reported fails `start_watcher` with a
 /// `WatcherError`. A panic after it is logged and sent to the listener as
-/// `WatcherEvent::Error`, unless the watcher was already told to stop. The
-/// entry is removed before that event, so the listener can start the watcher
-/// again from it.
+/// `WatcherEvent::Error`, unless the watcher was already told to stop or its
+/// entry was already removed by a stop. The entry is removed before that event,
+/// so the listener can start the watcher again from it.
 fn run_watcher_thread(
     watcher_id: &str,
     generation: u64,
