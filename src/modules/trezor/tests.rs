@@ -970,6 +970,11 @@ mod tests {
         chunk_size_throws: AtomicBool,
         /// `close_device` reports a failure without throwing.
         close_refused: AtomicBool,
+        /// The next `close_device` throws, as an app does that forgets the
+        /// handle and then fails to close it. Later closes find nothing open
+        /// and succeed.
+        close_throws_once: AtomicBool,
+        close_calls: AtomicUsize,
         chunk_reads: AtomicUsize,
         chunk_writes: AtomicUsize,
     }
@@ -1025,6 +1030,10 @@ mod tests {
 
         fn close_device(&self, _path: String) -> TrezorTransportWriteResult {
             self.maybe_throw("close_device");
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            if self.close_throws_once.swap(false, Ordering::SeqCst) {
+                panic!("close_device threw");
+            }
             if self.close_refused.load(Ordering::SeqCst) {
                 return TrezorTransportWriteResult {
                     success: false,
@@ -1281,6 +1290,46 @@ mod tests {
             ),
             other => panic!("expected TransportError, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn test_end_session_reports_a_close_that_threw_before_the_release() {
+        use crate::modules::trezor::implementation::{close_native_device, end_session};
+        use trezor_connect_rs::{ConnectedDevice, DeviceInfo, TransportType};
+
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(Arc::clone(
+            &callback,
+        )
+            as Arc<_>)));
+        transport.init().await.unwrap();
+        let session = transport.acquire("usb:fake", None).await.unwrap();
+        let info = DeviceInfo {
+            id: "usb:fake".to_string(),
+            transport_type: TransportType::Usb,
+            name: None,
+            path: "usb:fake".to_string(),
+            label: None,
+            model: None,
+            is_bootloader: false,
+        };
+        let device = ConnectedDevice::new(info, Box::new(transport), session);
+        callback.close_throws_once.store(true, Ordering::SeqCst);
+
+        let result = end_session(Some(device), || {
+            close_native_device(callback.as_ref(), "usb:fake".to_string())
+        })
+        .await;
+
+        match result {
+            Err(TrezorError::ConnectionError { error_details }) => assert_eq!(
+                error_details,
+                "Trezor close_device callback panicked: close_device threw"
+            ),
+            other => panic!("expected ConnectionError, got {other:?}"),
+        }
+        // The release still ran and closed again, finding nothing open.
+        assert_eq!(callback.close_calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

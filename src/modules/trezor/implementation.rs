@@ -512,6 +512,22 @@ pub(super) fn enumerate_native_devices(
     )
 }
 
+/// Ends the session for `disconnect`, running `close_native` before releasing
+/// it. `CallbackTransport::release` also closes the device but drops the result,
+/// and a close after a failed one finds no open handle and reports success, so
+/// closing first is the only way the caller learns that the close failed.
+pub(super) async fn end_session(
+    device: Option<ConnectedDevice>,
+    close_native: impl FnOnce() -> Result<(), TrezorError>,
+) -> Result<(), TrezorError> {
+    let closed = close_native();
+    let released = match device {
+        Some(mut device) => device.disconnect().await.map_err(TrezorError::from),
+        None => Ok(()),
+    };
+    closed.and(released)
+}
+
 /// `close_device` for `disconnect`.
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 pub(super) fn close_native_device(
@@ -1118,28 +1134,21 @@ impl TrezorManager {
 
     /// Disconnect from the currently connected device.
     pub async fn disconnect(&self) -> Result<(), TrezorError> {
-        // Clear stored connected device (both mobile and desktop)
-        {
-            let mut connected_device = self.connected_device.lock().await;
-            if let Some(mut device) = connected_device.take() {
-                device.disconnect().await.map_err(TrezorError::from)?;
-            }
-        }
-
-        // Mobile: Also clear connected path and close native device
+        // Same lock order as `connect`: the device, then the path.
+        let mut connected_device = self.connected_device.lock().await;
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            use crate::get_transport_callback;
+        let connected_path = self.connected_path.lock().await.take();
 
-            let mut connected_path = self.connected_path.lock().await;
-            if let Some(path) = connected_path.take() {
-                if let Some(callback) = get_transport_callback() {
-                    close_native_device(callback.as_ref(), path)?;
-                }
+        end_session(connected_device.take(), || {
+            // Mobile: close the native device as well.
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            if let (Some(path), Some(callback)) = (connected_path, crate::get_transport_callback())
+            {
+                return close_native_device(callback.as_ref(), path);
             }
-        }
-
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// Get the currently connected device info.
