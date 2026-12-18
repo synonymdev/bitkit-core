@@ -4,8 +4,12 @@
 //! On Android/iOS, this uses a callback-based transport implemented natively.
 
 use base64::{engine::general_purpose, Engine as _};
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
+
+use crate::ffi_guard::catch_panic;
 
 use crate::modules::trezor::{
     TrezorAddressResponse, TrezorCoinType, TrezorDeviceInfo, TrezorError, TrezorFeatures,
@@ -14,7 +18,7 @@ use crate::modules::trezor::{
     TrezorTransportType, TrezorVerifyMessageParams, WalletSelection,
 };
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 use crate::modules::trezor::encode_callback_transport_error;
 
 // Desktop: use full trezor-connect-rs
@@ -27,9 +31,15 @@ use trezor_connect_rs::{
 // Mobile: use callback transport from trezor-connect-rs
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use trezor_connect_rs::{
-    CallbackDeviceInfo, CallbackMessageResult, CallbackReadResult, CallbackResult,
     CallbackTransport, ConnectedDevice, GetAddressParams, GetPublicKeyParams, SignMessageParams,
-    SignTxParams, Transport, TransportCallback, VerifyMessageParams,
+    SignTxParams, Transport, VerifyMessageParams,
+};
+
+// The callback adapter is also built for host tests.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use trezor_connect_rs::{
+    CallbackDeviceInfo, CallbackMessageResult, CallbackReadResult, CallbackResult,
+    TransportCallback,
 };
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -213,17 +223,83 @@ pub(crate) struct CachedNativeDevice {
     pub(crate) name: Option<String>,
 }
 
-/// Adapter that implements trezor_connect_rs::TransportCallback using the UniFFI callback.
-/// This bridges the trezor-connect-rs library with the native Kotlin/Swift callback.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-struct CallbackAdapter {
-    callback: Arc<dyn crate::TrezorTransportCallback>,
+/// Calls one method of a native (Kotlin/Swift) callback and contains a panic
+/// in it.
+///
+/// When the foreign implementation throws, UniFFI's generated code panics on
+/// the calling thread, because these callback methods have no error type to
+/// carry the exception. That thread can be one trezor-connect-rs owns, or the
+/// panic can unwind through the library's connection state. `on_panic` builds
+/// the value the caller reads as a failure of this one call.
+fn guard_callback<T>(
+    method: &str,
+    call: impl FnOnce() -> T,
+    on_panic: impl FnOnce(String) -> T,
+) -> T {
+    match catch_panic(|| Ok(call()), |message| message) {
+        Ok(value) => value,
+        Err(message) => {
+            let message = format!("Trezor {method} callback {message}");
+            log::error!("{message}");
+            on_panic(message)
+        }
+    }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// Chunk size reported to trezor-connect-rs when `get_chunk_size` panics.
+///
+/// The library has no error channel for this call and uses the value in
+/// unchecked arithmetic (`chunk_size - 3`, `chunk_size - header`), so `0` would
+/// underflow there. 64 is the smallest size a supported transport uses (USB).
+/// It is never used to frame data: see `CallbackAdapter::chunk_size_unknown`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+const FALLBACK_CHUNK_SIZE: u32 = 64;
+
+/// Adapter that implements trezor_connect_rs::TransportCallback using the UniFFI callback.
+/// This bridges the trezor-connect-rs library with the native Kotlin/Swift callback.
+///
+/// Every native call goes through `guard_callback`, so an exception thrown by
+/// the app's implementation becomes the failure value of that call.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) struct CallbackAdapter {
+    callback: Arc<dyn crate::TrezorTransportCallback>,
+    /// Set while the last `get_chunk_size` call panicked. The library got
+    /// `FALLBACK_CHUNK_SIZE` instead of the real size, so chunk reads and
+    /// writes are refused until a later `get_chunk_size` succeeds: nothing is
+    /// sent to or parsed from the device with a guessed framing. The library
+    /// asks for the chunk size at the start of each chunked exchange, so one
+    /// good answer clears it.
+    chunk_size_unknown: AtomicBool,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl CallbackAdapter {
+    pub(super) fn new(callback: Arc<dyn crate::TrezorTransportCallback>) -> Self {
+        Self {
+            callback,
+            chunk_size_unknown: AtomicBool::new(false),
+        }
+    }
+
+    /// The error for a chunk read or write refused because the chunk size is
+    /// unknown, or `None` when chunk I/O may proceed.
+    fn chunk_io_refusal(&self, method: &str) -> Option<String> {
+        self.chunk_size_unknown.load(Ordering::SeqCst).then(|| {
+            format!("Trezor {method} refused: the get_chunk_size callback failed, so the chunk size is unknown")
+        })
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 impl TransportCallback for CallbackAdapter {
     fn enumerate_devices(&self) -> Vec<CallbackDeviceInfo> {
-        let devices = self.callback.enumerate_devices();
+        // A panic reads as "no devices": the library then reports the device
+        // as not found.
+        let devices = guard_callback(
+            "enumerate_devices",
+            || self.callback.enumerate_devices(),
+            |_| Vec::new(),
+        );
         devices
             .into_iter()
             .map(|d| CallbackDeviceInfo {
@@ -237,40 +313,101 @@ impl TransportCallback for CallbackAdapter {
     }
 
     fn open_device(&self, path: &str) -> CallbackResult {
-        let result = self.callback.open_device(path.to_string());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
-        }
+        guard_callback(
+            "open_device",
+            || {
+                let result = self.callback.open_device(path.to_string());
+                CallbackResult {
+                    success: result.success,
+                    error: encode_callback_transport_error(result.error, result.error_code),
+                }
+            },
+            |error| CallbackResult {
+                success: false,
+                error,
+            },
+        )
     }
 
     fn close_device(&self, path: &str) -> CallbackResult {
-        let result = self.callback.close_device(path.to_string());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
-        }
+        guard_callback(
+            "close_device",
+            || {
+                let result = self.callback.close_device(path.to_string());
+                CallbackResult {
+                    success: result.success,
+                    error: encode_callback_transport_error(result.error, result.error_code),
+                }
+            },
+            |error| CallbackResult {
+                success: false,
+                error,
+            },
+        )
     }
 
     fn read_chunk(&self, path: &str) -> CallbackReadResult {
-        let result = self.callback.read_chunk(path.to_string());
-        CallbackReadResult {
-            success: result.success,
-            data: result.data,
-            error: encode_callback_transport_error(result.error, result.error_code),
+        if let Some(error) = self.chunk_io_refusal("read_chunk") {
+            return CallbackReadResult {
+                success: false,
+                data: Vec::new(),
+                error,
+            };
         }
+        guard_callback(
+            "read_chunk",
+            || {
+                let result = self.callback.read_chunk(path.to_string());
+                CallbackReadResult {
+                    success: result.success,
+                    data: result.data,
+                    error: encode_callback_transport_error(result.error, result.error_code),
+                }
+            },
+            |error| CallbackReadResult {
+                success: false,
+                data: Vec::new(),
+                error,
+            },
+        )
     }
 
     fn write_chunk(&self, path: &str, data: &[u8]) -> CallbackResult {
-        let result = self.callback.write_chunk(path.to_string(), data.to_vec());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
+        if let Some(error) = self.chunk_io_refusal("write_chunk") {
+            return CallbackResult {
+                success: false,
+                error,
+            };
         }
+        guard_callback(
+            "write_chunk",
+            || {
+                let result = self.callback.write_chunk(path.to_string(), data.to_vec());
+                CallbackResult {
+                    success: result.success,
+                    error: encode_callback_transport_error(result.error, result.error_code),
+                }
+            },
+            |error| CallbackResult {
+                success: false,
+                error,
+            },
+        )
     }
 
     fn get_chunk_size(&self, path: &str) -> u32 {
-        self.callback.get_chunk_size(path.to_string())
+        // No error can be returned here. A panic yields `FALLBACK_CHUNK_SIZE`
+        // (safe for the library's arithmetic) and makes the chunk reads and
+        // writes that follow fail, so the operation ends with a transport
+        // error instead of exchanging data framed with a guessed size.
+        let size = guard_callback(
+            "get_chunk_size",
+            || Some(self.callback.get_chunk_size(path.to_string())),
+            |_| None,
+        );
+        self.chunk_size_unknown
+            .store(size.is_none(), Ordering::SeqCst);
+        size.unwrap_or(FALLBACK_CHUNK_SIZE)
     }
 
     fn call_message(
@@ -279,38 +416,133 @@ impl TransportCallback for CallbackAdapter {
         message_type: u16,
         data: &[u8],
     ) -> Option<CallbackMessageResult> {
-        // Call the native layer's call_message implementation
-        let result = self
-            .callback
-            .call_message(path.to_string(), message_type, data.to_vec());
+        // A panic must not read as `None`: that means "not supported" and makes
+        // the library fall back to Protocol V1 chunks. Report a failed call.
+        guard_callback(
+            "call_message",
+            || {
+                // Call the native layer's call_message implementation
+                let result =
+                    self.callback
+                        .call_message(path.to_string(), message_type, data.to_vec());
 
-        // Convert from TrezorCallMessageResult to CallbackMessageResult
-        result.map(|r| CallbackMessageResult {
-            success: r.success,
-            message_type: r.message_type,
-            data: r.data,
-            error: encode_callback_transport_error(r.error, r.error_code),
-        })
+                // Convert from TrezorCallMessageResult to CallbackMessageResult
+                result.map(|r| CallbackMessageResult {
+                    success: r.success,
+                    message_type: r.message_type,
+                    data: r.data,
+                    error: encode_callback_transport_error(r.error, r.error_code),
+                })
+            },
+            |error| {
+                Some(CallbackMessageResult {
+                    success: false,
+                    message_type: 0,
+                    data: Vec::new(),
+                    error,
+                })
+            },
+        )
     }
 
     fn get_pairing_code(&self) -> String {
-        // Call the native layer to get the pairing code from the user
-        self.callback.get_pairing_code()
+        // Call the native layer to get the pairing code from the user.
+        // A panic yields the empty string, which the library reads as "pairing
+        // cancelled by user" and aborts the pairing. No code is ever made up.
+        guard_callback(
+            "get_pairing_code",
+            || self.callback.get_pairing_code(),
+            |_| String::new(),
+        )
     }
 
     fn save_thp_credential(&self, device_id: &str, credential_json: &str) -> bool {
-        self.callback
-            .save_thp_credential(device_id.to_string(), credential_json.to_string())
+        // A panic reads as "not saved".
+        guard_callback(
+            "save_thp_credential",
+            || {
+                self.callback
+                    .save_thp_credential(device_id.to_string(), credential_json.to_string())
+            },
+            |_| false,
+        )
     }
 
     fn load_thp_credential(&self, device_id: &str) -> Option<String> {
-        self.callback.load_thp_credential(device_id.to_string())
+        // A panic reads as "no stored credential": the library then runs a
+        // fresh pairing, which the user confirms on the device.
+        guard_callback(
+            "load_thp_credential",
+            || self.callback.load_thp_credential(device_id.to_string()),
+            |_| None,
+        )
     }
 
     fn log_debug(&self, tag: &str, message: &str) {
-        self.callback
-            .log_debug(tag.to_string(), message.to_string());
+        guard_callback(
+            "log_debug",
+            || {
+                self.callback
+                    .log_debug(tag.to_string(), message.to_string())
+            },
+            |_| (),
+        );
     }
+}
+
+/// `enumerate_devices` for `scan`: a panicking callback is a transport error,
+/// not an empty scan.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn enumerate_native_devices(
+    callback: &dyn crate::TrezorTransportCallback,
+) -> Result<Vec<crate::NativeDeviceInfo>, TrezorError> {
+    guard_callback(
+        "enumerate_devices",
+        || Ok(callback.enumerate_devices()),
+        |error_details| Err(TrezorError::TransportError { error_details }),
+    )
+}
+
+/// `close_device` for `disconnect`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn close_native_device(
+    callback: &dyn crate::TrezorTransportCallback,
+    path: String,
+) -> Result<(), TrezorError> {
+    guard_callback(
+        "close_device",
+        || {
+            let result = callback.close_device(path);
+            if !result.success {
+                return Err(TrezorError::ConnectionError {
+                    error_details: result.error,
+                });
+            }
+            Ok(())
+        },
+        |error_details| Err(TrezorError::ConnectionError { error_details }),
+    )
+}
+
+/// Clears a device's stored THP credential for `clear_credentials`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn clear_native_credential(
+    callback: &dyn crate::TrezorTransportCallback,
+    device_id: &str,
+) -> Result<(), TrezorError> {
+    guard_callback(
+        "save_thp_credential",
+        || {
+            let success = callback.save_thp_credential(device_id.to_string(), "".to_string());
+            if !success {
+                return Err(TrezorError::IoError {
+                    error_details: format!("Failed to clear credentials for device: {}", device_id),
+                });
+            }
+            Ok(())
+        },
+        |error_details| Err(TrezorError::IoError { error_details }),
+    )
 }
 
 /// Adapter bridging bitkit-core's UniFFI-exported `TrezorUiCallback` to
@@ -322,13 +554,22 @@ impl TransportCallback for CallbackAdapter {
 /// Passphrase: a pure pass-through. Both traits return the same upstream
 /// `PassphraseResponse` type — bitkit-core attaches UniFFI scaffolding to it
 /// via `#[uniffi::remote(Enum)]` (see `callbacks.rs`).
+///
+/// A panicking callback (the app's implementation threw) is a cancel for both:
+/// the operation ends with `PinCancelled` / `PassphraseCancelled`. It is never
+/// an answer sent to the device. `PassphraseResponse::Standard` in particular
+/// would open the standard wallet in place of the one the user meant.
 pub(super) struct UiCallbackAdapter {
     pub(super) callback: Arc<dyn crate::TrezorUiCallback>,
 }
 
 impl trezor_connect_rs::TrezorUiCallback for UiCallbackAdapter {
     fn on_pin_request(&self) -> Option<String> {
-        let result = self.callback.on_pin_request();
+        let result = guard_callback(
+            "on_pin_request",
+            || Some(self.callback.on_pin_request()),
+            |_| None,
+        )?;
         if result.is_empty() {
             None
         } else {
@@ -337,7 +578,11 @@ impl trezor_connect_rs::TrezorUiCallback for UiCallbackAdapter {
     }
 
     fn on_passphrase_request(&self, on_device: bool) -> trezor_connect_rs::PassphraseResponse {
-        self.callback.on_passphrase_request(on_device)
+        guard_callback(
+            "on_passphrase_request",
+            || self.callback.on_passphrase_request(on_device),
+            |_| trezor_connect_rs::PassphraseResponse::Cancel,
+        )
     }
 }
 
@@ -460,7 +705,7 @@ impl TrezorManager {
 
             let callback = get_transport_callback().ok_or(TrezorError::NotInitialized)?;
 
-            let native_devices = callback.enumerate_devices();
+            let native_devices = enumerate_native_devices(callback.as_ref())?;
 
             // Cache the device list
             let mut device_list = self.native_device_list.lock().await;
@@ -583,9 +828,7 @@ impl TrezorManager {
             };
 
             // Create transport and connect - this will be reused for all operations
-            let adapter = Arc::new(CallbackAdapter {
-                callback: callback.clone(),
-            });
+            let adapter = Arc::new(CallbackAdapter::new(callback.clone()));
             // Bind the selected wallet's passphrase to the THP session that
             // acquire() creates. On THP devices the passphrase is set at session
             // creation, not via a mid-operation prompt. We hold our copy in
@@ -861,12 +1104,7 @@ impl TrezorManager {
             let mut connected_path = self.connected_path.lock().await;
             if let Some(path) = connected_path.take() {
                 if let Some(callback) = get_transport_callback() {
-                    let result = callback.close_device(path);
-                    if !result.success {
-                        return Err(TrezorError::ConnectionError {
-                            error_details: result.error,
-                        });
-                    }
+                    close_native_device(callback.as_ref(), path)?;
                 }
             }
         }
@@ -976,13 +1214,7 @@ impl TrezorManager {
             // to clear, or we can define a new method. For now, we'll save empty
             // credentials which the native layer should interpret as deletion.
             // Alternatively, the native layer can implement a dedicated delete method.
-            let success = callback.save_thp_credential(device_id.to_string(), "".to_string());
-            if !success {
-                return Err(TrezorError::IoError {
-                    error_details: format!("Failed to clear credentials for device: {}", device_id),
-                });
-            }
-            Ok(())
+            clear_native_credential(callback.as_ref(), device_id)
         }
 
         // Desktop: Clear credentials from the credential store
