@@ -201,7 +201,7 @@ impl Scanner {
                 let invoice_msat = Bolt11Invoice::from_str(&request)
                     .ok()
                     .and_then(|invoice| invoice.amount_milli_satoshis());
-                let uri_msat = parse_amount_as_satoshis(amount)?.checked_mul(1000);
+                let uri_msat = Some(parse_amount_as_millisatoshis(amount)?);
                 if invoice_msat.is_none() || uri_msat != invoice_msat {
                     return Err(DecodingError::InvalidAmount);
                 }

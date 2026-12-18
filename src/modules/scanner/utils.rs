@@ -3,18 +3,28 @@ use crate::DecodingError;
 /// Parses a BIP 321 amount into satoshis.
 ///
 /// BIP 321 allows only decimal BTC: digits, optionally followed by a period and digits
-/// (`*digit [ "." *digit ]`). Units, commas, signs and exponents are invalid, as are digits below one satoshi.
+/// (`*digit [ "." *digit ]`). Units, commas, signs and exponents are invalid.
+/// The BIP puts no limit on fraction digits; this rejects digits below one satoshi,
+/// because an on-chain payment cannot carry them.
 pub fn parse_amount_as_satoshis(amount: &str) -> Result<u64, DecodingError> {
-    const SATS_PER_BTC: u64 = 100_000_000;
-    const SAT_DIGITS: usize = 8;
+    parse_btc_amount(amount, 8)
+}
 
+/// Parses a BIP 321 amount into millisatoshis, the precision of a Lightning invoice.
+/// Digits below one millisatoshi are invalid.
+pub fn parse_amount_as_millisatoshis(amount: &str) -> Result<u64, DecodingError> {
+    parse_btc_amount(amount, 11)
+}
+
+/// Parses decimal BTC into units of `10^-unit_digits` BTC, rejecting non-zero digits below one unit.
+fn parse_btc_amount(amount: &str, unit_digits: usize) -> Result<u64, DecodingError> {
     let (whole, fraction) = amount.split_once('.').unwrap_or((amount, ""));
     let is_digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
     if (whole.is_empty() && fraction.is_empty()) || !is_digits(whole) || !is_digits(fraction) {
         return Err(DecodingError::InvalidAmount);
     }
-    let (sat_digits, below_a_sat) = fraction.split_at(fraction.len().min(SAT_DIGITS));
-    if below_a_sat.bytes().any(|byte| byte != b'0') {
+    let (unit_part, below_a_unit) = fraction.split_at(fraction.len().min(unit_digits));
+    if below_a_unit.bytes().any(|byte| byte != b'0') {
         return Err(DecodingError::InvalidAmount);
     }
 
@@ -23,12 +33,12 @@ pub fn parse_amount_as_satoshis(amount: &str) -> Result<u64, DecodingError> {
     } else {
         whole.parse().map_err(|_| DecodingError::InvalidAmount)?
     };
-    let sats: u64 = format!("{sat_digits:0<SAT_DIGITS$}")
+    let units: u64 = format!("{unit_part:0<unit_digits$}")
         .parse()
         .map_err(|_| DecodingError::InvalidAmount)?;
     whole
-        .checked_mul(SATS_PER_BTC)
-        .and_then(|btc| btc.checked_add(sats))
+        .checked_mul(10u64.pow(unit_digits as u32))
+        .and_then(|btc| btc.checked_add(units))
         .ok_or(DecodingError::InvalidAmount)
 }
 
@@ -103,6 +113,27 @@ mod tests {
         assert_eq!(btc(u64::MAX, false), "184467440737.09551615");
         assert!(parse_amount_as_satoshis("184467440737.09551616").is_err());
         assert!(parse_amount_as_satoshis("184467440738").is_err());
+    }
+
+    #[test]
+    fn millisatoshi_amounts_parse_exactly() {
+        for (amount, msat) in [
+            ("0.000420005", 42_000_500),
+            ("0.00042", 42_000_000),
+            ("0.00000000001", 1),
+            ("0.000000000010", 1),
+            ("1", 100_000_000_000),
+            ("184467440.73709551615", u64::MAX),
+        ] {
+            assert_eq!(
+                parse_amount_as_millisatoshis(amount).ok(),
+                Some(msat),
+                "{amount}"
+            );
+        }
+        for amount in ["0.000000000015", "184467440.73709551616", "1e3"] {
+            assert!(parse_amount_as_millisatoshis(amount).is_err(), "{amount}");
+        }
     }
 
     #[test]

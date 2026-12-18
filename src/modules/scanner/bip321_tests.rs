@@ -442,6 +442,16 @@ async fn uri_without_address_keeps_an_amount_its_invoice_states() {
 }
 
 #[tokio::test]
+async fn uri_without_address_keeps_a_sub_satoshi_amount_its_invoice_states() {
+    let uri = format!(
+        "bitcoin:?amount=0.000420005&lightning={}",
+        invoice_for(Some(42_000_500))
+    );
+    let (_, sats, _) = lightning_bolt11(&uri).await;
+    assert_eq!(sats, 42_001, "{uri}");
+}
+
+#[tokio::test]
 async fn uri_without_address_rejects_an_amount_its_invoice_does_not_state() {
     for uri in [
         format!("bitcoin:?amount=0.00043&lightning={}", bip_invoice()),
