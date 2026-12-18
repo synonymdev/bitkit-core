@@ -333,6 +333,10 @@ fn watcher_thread_panic_after_init_tells_the_listener_and_cleans_up() {
     // Freed before the event, so the listener could restart the watcher from it.
     assert_eq!(*listener.registered.lock().unwrap(), vec![false]);
     assert_eq!(registered_generation(watcher_id), None);
+    // The apps stop the watcher before forgetting a wallet or switching servers;
+    // that stop must not fail because the panic already freed the ID.
+    assert!(stop_watcher(watcher_id).is_ok());
+    assert!(stop_watcher(watcher_id).is_ok());
 }
 
 /// A stop that lands after the thread read the shutdown flag still removed the
@@ -468,11 +472,10 @@ fn watcher_registry_recovers_from_a_poisoned_lock() {
     .join();
 
     // Start, stop and cleanup paths all go through `lock_watchers`.
-    let error = stop_watcher("guard-poisoned-missing").unwrap_err();
-    assert_eq!(
-        error.to_string(),
-        "Watcher error: No watcher found with ID 'guard-poisoned-missing'"
-    );
+    let (_, shutdown_rx) = register_test_watcher("guard-poisoned-stop");
+    stop_watcher("guard-poisoned-stop").unwrap();
+    assert_eq!(registered_generation("guard-poisoned-stop"), None);
+    assert!(*shutdown_rx.borrow());
     let (generation, _shutdown_rx) = register_test_watcher("guard-poisoned");
     remove_watcher_if_generation("guard-poisoned", generation);
     assert_eq!(registered_generation("guard-poisoned"), None);

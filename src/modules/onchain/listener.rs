@@ -293,18 +293,16 @@ pub async fn start_watcher(
 /// signal at the top of its poll loop, so teardown completes within one
 /// `SOCKET_TIMEOUT_SECS` window (a blocking socket read can't be interrupted
 /// mid-call).
+///
+/// Stopping a watcher that is not running succeeds. Its thread may have ended
+/// on its own (a panic frees the ID before the last `WatcherEvent::Error`), and
+/// the apps stop a watcher before forgetting a wallet or switching servers, so
+/// an error here would block both.
 pub fn stop_watcher(watcher_id: &str) -> Result<(), AccountInfoError> {
-    let mut watchers = lock_watchers();
-
-    match watchers.remove(watcher_id) {
-        Some(handle) => {
-            let _ = handle.shutdown_tx.send(true);
-            Ok(())
-        }
-        None => Err(AccountInfoError::WatcherError {
-            error_details: format!("No watcher found with ID '{}'", watcher_id),
-        }),
+    if let Some(handle) = lock_watchers().remove(watcher_id) {
+        let _ = handle.shutdown_tx.send(true);
     }
+    Ok(())
 }
 
 /// Stop all active watchers.
