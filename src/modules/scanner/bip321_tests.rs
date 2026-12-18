@@ -456,6 +456,8 @@ async fn uri_without_address_rejects_an_amount_its_invoice_does_not_state() {
     for uri in [
         format!("bitcoin:?amount=0.00043&lightning={}", bip_invoice()),
         format!("bitcoin:?amount=0.001&lightning={}", invoice_for(None)),
+        format!("bitcoin:?amount=0&lightning={}", invoice_for(None)),
+        format!("bitcoin:?amount=0&lightning={}", invoice_for(Some(0))),
         format!("bitcoin:?amount=0.00042BTC&lightning={}", bip_invoice()),
         format!("bitcoin:?amount=0.00042,50&lightning={}", bip_invoice()),
         format!("bitcoin:?AMOUNT=0.00043&lightning={}", bip_invoice()),

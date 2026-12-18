@@ -199,7 +199,8 @@ impl Scanner {
             // The result carries only the invoice, so a URI amount it does not match would be lost.
             // Compare with the signed amount, since the decoded one is rounded up to whole sats.
             if let Some((_, amount)) = instructions.iter().find(|(key, _)| key == "amount") {
-                let invoice_msat = invoice.amount_milli_satoshis();
+                // BOLT 11 amounts are positive, so a signed zero states no amount.
+                let invoice_msat = invoice.amount_milli_satoshis().filter(|msat| *msat > 0);
                 let uri_msat = Some(parse_amount_as_millisatoshis(amount)?);
                 if invoice_msat.is_none() || uri_msat != invoice_msat {
                     return Err(DecodingError::InvalidAmount);
