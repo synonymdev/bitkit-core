@@ -3,7 +3,8 @@ use crate::DecodingError;
 /// Parses a BIP 321 amount into satoshis.
 ///
 /// BIP 321 allows only decimal BTC: digits, optionally followed by a period and digits
-/// (`*digit [ "." *digit ]`). Units, commas, signs and exponents are invalid.
+/// (`*digit [ "." *digit ]`). Units, commas, signs and exponents are invalid, and so are
+/// an empty amount and a lone period, which the grammar matches but which state no amount.
 /// The BIP puts no limit on fraction digits; this rejects digits below one satoshi,
 /// because an on-chain payment cannot carry them.
 pub fn parse_amount_as_satoshis(amount: &str) -> Result<u64, DecodingError> {
@@ -139,8 +140,6 @@ mod tests {
     #[test]
     fn amounts_outside_the_bip321_grammar_are_invalid() {
         for amount in [
-            "",
-            ".",
             "0.0000799BTC",
             "0.0000799,50",
             "50,000.00",
@@ -161,6 +160,15 @@ mod tests {
                 ),
                 "{amount}"
             );
+        }
+    }
+
+    /// BIP 321's `*digit [ "." *digit ]` matches an empty amount and a lone period, but neither states one.
+    #[test]
+    fn empty_amounts_in_the_bip321_grammar_are_invalid() {
+        for amount in ["", "."] {
+            assert!(parse_amount_as_satoshis(amount).is_err(), "{amount:?}");
+            assert!(parse_amount_as_millisatoshis(amount).is_err(), "{amount:?}");
         }
     }
 }
