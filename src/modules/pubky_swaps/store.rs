@@ -36,6 +36,9 @@ pub(crate) struct SwapRecord {
     pub destination_address: String,
     pub delivered_sat: u64,
     pub claim_fee_sat: u64,
+    /// Absent on legacy fixed-fee swaps.
+    #[serde(default)]
+    pub(super) claim_fees: Option<super::fees::ClaimFees>,
     pub claim_txid: Option<String>,
     /// The signed claim, kept so it can be broadcast again while it is unconfirmed.
     #[serde(default)]
@@ -46,6 +49,9 @@ pub(crate) struct SwapRecord {
     /// Whether the server accepted the claim or it showed up in the chain's history.
     #[serde(default)]
     pub claim_seen: bool,
+    /// Evidence that an earlier version reached the network, retained across replacements.
+    #[serde(default)]
+    pub claim_exposed: bool,
     /// A restored swap whose provider listed a claim it saw, which the chain has not shown, and
     /// whose payment the wallet's node shows settled. Its preimage is public, so the wallet claims
     /// once the lockup has its confirmations, whatever the window.
