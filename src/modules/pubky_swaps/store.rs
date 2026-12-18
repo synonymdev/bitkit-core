@@ -172,11 +172,7 @@ mod tests {
             Err(PubkySwapError::NotFound { .. })
         ));
         let path = dir().unwrap().join("probe.json");
-        {
-            let _guard = lock_or_recover(&LOCK, LOCK_NAME);
-            write_atomic(&path, b"{}").unwrap();
-        }
-        assert!(!LOCK.is_poisoned());
+        write_atomic(&path, b"{}").unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"{}");
         // No record parses from the probe file, and listing skips it instead of failing.
         assert!(list().unwrap().is_empty());
@@ -186,5 +182,17 @@ mod tests {
         init(moved.to_str().unwrap()).unwrap();
         assert_eq!(dir().unwrap(), moved.join("pubky_swaps"));
         BASE.clear_poison();
+        LOCK.clear_poison();
     }
+}
+
+/// Poisons the store's write lock the way a panic in a writer would.
+#[cfg(test)]
+pub(crate) fn poison_write_lock() {
+    let _ = std::thread::spawn(|| {
+        let _writing = LOCK.lock().unwrap();
+        panic!("poison the store write lock");
+    })
+    .join();
+    assert!(LOCK.is_poisoned());
 }

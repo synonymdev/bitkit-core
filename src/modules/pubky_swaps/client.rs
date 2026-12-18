@@ -1745,6 +1745,30 @@ mod tests {
         assert!(!QUOTES.is_poisoned());
     }
 
+    const REFUSED_ELECTRUM: &str = "tcp://127.0.0.1:1";
+
+    /// `create` and `save` each take over the store's write lock after a panic poisoned it.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn store_writers_save_after_a_panic_poisoned_the_lock() {
+        let dir = std::env::temp_dir().join(format!("pubky-swaps-{}", Uuid::new_v4()));
+        store::init(dir.to_str().unwrap()).unwrap();
+        let mut record = restore(&listed_swap(
+            SEED,
+            Some(keys::owner_ref(&keys::new_index())),
+        ))
+        .expect("restored");
+
+        store::poison_write_lock();
+        store::create(&record).unwrap();
+        assert!(!store::load(&record.swap_id).unwrap().claim_listed);
+
+        record.claim_listed = true;
+        store::poison_write_lock();
+        store::save(&record).unwrap();
+        assert!(store::load(&record.swap_id).unwrap().claim_listed);
+    }
+
     /// A panic during an advance used to poison the swap's lock, and every later advance of that
     /// swap panicked on a blocking thread instead of claiming.
     #[tokio::test]
@@ -1754,7 +1778,9 @@ mod tests {
         store::init(dir.to_str().unwrap()).unwrap();
         let mut snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
         snapshot.claim_observed_txid_hex = Some("ab".repeat(32));
-        let record = restore(&snapshot).expect("restored");
+        let mut record = restore(&snapshot).expect("restored");
+        // Nothing listens here, so the advance below fails at the chain whatever runs locally.
+        record.electrum_url = REFUSED_ELECTRUM.into();
         store::save(&record).unwrap();
 
         let lock = advancing_lock(&record.swap_id);
@@ -1784,8 +1810,8 @@ mod tests {
         assert!(store::load(&record.swap_id).unwrap().claim_listed);
         assert!(!lock.is_poisoned() && !ADVANCING.is_poisoned());
 
-        // `advance_swap` gets past the lock and fails on its own terms: the record's Electrum
-        // URL is empty, so it stops at the chain with a typed error and saves nothing.
+        // `advance_swap` gets past the lock and fails on its own terms: nothing listens at the
+        // record's Electrum URL, so it stops at the chain with a typed error and saves nothing.
         poison(&lock);
         let advanced = tokio::time::timeout(
             TEST_WAIT,
@@ -1794,7 +1820,8 @@ mod tests {
         .await
         .expect("advance_swap answered in time");
         assert!(
-            matches!(advanced, Err(PubkySwapError::Chain { .. })),
+            matches!(advanced, Err(PubkySwapError::Chain { ref error_details })
+                if error_details.contains("Connection refused")),
             "{advanced:?}"
         );
         assert!(!lock.is_poisoned());
