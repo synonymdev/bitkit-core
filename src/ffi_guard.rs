@@ -141,8 +141,43 @@ where
     }
 }
 
+/// Runs `task` on Tokio's blocking pool and waits for it. The task's own result
+/// is returned untouched. A panic in the task becomes
+/// `on_failure("<task_name> task panicked: <message>")`, and a task the runtime
+/// dropped before it ran becomes `on_failure("<task_name> task was cancelled")`.
+///
+/// The panic is caught inside the task, so it never reaches the pool's thread.
+/// Must be called from within a Tokio runtime, like `spawn_blocking` itself.
+pub(crate) async fn run_blocking<T, E, F>(
+    task_name: &str,
+    task: F,
+    on_failure: impl FnOnce(String) -> E,
+) -> Result<T, E>
+where
+    F: FnOnce() -> Result<T, E> + Send + 'static,
+    T: Send + 'static,
+    E: Send + 'static,
+{
+    let joined = tokio::task::spawn_blocking(move || {
+        catch_unwind(AssertUnwindSafe(task)).map_err(|payload| panic_message(payload.as_ref()))
+    })
+    .await;
+
+    let message = match joined {
+        Ok(Ok(result)) => return result,
+        Ok(Err(panic)) => format!("{task_name} task panicked: {panic}"),
+        Err(error) if error.is_cancelled() => format!("{task_name} task was cancelled"),
+        Err(error) if error.is_panic() => format!(
+            "{task_name} task panicked: {}",
+            panic_message(error.into_panic().as_ref())
+        ),
+        Err(error) => format!("{task_name} task failed: {error}"),
+    };
+    log::error!("{message}");
+    Err(on_failure(message))
+}
+
 /// Runs `task` and turns a panic in it into `on_panic(message)`.
-#[cfg_attr(not(target_os = "android"), allow(dead_code))]
 pub(crate) fn catch_panic<T, E>(
     task: impl FnOnce() -> Result<T, E>,
     on_panic: impl FnOnce(String) -> E,
@@ -251,6 +286,34 @@ mod tests {
         assert!(!run_on_runtime_or(async { panic!("boom") }, false).await);
         let none: Option<u8> = run_on_runtime_or(async { panic!("boom") }, None).await;
         assert_eq!(none, None);
+    }
+
+    #[tokio::test]
+    async fn run_blocking_keeps_the_task_result() {
+        let ok: Result<u8, Failure> = run_blocking("probe", || Ok(5), Failure).await;
+        assert_eq!(ok, Ok(5));
+
+        let err: Result<u8, Failure> =
+            run_blocking("probe", || Err(Failure("own".into())), Failure).await;
+        assert_eq!(err, Err(Failure("own".into())));
+    }
+
+    #[tokio::test]
+    async fn run_blocking_turns_a_panic_into_an_error() {
+        let result: Result<u8, Failure> =
+            run_blocking("probe", || panic!("blocking blew up"), Failure).await;
+        assert_eq!(
+            result,
+            Err(Failure("probe task panicked: blocking blew up".into()))
+        );
+
+        let value = 3;
+        let result: Result<u8, Failure> =
+            run_blocking("probe", move || panic!("formatted {value}"), Failure).await;
+        assert_eq!(
+            result,
+            Err(Failure("probe task panicked: formatted 3".into()))
+        );
     }
 
     #[test]

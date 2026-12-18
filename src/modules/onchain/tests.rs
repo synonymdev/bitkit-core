@@ -814,6 +814,113 @@ mod tests {
         assert!(result.fee_paid > 0);
     }
 
+    /// A local Electrum URL nothing listens on, so connecting fails at once.
+    fn refused_electrum_url() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        format!("tcp://{address}")
+    }
+
+    const GUARD_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+    // The blocking work of these calls runs through `ffi_guard::run_blocking`.
+    // Its own error must come back unchanged, not wrapped as a task failure.
+    #[tokio::test]
+    async fn test_broadcast_raw_tx_keeps_the_electrum_error_of_its_blocking_task() {
+        use crate::modules::onchain::broadcast_raw_tx;
+        use crate::modules::onchain::BroadcastError;
+
+        let transaction = Transaction {
+            version: 2,
+            lock_time: bdk::bitcoin::absolute::LockTime::ZERO,
+            input: vec![bdk::bitcoin::TxIn::default()],
+            output: vec![TxOut {
+                value: 1_000,
+                script_pubkey: ScriptBuf::new(),
+            }],
+        };
+        let serialized = hex::encode(bdk::bitcoin::consensus::serialize(&transaction));
+
+        let result = tokio::time::timeout(
+            GUARD_TEST_TIMEOUT,
+            broadcast_raw_tx(serialized, &refused_electrum_url()),
+        )
+        .await
+        .expect("broadcast_raw_tx returns");
+
+        match result.unwrap_err() {
+            BroadcastError::ElectrumError { error_details } => assert!(
+                error_details.starts_with("Failed to connect to Electrum: "),
+                "unexpected details: {error_details}"
+            ),
+            other => panic!("Expected ElectrumError, got: {:?}", other),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_sweep_calls_keep_the_error_of_their_blocking_task() {
+        let mnemonic = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+        let url = refused_electrum_url();
+
+        let balances = tokio::time::timeout(
+            GUARD_TEST_TIMEOUT,
+            BitcoinAddressValidator::check_sweepable_balances(
+                mnemonic,
+                Network::Regtest,
+                None,
+                &url,
+            ),
+        )
+        .await
+        .expect("check_sweepable_balances returns");
+        let scan = tokio::time::timeout(
+            GUARD_TEST_TIMEOUT,
+            BitcoinAddressValidator::scan_legacy_rn_native_segwit_recovery_funds(
+                mnemonic,
+                Network::Regtest,
+                &url,
+                1,
+                None,
+            ),
+        )
+        .await
+        .expect("scan_legacy_rn_native_segwit_recovery_funds returns");
+
+        for message in [
+            balances.unwrap_err().to_string(),
+            scan.unwrap_err().to_string(),
+        ] {
+            assert!(
+                message.starts_with("Sweep operation failed: "),
+                "unexpected error: {message}"
+            );
+            assert!(
+                !message.contains("task panicked") && !message.contains("task was cancelled"),
+                "the task's own error was replaced: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_account_info_blocking_keeps_the_task_result() {
+        use crate::modules::onchain::AccountInfoError;
+
+        let ok = run_account_info_blocking("probe", || Ok::<u8, AccountInfoError>(7)).await;
+        assert_eq!(ok.unwrap(), 7);
+
+        let err = run_account_info_blocking("probe", || {
+            Err::<u8, _>(AccountInfoError::InvalidTxid {
+                error_details: "own".to_string(),
+            })
+        })
+        .await;
+        assert!(matches!(
+            err,
+            Err(AccountInfoError::InvalidTxid { error_details }) if error_details == "own"
+        ));
+    }
+
     #[test]
     fn test_broadcast_raw_tx_invalid_hex() {
         use crate::modules::onchain::broadcast_raw_tx;
@@ -2033,8 +2140,10 @@ mod tests {
 
         match result.unwrap_err() {
             AccountInfoError::SyncError { error_details } => {
-                assert!(error_details.contains("test address info task panicked"));
-                assert!(error_details.contains("simulated address info panic"));
+                assert_eq!(
+                    error_details,
+                    "test address info task panicked: simulated address info panic"
+                );
             }
             other => panic!("Expected SyncError, got: {:?}", other),
         }

@@ -1,6 +1,4 @@
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::str::FromStr;
 
 use base64::{engine::general_purpose, Engine as _};
@@ -37,6 +35,7 @@ use super::types::{
     TransactionDetail, TransactionHistoryResult, TxDetailInput, TxDetailOutput, TxDirection,
     ValidationResult, WalletBalance, DEFAULT_GAP_LIMIT,
 };
+use crate::ffi_guard::run_blocking;
 use crate::modules::activity::{
     Activity, OnchainActivity, PaymentType, TransactionDetails, TxInput, TxOutput,
 };
@@ -681,24 +680,25 @@ impl BitcoinAddressValidator {
         let mnemonic_phrase = mnemonic_phrase.to_string();
         let electrum_url = electrum_url.to_string();
         let bip39_passphrase = bip39_passphrase.map(str::to_string);
-        tokio::task::spawn_blocking(move || {
-            let electrum_client = Self::create_electrum_client(&electrum_url)?;
-            let spendables = Self::legacy_rn_native_segwit_recovery_spendables(
-                &mnemonic_phrase,
-                network,
-                &electrum_client,
-                index_limit,
-                bip39_passphrase.as_deref(),
-            )?;
-            Ok::<_, SweepError>(LegacyRnCloseRecoveryScanResult {
-                total_amount: spendables.iter().map(|item| item.output.value).sum(),
-                outputs_count: u32::try_from(spendables.len()).unwrap_or(u32::MAX),
-            })
-        })
+        run_blocking(
+            "Legacy RN recovery scan",
+            move || {
+                let electrum_client = Self::create_electrum_client(&electrum_url)?;
+                let spendables = Self::legacy_rn_native_segwit_recovery_spendables(
+                    &mnemonic_phrase,
+                    network,
+                    &electrum_client,
+                    index_limit,
+                    bip39_passphrase.as_deref(),
+                )?;
+                Ok::<_, SweepError>(LegacyRnCloseRecoveryScanResult {
+                    total_amount: spendables.iter().map(|item| item.output.value).sum(),
+                    outputs_count: u32::try_from(spendables.len()).unwrap_or(u32::MAX),
+                })
+            },
+            SweepError::SweepFailed,
+        )
         .await
-        .map_err(|e| {
-            SweepError::SweepFailed(format!("Legacy RN recovery scan task failed: {}", e))
-        })?
     }
 
     pub async fn prepare_legacy_rn_native_segwit_recovery_sweep(
@@ -714,28 +714,29 @@ impl BitcoinAddressValidator {
         let electrum_url = electrum_url.to_string();
         let destination_address = destination_address.to_string();
         let bip39_passphrase = bip39_passphrase.map(str::to_string);
-        tokio::task::spawn_blocking(move || {
-            let electrum_client = Self::create_electrum_client(&electrum_url)?;
-            let spendables = Self::legacy_rn_native_segwit_recovery_spendables(
-                &mnemonic_phrase,
-                network,
-                &electrum_client,
-                index_limit,
-                bip39_passphrase.as_deref(),
-            )?;
-            Self::build_legacy_rn_native_segwit_recovery_sweep_tx(
-                &mnemonic_phrase,
-                &spendables,
-                network,
-                &destination_address,
-                fee_rate_sats_per_vbyte,
-                bip39_passphrase.as_deref(),
-            )
-        })
+        run_blocking(
+            "Legacy RN recovery sweep",
+            move || {
+                let electrum_client = Self::create_electrum_client(&electrum_url)?;
+                let spendables = Self::legacy_rn_native_segwit_recovery_spendables(
+                    &mnemonic_phrase,
+                    network,
+                    &electrum_client,
+                    index_limit,
+                    bip39_passphrase.as_deref(),
+                )?;
+                Self::build_legacy_rn_native_segwit_recovery_sweep_tx(
+                    &mnemonic_phrase,
+                    &spendables,
+                    network,
+                    &destination_address,
+                    fee_rate_sats_per_vbyte,
+                    bip39_passphrase.as_deref(),
+                )
+            },
+            SweepError::SweepFailed,
+        )
         .await
-        .map_err(|e| {
-            SweepError::SweepFailed(format!("Legacy RN recovery sweep task failed: {}", e))
-        })?
     }
 
     // ------------------------------------------------------------------------
@@ -751,14 +752,17 @@ impl BitcoinAddressValidator {
         let wallets = Self::create_sweep_wallets(mnemonic_phrase, network, bip39_passphrase)?;
 
         let electrum_url = electrum_url.to_string();
-        let wallets = tokio::task::spawn_blocking(move || {
-            let backend = Self::create_electrum_backend(&electrum_url)?;
-            let mut wallets = wallets;
-            Self::sync_wallets(&mut wallets, &backend)?;
-            Ok::<_, SweepError>(wallets)
-        })
-        .await
-        .map_err(|e| SweepError::SweepFailed(format!("Sync task failed: {}", e)))??;
+        let wallets = run_blocking(
+            "Sync",
+            move || {
+                let backend = Self::create_electrum_backend(&electrum_url)?;
+                let mut wallets = wallets;
+                Self::sync_wallets(&mut wallets, &backend)?;
+                Ok::<_, SweepError>(wallets)
+            },
+            SweepError::SweepFailed,
+        )
+        .await?;
 
         let legacy_utxos = wallets
             .legacy_wallet
@@ -810,16 +814,19 @@ impl BitcoinAddressValidator {
             })?;
 
         let electrum_url_owned = electrum_url.to_string();
-        let (wallets, electrum_client) = tokio::task::spawn_blocking(move || {
-            let backend = Self::create_electrum_backend(&electrum_url_owned)?;
-            let mut wallets = wallets;
-            Self::sync_wallets(&mut wallets, &backend)?;
+        let (wallets, electrum_client) = run_blocking(
+            "Sync",
+            move || {
+                let backend = Self::create_electrum_backend(&electrum_url_owned)?;
+                let mut wallets = wallets;
+                Self::sync_wallets(&mut wallets, &backend)?;
 
-            let tx_client = Self::create_electrum_client(&electrum_url_owned)?;
-            Ok::<_, SweepError>((wallets, tx_client))
-        })
-        .await
-        .map_err(|e| SweepError::SweepFailed(format!("Sync task failed: {}", e)))??;
+                let tx_client = Self::create_electrum_client(&electrum_url_owned)?;
+                Ok::<_, SweepError>((wallets, tx_client))
+            },
+            SweepError::SweepFailed,
+        )
+        .await?;
 
         let legacy_utxos: Vec<_> = wallets
             .legacy_wallet
@@ -875,6 +882,9 @@ impl BitcoinAddressValidator {
             let mut psbt = Psbt::from_unsigned_tx(tx)
                 .map_err(|e| SweepError::SweepFailed(format!("Failed to create PSBT: {}", e)))?;
 
+            // `from_unsigned_tx` makes one PSBT input per transaction input, and
+            // the transaction has one input per entry of `all_utxos`, so `i` is
+            // always in range.
             for (i, utxo) in all_utxos.iter().enumerate() {
                 psbt.inputs[i].witness_utxo = Some(utxo.txout.clone());
 
@@ -952,6 +962,7 @@ impl BitcoinAddressValidator {
             .map(|u| u.value)
             .sum();
 
+        // Exactly one output: checked just above.
         let output_amount = psbt.unsigned_tx.output[0].value;
         let fee_amount = total_input.saturating_sub(output_amount);
         let utxos_count = psbt.inputs.len() as u32;
@@ -959,14 +970,17 @@ impl BitcoinAddressValidator {
         let wallets = Self::create_sweep_wallets(mnemonic_phrase, network, bip39_passphrase)?;
 
         let electrum_url_owned = electrum_url.to_string();
-        let wallets = tokio::task::spawn_blocking(move || {
-            let backend = Self::create_electrum_backend(&electrum_url_owned)?;
-            let mut wallets = wallets;
-            Self::sync_wallets(&mut wallets, &backend)?;
-            Ok::<_, SweepError>(wallets)
-        })
-        .await
-        .map_err(|e| SweepError::SweepFailed(format!("Sync task failed: {}", e)))??;
+        let wallets = run_blocking(
+            "Sync",
+            move || {
+                let backend = Self::create_electrum_backend(&electrum_url_owned)?;
+                let mut wallets = wallets;
+                Self::sync_wallets(&mut wallets, &backend)?;
+                Ok::<_, SweepError>(wallets)
+            },
+            SweepError::SweepFailed,
+        )
+        .await?;
 
         let mut signing_psbt = psbt;
         Self::sign_psbt(&wallets, &mut signing_psbt)?;
@@ -983,15 +997,18 @@ impl BitcoinAddressValidator {
         let txid = final_tx.txid();
 
         let electrum_url_owned = electrum_url.to_string();
-        tokio::task::spawn_blocking(move || {
-            use bdk::blockchain::Blockchain;
-            let backend = Self::create_electrum_backend(&electrum_url_owned)?;
-            backend
-                .broadcast(&final_tx)
-                .map_err(|e| SweepError::SweepFailed(format!("Broadcast failed: {}", e)))
-        })
-        .await
-        .map_err(|e| SweepError::SweepFailed(format!("Broadcast task panicked: {}", e)))??;
+        run_blocking(
+            "Broadcast",
+            move || {
+                use bdk::blockchain::Blockchain;
+                let backend = Self::create_electrum_backend(&electrum_url_owned)?;
+                backend
+                    .broadcast(&final_tx)
+                    .map_err(|e| SweepError::SweepFailed(format!("Broadcast failed: {}", e)))
+            },
+            SweepError::SweepFailed,
+        )
+        .await?;
 
         Ok(SweepResult {
             txid: txid.to_string(),
@@ -1066,31 +1083,32 @@ pub async fn broadcast_raw_tx(
     let (tx_bytes, local_txid) = decode_and_compute_txid(&serialized_tx)?;
     let electrum_url_owned = electrum_url.to_string();
 
-    tokio::task::spawn_blocking(move || {
-        let client = bdk::electrum_client::Client::new(&electrum_url_owned).map_err(|e| {
-            BroadcastError::ElectrumError {
-                error_details: format!("Failed to connect to Electrum: {}", e),
-            }
-        })?;
+    run_blocking(
+        "Broadcast",
+        move || {
+            let client = bdk::electrum_client::Client::new(&electrum_url_owned).map_err(|e| {
+                BroadcastError::ElectrumError {
+                    error_details: format!("Failed to connect to Electrum: {}", e),
+                }
+            })?;
 
-        match client.transaction_broadcast_raw(&tx_bytes) {
-            Ok(_) => Ok(()),
-            Err(e) => {
-                let message = e.to_string();
-                if is_already_known_broadcast_error(&message) {
-                    Ok(())
-                } else {
-                    Err(BroadcastError::ElectrumError {
-                        error_details: format!("Broadcast failed: {}", message),
-                    })
+            match client.transaction_broadcast_raw(&tx_bytes) {
+                Ok(_) => Ok(()),
+                Err(e) => {
+                    let message = e.to_string();
+                    if is_already_known_broadcast_error(&message) {
+                        Ok(())
+                    } else {
+                        Err(BroadcastError::ElectrumError {
+                            error_details: format!("Broadcast failed: {}", message),
+                        })
+                    }
                 }
             }
-        }
-    })
-    .await
-    .map_err(|e| BroadcastError::TaskError {
-        error_details: format!("Broadcast task failed: {}", e),
-    })??;
+        },
+        |error_details| BroadcastError::TaskError { error_details },
+    )
+    .await?;
 
     Ok(local_txid.to_string())
 }
@@ -1358,16 +1376,8 @@ pub(crate) fn connect_and_get_tip(
     Ok((client, tip_height))
 }
 
-fn panic_payload_to_string(payload: &(dyn Any + Send)) -> String {
-    if let Some(message) = payload.downcast_ref::<&str>() {
-        (*message).to_string()
-    } else if let Some(message) = payload.downcast_ref::<String>() {
-        message.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
-}
-
+/// Runs an account-info `task` on the blocking pool; a panic in it becomes
+/// `SyncError` ("<task_name> task panicked: <message>").
 pub(super) async fn run_account_info_blocking<T, F>(
     task_name: &'static str,
     task: F,
@@ -1376,19 +1386,10 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, AccountInfoError> + Send + 'static,
 {
-    tokio::task::spawn_blocking(move || {
-        catch_unwind(AssertUnwindSafe(task)).map_err(|payload| AccountInfoError::SyncError {
-            error_details: format!(
-                "{} task panicked: {}",
-                task_name,
-                panic_payload_to_string(payload.as_ref())
-            ),
-        })?
+    run_blocking(task_name, task, |error_details| {
+        AccountInfoError::SyncError { error_details }
     })
     .await
-    .map_err(|e| AccountInfoError::SyncError {
-        error_details: format!("{} task failed: {}", task_name, e),
-    })?
 }
 
 /// Create a BDK wallet (in-memory, unsynced) from the resolved setup.
