@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- BIP 321 amounts follow the BIP's grammar (`*digit [ "." *digit ]`, decimal BTC) and are parsed with integer math instead of `f64`: `amount=1e3` no longer reads as 1,000 BTC nor `inf` as the largest amount, and an amount with an exponent, unit, comma, sign or digits below one satoshi is invalid. On-chain URIs keep an invalid amount as 0, as before. `bitcoin:?amount=…&lightning=<BOLT11>` returns `InvalidAmount` when the amount is invalid, differs from the invoice's amount (compared in millisatoshis), or the invoice states no amount or zero. `bitcoin:?amount=…&lightning=<LNURL>` decodes an LNURL-pay with `min_sendable` and `max_sendable` set to the amount, so the apps treat it as fixed, and returns `InvalidAmount` when the amount is invalid, zero, outside the service's range, or beside a non-pay LNURL; zero and malformed amounts are refused before the LNURL is fetched.
 - Android: the native library is built for size (opt-level `z`, LTO, one codegen unit), so its arm64 library shrinks from 46.9 MB to 26.8 MB and its armeabi-v7a library from 32.3 MB to 20.3 MB.
 - The iOS package links in one app with Paykit v0.2: its headers sit in their own `bitkitcoreFFI` folder, and BLAKE3 is built as pure Rust, so the two libraries no longer clash over `module.modulemap` or BLAKE3's C symbols.
 - `pubky_swaps_route_paykit_payment` in `MostPrivate` asks no swap provider for a quote when a service leg is at least as private as a swap (hash- or point-locked), and pays through that leg.
