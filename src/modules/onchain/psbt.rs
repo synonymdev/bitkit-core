@@ -107,6 +107,7 @@ fn validate_signature_hash_types(psbt: &Psbt) -> Result<(), PsbtCompletionError>
             &script_pubkey,
             script_sig,
             witness,
+            // `previous_output` above returned, so this index exists.
             psbt.unsigned_tx.input[index].sequence,
             psbt.unsigned_tx.lock_time,
         )
@@ -147,8 +148,15 @@ fn previous_output<'a>(
     index: usize,
     label: &str,
 ) -> Result<Option<&'a bitcoin::TxOut>, PsbtCompletionError> {
-    let input = &psbt.inputs[index];
-    let transaction_input = &psbt.unsigned_tx.input[index];
+    // A parsed PSBT has one input map per transaction input; a typed error
+    // keeps that from ever being a panic on signer-supplied data.
+    let (Some(input), Some(transaction_input)) =
+        (psbt.inputs.get(index), psbt.unsigned_tx.input.get(index))
+    else {
+        return Err(PsbtCompletionError::InvalidPsbt {
+            reason: format!("{label} PSBT has no input {index}"),
+        });
+    };
     let non_witness_output = match &input.non_witness_utxo {
         Some(transaction) => {
             if transaction.compute_txid() != transaction_input.previous_output.txid {
@@ -222,6 +230,31 @@ mod tests {
 
         assert_eq!(completed.txid, transaction.compute_txid().to_string());
         assert_eq!(transaction.input[0].witness.len(), 2);
+    }
+
+    #[test]
+    fn previous_output_reports_a_missing_input_as_an_error() {
+        let (_, signed) = native_segwit_psbts();
+        let mut psbt = parse_psbt(&signed, "signed").unwrap();
+
+        let error = previous_output(&psbt, 1, "signed").unwrap_err();
+        assert!(
+            matches!(&error, PsbtCompletionError::InvalidPsbt { reason } if reason == "signed PSBT has no input 1"),
+            "unexpected error: {error:?}"
+        );
+
+        // An input map without its transaction input, which parsing never yields.
+        psbt.inputs.push(Default::default());
+        assert!(matches!(
+            previous_output(&psbt, 1, "signed"),
+            Err(PsbtCompletionError::InvalidPsbt { .. })
+        ));
+        // And the other way round.
+        psbt.inputs.clear();
+        assert!(matches!(
+            previous_output(&psbt, 0, "signed"),
+            Err(PsbtCompletionError::InvalidPsbt { .. })
+        ));
     }
 
     #[test]
