@@ -91,6 +91,11 @@ use crate::onchain::{
     start_watcher, stop_all_watchers, stop_watcher, EventListener, WatcherParams,
 };
 pub use modules::activity;
+pub use modules::legacy_paykit::{
+    fetch_legacy_paykit_state, read_legacy_paykit_backup, LegacyPaykitBackup,
+    LegacyPaykitBackupError, LegacyPaykitContact, LegacyPaykitPaymentAttempt,
+    LegacyPaykitPaymentOutcome, LegacyPaykitReceipt,
+};
 pub use modules::lnurl;
 pub use modules::onchain;
 pub use modules::paykit_route::{
