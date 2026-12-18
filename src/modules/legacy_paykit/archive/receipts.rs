@@ -1,38 +1,37 @@
 use serde::Deserialize;
 
-use super::{messages, Amount, Period, Timestamp};
+use super::{Amount, Period};
 
+// The writer stores timestamps as strings. Parse only the displayed time
+// when projecting a receipt so a bad date affects just that row.
 #[derive(Deserialize)]
 pub struct ReceiptHistory<'a> {
     #[serde(borrow)]
-    pub stream: Vec<messages::Incoming<'a>>,
-    pub dedup: Vec<messages::Dedup<'a>>,
-    pub access: Vec<Access<'a>>,
     pub received: Vec<Received<'a>>,
     pub issued: Vec<Issued<'a>>,
 }
 
 #[derive(Deserialize)]
-pub struct Access<'a> {
-    pub peer: &'a str,
-    pub app: &'a str,
-    pub authorized: bool,
-    pub stream_id: u64,
-    pub batch_id: u64,
-    pub event_id: &'a str,
-    pub receipt_id: &'a str,
-    pub payment: Payment<'a>,
-    pub location: &'a str,
-    pub key: &'a str,
-    pub status: Retrieval,
-    _attempted: Option<Timestamp>,
-    _retrieved: Option<Timestamp>,
+pub(super) struct Access<'a> {
+    _peer: &'a str,
+    _app: &'a str,
+    _authorized: bool,
+    _stream_id: u64,
+    _batch_id: u64,
+    _event_id: &'a str,
+    _receipt_id: &'a str,
+    _payment: Payment<'a>,
+    _location: &'a str,
+    _key: &'a str,
+    _status: Retrieval,
+    _attempted: Option<&'a str>,
+    _retrieved: Option<&'a str>,
     _error: Option<&'a str>,
-    _received: Timestamp,
+    _received: &'a str,
 }
 
 #[derive(Deserialize)]
-pub enum Retrieval {
+enum Retrieval {
     Pending,
     Retrieved,
     NotFound,
@@ -43,16 +42,16 @@ pub enum Retrieval {
 pub struct Received<'a> {
     pub issuer: &'a str,
     pub app: &'a str,
-    pub event_id: &'a str,
-    pub key_hash: &'a str,
+    _event_id: &'a str,
+    _key_hash: &'a str,
     pub receipt_id: &'a str,
     pub payment: Payment<'a>,
     pub recipient: &'a str,
     pub endpoint: Option<&'a str>,
     pub amount: Option<Amount<'a>>,
     _metadata_json: &'a str,
-    pub location: &'a str,
-    pub retrieved_at: Timestamp,
+    _location: &'a str,
+    pub retrieved_at: &'a str,
 }
 
 #[derive(Deserialize)]
@@ -60,19 +59,19 @@ pub struct Issued<'a> {
     pub peer: &'a str,
     pub app: &'a str,
     pub receipt_id: &'a str,
-    pub event_id: &'a str,
+    _event_id: &'a str,
     pub payment: Payment<'a>,
     pub endpoint: Option<&'a str>,
     pub amount: Option<Amount<'a>>,
-    pub location: &'a str,
+    _location: &'a str,
     _encrypted_receipt: &'a str,
-    pub access_json: &'a str,
+    _access_json: &'a str,
     _status: Issuance,
     _outbound_id: Option<u64>,
-    pub created_at: Timestamp,
-    _updated: Timestamp,
-    _stored: Option<Timestamp>,
-    _access_queued: Option<Timestamp>,
+    pub created_at: &'a str,
+    _updated: &'a str,
+    _stored: Option<&'a str>,
+    _access_queued: Option<&'a str>,
     _error: Option<&'a str>,
 }
 
@@ -86,7 +85,7 @@ enum Issuance {
     AccessFailed,
 }
 
-#[derive(Deserialize, PartialEq, Eq)]
+#[derive(Deserialize)]
 pub struct Payment<'a> {
     pub reference: &'a str,
     pub request: Option<&'a str>,

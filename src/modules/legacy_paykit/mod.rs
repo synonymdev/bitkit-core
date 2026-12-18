@@ -73,7 +73,13 @@ pub fn read_legacy_paykit_backup(
         .map_err(|_| IdentityMismatch)?
         .z32();
     let backup = archive::read(&bytes)?;
-    if backup.identity.and_then(|(key, _)| key) != Some(owner.as_str()) {
+    if backup.identity.and_then(|(key, _)| key) != Some(owner.as_str())
+        || backup
+            .receipts
+            .received
+            .iter()
+            .any(|r| r.recipient != owner)
+    {
         return Err(IdentityMismatch);
     }
     project(
@@ -107,7 +113,7 @@ fn project(
         contacts,
         blocked_public_keys: blocked.into_iter().map(str::to_owned).collect(),
         payment_attempts: history::attempts(accounting, owner)?,
-        receipts: receipts::read(receipts, owner)?,
+        receipts: receipts::read(receipts, owner),
     })
 }
 

@@ -106,15 +106,9 @@ pub(super) fn attempts(
 }
 
 pub(super) fn canonical_id(value: &str) -> bool {
-    normalized_id(value).is_ok_and(|id| id == value)
-}
-
-pub(super) fn normalized_id(value: &str) -> Result<String, LegacyPaykitBackupError> {
-    let id = Uuid::try_parse(value).map_err(|_| InvalidBackup)?;
-    if id.get_version_num() != 4 || id.get_variant() != Variant::RFC4122 {
-        return Err(InvalidBackup);
-    }
-    Ok(id.hyphenated().to_string())
+    Uuid::try_parse(value).is_ok_and(|id| {
+        id.get_version_num() == 4 && id.get_variant() == Variant::RFC4122 && id.to_string() == value
+    })
 }
 
 pub(super) fn validate_amount(

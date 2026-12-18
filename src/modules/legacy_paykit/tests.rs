@@ -90,88 +90,72 @@ fn test_legacy_paykit_accounting_and_retrieved_receipt() {
     assert!(!receipt.prepared_locally);
 }
 
-#[test]
-fn test_legacy_paykit_rejects_mixed_identity_or_damaged_evidence() {
-    let bytes = hex::decode(CURRENT).unwrap();
-    let mutated = |text: &str, index: usize, replacement: &str| {
-        let mut input = bytes.clone();
-        let pos = input
-            .windows(text.len())
-            .enumerate()
-            .filter(|(_, bytes)| *bytes == text.as_bytes())
-            .nth(index)
-            .unwrap()
-            .0;
-        input[pos..pos + replacement.len()].copy_from_slice(replacement.as_bytes());
-        read_legacy_paykit_backup(hex::encode(input), ACCOUNT.into())
-    };
-    // Both payer scopes precede the identity record. The receipt recipient comes last.
-    for index in [0, 1, 2, 3] {
-        assert!(matches!(
-            mutated(ACCOUNT, index, PEER),
-            Err(IdentityMismatch)
-        ));
-    }
-    for index in [0, 1, 2] {
-        assert!(matches!(
-            mutated("test-reference-1", index, "z"),
-            Err(InvalidBackup)
-        ));
-    }
-    for index in [0, 1] {
-        assert!(matches!(mutated("sha256:", index, "x"), Err(InvalidBackup)));
-    }
-    assert!(matches!(
-        mutated("btc-lightning-bolt11", 0, "btc-lightning-bolt1?"),
-        Err(InvalidBackup)
-    ));
-    assert!(matches!(mutated("12.34", 0, "-"), Err(InvalidBackup)));
+fn modified_backup(
+    text: &str,
+    index: usize,
+    replacement: &str,
+) -> Result<LegacyPaykitBackup, LegacyPaykitBackupError> {
+    let mut bytes = hex::decode(CURRENT).unwrap();
+    let pos = bytes
+        .windows(text.len())
+        .enumerate()
+        .filter(|(_, bytes)| *bytes == text.as_bytes())
+        .nth(index)
+        .unwrap()
+        .0;
+    bytes[pos..pos + replacement.len()].copy_from_slice(replacement.as_bytes());
+    read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into())
 }
 
 #[test]
-fn test_legacy_paykit_decodes_receipt_json_before_matching_canonical_records() {
-    use sha2::{Digest, Sha256};
+fn test_legacy_paykit_rejects_mixed_identity_or_damaged_accounting() {
+    // Both payer scopes precede the identity record. The receipt recipient comes last.
+    for index in 0..4 {
+        assert!(matches!(
+            modified_backup(ACCOUNT, index, PEER),
+            Err(IdentityMismatch)
+        ));
+    }
+    assert!(matches!(
+        modified_backup("12.34", 0, "-"),
+        Err(InvalidBackup)
+    ));
+}
 
+#[test]
+fn test_legacy_paykit_skips_only_the_invalid_receipt() {
+    let mut expected = read_legacy_paykit_backup(CURRENT.into(), ACCOUNT.into()).unwrap();
+    expected.receipts.clear();
+    let backup = modified_backup("btc-lightning-bolt11", 0, "?").unwrap();
+    assert!(backup == expected);
+}
+
+#[test]
+fn test_legacy_paykit_excludes_invalid_receipt_details() {
     let bytes = hex::decode(CURRENT).unwrap();
-    let backup = archive::read(&bytes).unwrap();
-    let raw = backup.receipts.stream[0].json;
-    let digest = backup.receipts.dedup[0].payload_hash;
-    let encode = |text: &str| {
-        let mut buffer = [0_u8; 1024];
-        postcard::to_slice(text, &mut buffer).unwrap().to_vec()
+    let check = |edit: fn(&mut archive::Received<'_>)| {
+        let mut history = archive::read(&bytes).unwrap().receipts;
+        edit(&mut history.received[0]);
+        assert!(receipts::read(history, ACCOUNT).is_empty());
     };
-    let replace = |input: &mut Vec<u8>, old: &str, new: &str| {
-        let old = encode(old);
-        let offset = input.windows(old.len()).position(|v| v == old).unwrap();
-        input.splice(offset..offset + old.len(), encode(new));
-    };
-    let read = |data: &[u8]| read_legacy_paykit_backup(hex::encode(data), ACCOUNT.into());
-    for (old, new) in [
-        ("/", r"\/"),
-        ("bitkit", r"\u0062itkit"),
-        ("paykit.receipt_access", r"paykit.\u0072eceipt_access"),
-        ("ddddeeff", "DDDDEEFF"),
-        (r#""receipt_id":"ddddaabb"#, r#""receipt_id":"DDDDAABB"#),
-        ("aaaabbbb", "AAAABBBB"),
-        ("test-reference-1", r"test-\u0072eference-1"),
+    check(|r| r.payment.reference = "bad\nreference");
+    check(|r| r.amount = Some(("-1", "usd")));
+    check(|r| r.receipt_id = "bad");
+    check(|r| r.payment.request = Some("bad"));
+    check(|r| r.app = "!");
+    check(|r| r.retrieved_at = "invalid date");
+    check(|r| r.issuer = ACCOUNT);
+}
+
+#[test]
+fn test_legacy_paykit_uses_saved_receipts_independently_of_delivery() {
+    let expected = read_legacy_paykit_backup(CURRENT.into(), ACCOUNT.into()).unwrap();
+    for (text, occurrence) in [
+        ("paykit.receipt_access", 0),
+        ("test-reference-1", 1),
+        ("sha256:", 0),
     ] {
-        let edited = raw.replace(old, new);
-        assert!(raw != edited);
-        let mut data = bytes.clone();
-        replace(&mut data, raw, &edited);
-        assert!(matches!(read(&data), Err(InvalidBackup)));
-        let hash = format!("sha256:{:x}", Sha256::digest(edited.as_bytes()));
-        replace(&mut data, digest, &hash);
-        let imported = read(&data).unwrap();
-        let [receipt] = &imported.receipts[..] else {
-            panic!("expected one retrieved receipt");
-        };
-        assert_eq!(receipt.receipt_id, "ddddaabb-1111-4222-8333-000000000001");
-        assert_eq!(receipt.payment_reference, "test-reference-1");
-        assert_eq!(
-            receipt.payment_request_id.as_deref(),
-            Some("aaaabbbb-1111-4222-8333-000000000001")
-        );
+        assert!(modified_backup(text, occurrence, "x").unwrap() == expected);
     }
 }
 
@@ -355,35 +339,29 @@ fn test_legacy_paykit_nonterminal_outcomes_are_unresolved() {
 fn test_legacy_paykit_prepared_receipt_has_only_display_fields() {
     let receipt = "ddddaabb-1111-4222-8333-000000000001";
     let event = "ddddeeff-1111-4222-8333-000000000001";
-    let location = format!("/pub/paykit/v0/private/receipts/{receipt}");
-    let access = serde_json::json!({
-        "version": 1, "kind": "paykit.receipt_access", "app_id": "bitkit",
-        "event_id": event, "receipt_id": receipt,
-        "payment_reference": "reference", "location": location,
-        "key": "A".repeat(43)
-    })
-    .to_string();
-    let issued = (
-        PEER,
-        "bitkit",
-        receipt,
-        event,
-        "reference",
-        [0_u8; 3],
-        Some(("0.2", "btc")),
-        location,
-        "ciphertext",
-        access,
-        [0_u8; 2],
-        TIME,
-        TIME,
-        [0_u8; 3],
-    );
+    let issued = |reference| {
+        (
+            PEER,
+            "bitkit",
+            receipt,
+            event,
+            reference,
+            [0_u8; 3],
+            Some(("0.2", "btc")),
+            "old location",
+            "ciphertext",
+            "unused access JSON",
+            [0_u8; 2],
+            TIME,
+            TIME,
+            [0_u8; 3],
+        )
+    };
     let archive = (
         [2_u8, 0, 0, 2],
         Some((Some(OWNER), TIME)),
         [0_u8; 12],
-        vec![issued],
+        vec![issued(""), issued("reference"), issued("reference")],
         [0_u8; 5],
     );
     let mut buf = [0_u8; 2048];

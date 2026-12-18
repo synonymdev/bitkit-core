@@ -32,22 +32,22 @@ enum OutboundStatus {
 }
 
 #[derive(Deserialize)]
-pub struct Incoming<'a> {
-    pub id: u64,
-    pub peer: &'a str,
-    pub batch: u64,
-    pub json: &'a str,
-    pub version: Option<u32>,
-    pub kind: Option<&'a str>,
-    pub app: Option<&'a str>,
-    pub known_kind: Option<&'a str>,
-    pub status: ParseStatus,
+pub(super) struct Incoming<'a> {
+    _id: u64,
+    _peer: &'a str,
+    _batch: u64,
+    _json: &'a str,
+    _version: Option<u32>,
+    _kind: Option<&'a str>,
+    _app: Option<&'a str>,
+    _known_kind: Option<&'a str>,
+    _status: ParseStatus,
     _error: Option<&'a str>,
-    _received: Timestamp,
+    _received: &'a str,
 }
 
 #[derive(Deserialize)]
-pub enum ParseStatus {
+enum ParseStatus {
     Valid,
     MalformedRecognized,
     UnknownKind,
@@ -55,12 +55,12 @@ pub enum ParseStatus {
 }
 
 #[derive(Deserialize)]
-pub struct Dedup<'a> {
-    pub peer: &'a str,
-    pub event_id: &'a str,
-    pub kind: &'a str,
-    pub payload_hash: &'a str,
-    pub first: u64,
+pub(super) struct Dedup<'a> {
+    _peer: &'a str,
+    _event_id: &'a str,
+    _kind: &'a str,
+    _payload_hash: &'a str,
+    _first: u64,
     _duplicates: Discard<u64>,
     _conflicts: Discard<u64>,
 }

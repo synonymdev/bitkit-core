@@ -16,8 +16,7 @@ use serde::{
 
 use super::{InvalidBackup, LegacyPaykitBackupError, UnsupportedVersion};
 pub(super) use accounting::{Accounting, ExecutionStatus};
-pub(super) use messages::{Dedup, Incoming, ParseStatus};
-pub(super) use receipts::{Access, Issued, Payment, ReceiptHistory, Received, Retrieval};
+pub(super) use receipts::{Issued, Payment, ReceiptHistory, Received};
 
 type Timestamp = DateTime<Utc>;
 type Period<'a> = (&'a str, &'a str);
@@ -50,6 +49,9 @@ pub(super) struct Backup<'a> {
     _execution_claims: Discard<(&'a str, &'a str, &'a str, Timestamp)>,
     _links: Discard<Link<'a>>,
     _outbound: Discard<messages::Outbound<'a>>,
+    _stream: Discard<messages::Incoming<'a>>,
+    _dedup: Discard<messages::Dedup<'a>>,
+    _access: Discard<receipts::Access<'a>>,
     pub receipts: ReceiptHistory<'a>,
     _next_outbound: u64,
     _next_batch: u64,

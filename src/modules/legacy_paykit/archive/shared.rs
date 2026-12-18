@@ -1,13 +1,11 @@
 //! Bitkit 3.2's encrypted state stores maps, unlike the exported backup.
 //! Check the keys before using their values, especially the denial records.
 use super::{
-    accounting::Accounting, messages, Access, Contact, Cursor, Dedup, Discard, Endpoint, Incoming,
-    Intake, InvalidBackup, Issued, LegacyPaykitBackupError, Link, LinkedPeer, ReceiptHistory,
-    Received, Reservation, Timestamp, UnsupportedVersion,
+    accounting::Accounting, messages, receipts::Access, Contact, Cursor, Discard, Endpoint, Intake,
+    InvalidBackup, Issued, LegacyPaykitBackupError, Link, LinkedPeer, ReceiptHistory, Received,
+    Reservation, Timestamp, UnsupportedVersion,
 };
 use serde::Deserialize;
-use std::collections::HashSet;
-use std::hash::Hash;
 
 type Pair<'a> = (&'a str, &'a str);
 type Capabilities = (bool, bool, bool, bool);
@@ -38,11 +36,11 @@ struct State<'a> {
     _claims: Discard<(Pair<'a>, Claim<'a>)>,
     _outbound: Discard<messages::Outbound<'a>>,
     _next_outbound: u64,
-    stream: Vec<Incoming<'a>>,
+    _stream: Discard<messages::Incoming<'a>>,
     _next_batch: u64,
     _next_item: u64,
-    dedup: Vec<(Pair<'a>, Dedup<'a>)>,
-    access: Vec<(Pair<'a>, Access<'a>)>,
+    _dedup: Discard<(Pair<'a>, messages::Dedup<'a>)>,
+    _access: Discard<(Pair<'a>, Access<'a>)>,
     received: Vec<(Pair<'a>, Received<'a>)>,
     issued: Vec<(Pair<'a>, Issued<'a>)>,
     _cursors: Discard<(&'a str, Cursor<'a>)>,
@@ -53,14 +51,14 @@ struct State<'a> {
     _admitted: Discard<Pair<'a>>,
 }
 
-fn values<K: Hash + Eq, T>(
+// Contact and block duplicates are checked by the common reader.
+fn values<K: Eq, T>(
     rows: Vec<(K, T)>,
     key: impl Fn(&T) -> K,
 ) -> Result<Vec<T>, LegacyPaykitBackupError> {
-    let mut seen = HashSet::new();
     rows.into_iter()
         .map(|(stored, row)| {
-            if key(&row) != stored || !seen.insert(stored) {
+            if key(&row) != stored {
                 return Err(InvalidBackup);
             }
             Ok(row)
@@ -83,15 +81,21 @@ pub(in super::super) fn read(
     }
     if state.identity.and_then(|(key, _)| key) != Some(owner)
         || state.noise_public_key != Some(noise_key)
+        || state.received.iter().any(|(_, r)| r.recipient != owner)
     {
         return Err(LegacyPaykitBackupError::IdentityMismatch);
     }
     let receipts = ReceiptHistory {
-        stream: state.stream,
-        dedup: values(state.dedup, |r| (r.peer, r.event_id))?,
-        access: values(state.access, |r| (r.peer, r.event_id))?,
-        received: values(state.received, |r| (r.issuer, r.receipt_id))?,
-        issued: values(state.issued, |r| (r.peer, r.receipt_id))?,
+        received: state
+            .received
+            .into_iter()
+            .filter_map(|(key, r)| (key == (r.issuer, r.receipt_id)).then_some(r))
+            .collect(),
+        issued: state
+            .issued
+            .into_iter()
+            .filter_map(|(key, r)| (key == (r.peer, r.receipt_id)).then_some(r))
+            .collect(),
     };
     super::super::project(
         values(state.peers, |r| r.counterparty)?,
@@ -104,8 +108,7 @@ pub(in super::super) fn read(
 
 #[cfg(test)]
 #[test]
-fn test_shared_state_keys_match_and_are_unique() {
+fn test_shared_state_keys_match_their_records() {
     assert_eq!(values(vec![(1, 1)], |v| *v).unwrap(), vec![1]);
     assert_eq!(values(vec![(2, 1)], |v| *v), Err(InvalidBackup));
-    assert_eq!(values(vec![(1, 1), (1, 1)], |v| *v), Err(InvalidBackup));
 }
