@@ -437,23 +437,38 @@ async fn uri_without_address_rejects_an_amount_its_lnurl_cannot_pay() {
     }
 }
 
-/// An LNURL whose endpoint refuses connections, so a decode that reaches the network fails with `InvalidFormat`.
-fn unreachable_lnurl() -> String {
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    lnurl::lnurl::LnUrl::from_url(format!("http://127.0.0.1:{port}/lnurlp")).to_string()
+/// An LNURL whose endpoint answers every request with HTTP 503, and the number of requests it has received.
+fn failing_lnurl() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = std::sync::Arc::new(AtomicUsize::new(0));
+    let counter = requests.clone();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 4096];
+            let _ = stream.read(&mut request);
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = stream.write_all(
+                b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    let lnurl = lnurl::lnurl::LnUrl::from_url(format!("http://{addr}/lnurlp")).to_string();
+    (lnurl, requests)
 }
 
 #[tokio::test]
 async fn uri_without_address_rejects_an_invalid_lnurl_amount_before_fetching() {
-    let lnurl = unreachable_lnurl();
+    use std::sync::atomic::Ordering;
+    let (lnurl, requests) = failing_lnurl();
     assert!(matches!(
         decode(&format!("bitcoin:?lightning={lnurl}")).await,
         Err(DecodingError::InvalidFormat)
     ));
+    let fetches = requests.load(Ordering::SeqCst);
+    assert!(fetches > 0, "the control decode did not reach the endpoint");
     for amount in ["0", "0.000", "1e3"] {
         let uri = format!("bitcoin:?amount={amount}&lightning={lnurl}");
         assert!(
@@ -461,6 +476,11 @@ async fn uri_without_address_rejects_an_invalid_lnurl_amount_before_fetching() {
             "{uri}"
         );
     }
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        fetches,
+        "an invalid amount reached the endpoint"
+    );
 }
 
 // Edge cases
