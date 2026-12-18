@@ -335,6 +335,33 @@ fn watcher_thread_panic_after_init_tells_the_listener_and_cleans_up() {
     assert_eq!(registered_generation(watcher_id), None);
 }
 
+/// A stop that lands after the thread read the shutdown flag still removed the
+/// entry first; the thread must not report a panic for a watcher already stopped.
+#[test]
+fn watcher_thread_panic_racing_a_stop_sends_no_event() {
+    let watcher_id = "guard-panic-racing-stop";
+    let (generation, shutdown_rx) = register_test_watcher(watcher_id);
+    let listener = RecordingListener::default();
+    let (init_tx, _init_rx) = oneshot::channel();
+
+    run_watcher_thread(
+        watcher_id,
+        generation,
+        &shutdown_rx,
+        &listener,
+        init_tx,
+        |init| {
+            init.report(Ok(()));
+            // The entry goes away without the flag being seen, as when
+            // `stop_watcher` lands between the flag check and the removal.
+            lock_watchers().remove(watcher_id);
+            panic!("loop blew up");
+        },
+    );
+
+    assert!(listener.events().is_empty());
+}
+
 #[test]
 fn watcher_thread_panic_after_init_survives_a_panicking_listener() {
     let watcher_id = "guard-panic-after-init-bad-listener";
@@ -453,8 +480,9 @@ fn watcher_registry_recovers_from_a_poisoned_lock() {
 
 /// A local Electrum URL nothing listens on, so connecting fails at once.
 fn refused_electrum_url() -> String {
-    // Port 1 (tcpmux) is reserved and closed on test machines; a port picked
-    // from `bind(":0")` and dropped could be taken by a parallel mock server.
+    // Port 1 (tcpmux) is reserved; nothing listens on it on macOS or the Linux
+    // CI runners, so loopback refuses it at once. A port picked from
+    // `bind(":0")` and dropped could be taken by a parallel mock server.
     "tcp://127.0.0.1:1".to_string()
 }
 

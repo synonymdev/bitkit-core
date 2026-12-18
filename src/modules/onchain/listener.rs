@@ -100,10 +100,16 @@ fn lock_watchers() -> MutexGuard<'static, HashMap<String, WatcherHandle>> {
 ///
 /// Guards against a watcher's own teardown evicting a newer watcher that was
 /// started under the same `watcher_id` in the teardown window.
-fn remove_watcher_if_generation(watcher_id: &str, generation: u64) {
+/// Returns whether the entry was still this generation's and got removed.
+/// `stop_watcher` and `stop_all_watchers` remove it under the same lock, so
+/// `false` also means the watcher was stopped.
+fn remove_watcher_if_generation(watcher_id: &str, generation: u64) -> bool {
     let mut watchers = lock_watchers();
     if watchers.get(watcher_id).map(|h| h.generation) == Some(generation) {
         watchers.remove(watcher_id);
+        true
+    } else {
+        false
     }
 }
 
@@ -183,8 +189,10 @@ fn run_watcher_thread(
         }
     }
 
-    remove_watcher_if_generation(watcher_id, generation);
-    if let Some(event) = last_event {
+    // A stop that lands after the shutdown check above still removed the
+    // entry first, so it is told apart here, atomically with the removal.
+    let still_ours = remove_watcher_if_generation(watcher_id, generation);
+    if let (true, Some(event)) = (still_ours, last_event) {
         notify_listener(listener, watcher_id, event);
     }
 }

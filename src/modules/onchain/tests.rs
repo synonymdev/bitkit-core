@@ -816,8 +816,9 @@ mod tests {
 
     /// A local Electrum URL nothing listens on, so connecting fails at once.
     fn refused_electrum_url() -> String {
-        // Port 1 (tcpmux) is reserved and closed on test machines; a port picked
-        // from `bind(":0")` and dropped could be taken by a parallel mock server.
+        // Port 1 (tcpmux) is reserved; nothing listens on it on macOS or the Linux
+        // CI runners, so loopback refuses it at once. A port picked from
+        // `bind(":0")` and dropped could be taken by a parallel mock server.
         "tcp://127.0.0.1:1".to_string()
     }
 
