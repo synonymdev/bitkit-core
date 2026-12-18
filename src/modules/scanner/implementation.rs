@@ -141,7 +141,8 @@ impl Scanner {
     /// - a segwit address in the parameter named after its human-readable part (`bc`, `tb`, `bcrt`), decoded
     ///   as on-chain with that address,
     /// - otherwise a `lightning` BOLT11 invoice (or LNURL), decoded as Lightning. A BOLT11 invoice must state
-    ///   the URI's `amount`, if it has one.
+    ///   the URI's `amount`, if it has one. With an LNURL-pay a nonzero `amount` within its range becomes the
+    ///   fixed amount; any other LNURL, or an amount the pay request cannot take, gives `InvalidAmount`.
     ///
     /// Instructions Bitkit cannot pay (`lno`, `sp`, `pay`) give `UnsupportedType`, and no instruction at all
     /// gives `InvalidAddress`.
