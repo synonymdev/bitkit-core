@@ -2,6 +2,7 @@ pub mod activity;
 pub mod blocktank;
 pub mod hardware_wallet;
 pub mod jade;
+pub mod legacy_paykit;
 pub mod lnurl;
 pub mod onchain;
 pub mod paykit_route;
