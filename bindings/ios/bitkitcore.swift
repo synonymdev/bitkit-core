@@ -10124,8 +10124,8 @@ public struct PaykitRouteRequest {
     /**
      * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list,
      * endpoints of other assets and unknown identifiers included: the router filters them with
-     * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for network,
-     * expiry and amount.
+     * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for
+     * network, expiry and amount.
      */
     public var contactEndpoints: [PaykitEndpoint]
     /**
@@ -10158,8 +10158,8 @@ public struct PaykitRouteRequest {
         /**
          * All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list,
          * endpoints of other assets and unknown identifiers included: the router filters them with
-         * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for network,
-         * expiry and amount.
+         * `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for
+         * network, expiry and amount.
          */contactEndpoints: [PaykitEndpoint], 
         /**
          * What the wallet can spend, at most one balance per asset and rail.
@@ -24960,7 +24960,7 @@ extension PaykitRouteError: Foundation.LocalizedError {
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
- * The user's route preference, as Paykit's route solver ranks routes. Every mode pays from the
+ * The user's route preference, as the Paykit Router ranks routes. Every mode pays from the
  * wallet's own balance before any service leg.
  */
 
@@ -33135,7 +33135,7 @@ public func paykitRouteFilterEndpoints(endpoints: [PaykitEndpoint], network: Net
 /**
  * Pick how to pay a Paykit contact: `Direct` when a balance of the amount's asset reaches one of
  * the contact's endpoints, otherwise a service leg, or `None` with a reason. A bitcoin amount is
- * ranked by Paykit's route solver in `request.mode` (cheapest by default). The user never picks
+ * ranked by the Paykit Router in `request.mode` (cheapest by default). The user never picks
  * the route.
  */
 public func paykitRoutePayment(request: PaykitRouteRequest, network: Network)throws  -> PaykitRoute  {
@@ -35170,7 +35170,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_paykit_route_filter_endpoints() != 62962) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 11616) {
+    if (uniffi_bitkitcore_checksum_func_paykit_route_payment() != 8848) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pre_activity_metadata_from_json() != 61978) {

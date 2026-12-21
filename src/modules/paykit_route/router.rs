@@ -1,13 +1,13 @@
-//! Picks how to pay a Paykit contact. A bitcoin amount is routed by Paykit's route solver
-//! (`solver.rs`) in the request's mode; another asset is paid directly from a balance of it, or
+//! Picks how to pay a Paykit contact. A bitcoin amount is routed by the Paykit Router
+//! (`bitcoin.rs`) in the request's mode; another asset is paid directly from a balance of it, or
 //! through the service leg that debits least. Every mode pays directly before any service leg.
 //! The user never picks the route.
 
+use super::bitcoin::atomicity;
 use super::endpoints::{
     asset_decimals, balance_rail_known, classify, is_onchain, Identifier, LIGHTNING_RAIL,
 };
 use super::errors::PaykitRouteError;
-use super::solver::atomicity;
 use super::types::{
     PaykitAmount, PaykitEndpoint, PaykitRoute, PaykitRouteRequest, ServiceRouteLeg,
 };
@@ -156,7 +156,8 @@ fn direct_endpoint(
 }
 
 /// The contact's bitcoin on-chain endpoint for `network` Bitkit prefers to pay, among those whose
-/// value parses as an address of the network and type the identifier names, as the solver pays.
+/// value parses as an address of the network and type the identifier names, as the Paykit Router
+/// pays.
 pub(crate) fn onchain_endpoint(
     endpoints: &[PaykitEndpoint],
     network: bitcoin::Network,
@@ -165,7 +166,7 @@ pub(crate) fn onchain_endpoint(
         .into_iter()
         .map(|(endpoint, _)| endpoint)
         .filter(|endpoint| is_onchain(&endpoint.method_id, network))
-        .find(|endpoint| super::solver::onchain_payable(endpoint, network))
+        .find(|endpoint| super::bitcoin::onchain_payable(endpoint, network))
 }
 
 /// The leg that debits least among those delivering exactly the request's amount to a
@@ -191,7 +192,7 @@ fn best_service_leg(
             leg.debit.asset != leg.delivered.asset || leg.debit.atomic >= leg.delivered.atomic
         })
         .filter(|leg| leg.valid_until_unix == 0 || leg.valid_until_unix > now_unix)
-        // Gate 3 fails closed: a leg whose atomicity the solver doesn't know is ineligible.
+        // Gate 3 fails closed: a leg whose atomicity the Paykit Router doesn't know is ineligible.
         .filter(|leg| atomicity(&leg.atomicity).is_some())
         .min_by_key(|leg| leg.debit.atomic)
         .cloned()
@@ -206,14 +207,14 @@ pub fn route_payment(
 ) -> Result<PaykitRoute, PaykitRouteError> {
     validate(request, network)?;
     if request.amount.asset == "btc" {
-        return super::solver::route_bitcoin(request, network, now_ms);
+        return super::bitcoin::route_bitcoin(request, network, now_ms);
     }
     Ok(route_by_rules(request, network, now_ms / 1_000))
 }
 
 /// The route the rules give at `now_unix`: a direct endpoint, else the leg that debits least. They
-/// route every asset but bitcoin, which the solver ranks, and are the router bitcoin had before
-/// the solver, which the side-by-side tests compare it with.
+/// route every asset but bitcoin, which the Paykit Router ranks, and are the router bitcoin had
+/// before the Paykit Router, which the side-by-side tests compare it with.
 pub(super) fn route_by_rules(
     request: &PaykitRouteRequest,
     network: bitcoin::Network,
@@ -226,7 +227,7 @@ pub(super) fn route_by_rules(
     }
     match best_service_leg(request, network, now_unix) {
         Some(leg) => PaykitRoute::Service { leg },
-        None => super::solver::no_route(),
+        None => super::bitcoin::no_route(),
     }
 }
 
@@ -395,7 +396,7 @@ pub(super) mod tests {
     fn withdraws_through_the_cheapest_live_leg_to_a_published_endpoint() {
         let legs = vec![
             leg("btc-regtest-p2wpkh", 20_000, 20_900, 0),
-            // Paykit's solver uses a quote only while it holds 5 s past now.
+            // The Paykit Router uses a quote only while it holds 5 s past now.
             leg("btc-regtest-p2wpkh", 20_000, 20_400, NOW + 5),
             leg("btc-regtest-p2tr", 20_000, 20_001, 0),
             leg("btc-regtest-p2wpkh", 20_000, 20_100, NOW + 4),
@@ -554,7 +555,7 @@ pub(super) mod tests {
         dearer.debit = PaykitAmount::sats(9_500);
         let mut short = to_usdt.clone();
         short.delivered = usdt(4_999_999);
-        // Cheaper, but with an atomicity the solver doesn't know.
+        // Cheaper, but with an atomicity the Paykit Router doesn't know.
         let mut unknown = to_usdt.clone();
         unknown.debit = PaykitAmount::sats(8_000);
         unknown.atomicity = "custom".into();

@@ -1,7 +1,7 @@
-//! The solver and the rules bitcoin was routed by before it, side by side on the same requests.
-//! Every request the fixtures build is routed both ways; the routes must match, or differ in one
-//! of the ways `explained` names, and then the rules must agree once the item the solver refuses
-//! is removed.
+//! The Paykit Router and the rules bitcoin was routed by before it, side by side on the same
+//! requests. Every request the fixtures build is routed both ways; the routes must match, or differ
+//! in one of the ways `explained` names, and then the rules must agree once the item the Paykit
+//! Router refuses is removed.
 
 use lightning_invoice::Currency;
 
@@ -120,8 +120,8 @@ fn request(
     }
 }
 
-/// The request without what the solver refuses in the rules' route, when the routes differ in a
-/// way the solver means to: the request to route by the rules again.
+/// The request without what the Paykit Router refuses in the rules' route, when the routes differ
+/// in a way the Paykit Router means to: the request to route by the rules again.
 fn explained(
     request: &PaykitRouteRequest,
     old: &PaykitRoute,
@@ -129,23 +129,23 @@ fn explained(
 ) -> Option<PaykitRouteRequest> {
     let mut fixed = request.clone();
     match old {
-        // The solver pays only an address that parses for the network and type its identifier
-        // names; the rules only checked for a value.
+        // The Paykit Router pays only an address that parses for the network and type its
+        // identifier names; the rules only checked for a value.
         PaykitRoute::Direct { endpoint } if endpoint.value == MALFORMED => {
             fixed.contact_endpoints.retain(|e| e != endpoint);
         }
         PaykitRoute::Service { leg } if leg.endpoint.value == MALFORMED => {
             fixed.service_legs.retain(|l| l != leg);
         }
-        // The solver uses a quote only while it holds 5 s past now (Gate 8); the rules took any
-        // quote not yet expired.
+        // The Paykit Router uses a quote only while it holds 5 s past now (Gate 8); the rules took
+        // any quote not yet expired.
         PaykitRoute::Service { leg }
             if leg.valid_until_unix != 0 && leg.valid_until_unix < NOW + 5 =>
         {
             fixed.service_legs.retain(|l| l != leg);
         }
-        // Legs that debit the same: the solver takes the stronger atomicity, then the lower route
-        // ID, which starts with the service, where the rules kept the first in the request.
+        // Legs that debit the same: the Paykit Router takes the stronger atomicity, then the lower
+        // route ID, which starts with the service, where the rules kept the first in the request.
         PaykitRoute::Service { leg } => {
             let PaykitRoute::Service { leg: picked } = new else {
                 return None;
@@ -180,11 +180,11 @@ fn compare(request: &PaykitRouteRequest, network: bitcoin::Network) -> bool {
         current = fixed;
         old = route_by_rules(&current, network, NOW);
     }
-    panic!("solver {new:?}\nrules {old:?}\nfor {request:#?}");
+    panic!("paykit router {new:?}\nrules {old:?}\nfor {request:#?}");
 }
 
 #[test]
-fn solver_matches_the_rules_or_says_why() {
+fn paykit_router_matches_the_rules_or_says_why() {
     let pool = pool();
     let legs = leg_sets(&pool);
     let (mut runs, mut differed) = (0, 0);
@@ -287,7 +287,7 @@ fn modes_rank_legs_by_their_atomicity() {
             "{mode:?}"
         );
     }
-    // A spelling the solver doesn't know makes a leg ineligible, even when it debits less.
+    // A spelling the Paykit Router doesn't know makes a leg ineligible, even when it debits less.
     let unknown = ServiceRouteLeg {
         atomicity: "pinky-promise".into(),
         ..leg("aaa", &pool[3], AMOUNT, 20_050, 0)
@@ -301,7 +301,8 @@ fn modes_rank_legs_by_their_atomicity() {
 
 #[test]
 fn leaves_out_bitcoin_legs_debiting_another_asset_and_refuses_unpayable_amounts() {
-    // The solver compares sats debits only; the rules paid the leg that debits the least USDT.
+    // The Paykit Router compares sats debits only; the rules paid the leg that debits the least
+    // USDT.
     let pool = pool();
     let mut usdt = leg("orchestra", &pool[4], AMOUNT, 0, 0);
     usdt.debit = PaykitAmount {
@@ -318,7 +319,7 @@ fn leaves_out_bitcoin_legs_debiting_another_asset_and_refuses_unpayable_amounts(
         route_payment(&request, bitcoin::Network::Regtest, NOW_MS).unwrap(),
         PaykitRoute::None { .. }
     ));
-    // An amount the solver can't hold in millisatoshis.
+    // An amount the Paykit Router can't hold in millisatoshis.
     let mut huge = request;
     huge.amount = PaykitAmount::sats(u64::MAX / 1_000 + 1);
     assert!(route_payment(&huge, bitcoin::Network::Regtest, NOW_MS).is_err());

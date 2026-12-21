@@ -38,7 +38,7 @@ use super::store::{self, SwapRecord};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
 use crate::modules::paykit_route::{self, PaykitRouteMode};
-use paykit_solver::bitcoin::BITCOIN_CONFIRMATION_S;
+use paykit_router::bitcoin::BITCOIN_CONFIRMATION_S;
 
 /// The offer feature for requests over `direct/1`, which signed negotiation needs beside
 /// `paykit-cap-v1`. swap-common names no constant for it.
@@ -116,7 +116,8 @@ fn identity_pubky(secret: &[u8; 32]) -> String {
     pubky::Keypair::from_secret(secret).public_key().to_z32()
 }
 
-/// Trims like the solver's on-chain check, so an endpoint the router accepts parses here too.
+/// Trims like the Paykit Router's on-chain check, so an endpoint the router accepts parses here
+/// too.
 fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, PubkySwapError> {
     Address::from_str(address.trim())
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))?
@@ -401,8 +402,8 @@ async fn best_swap_route(
         },
     );
     // A quote request tells the provider the amount, so `MostPrivate` asks one provider at a
-    // time and stops at the first usable quote (solver-modes Section 4.3); the other modes ask
-    // every ranked provider and take the quote the solver ranks first.
+    // time and stops at the first usable quote (router-modes Section 4.3); the other modes ask
+    // every ranked provider and take the quote the Paykit Router ranks first.
     let (asked, usable) = pick_quote(ranked.len(), request.mode, now_ms, |i| {
         let (client, identity, edge) = (&client, &identity, &ranked[i]);
         let offer = offers.get(&edge.provider_pubky);
@@ -471,7 +472,7 @@ async fn best_swap_route(
 }
 
 /// Seconds of validity a quote must have left to count, so the wallet can still commit to it:
-/// the margin `paykit-solver` keeps for a service leg's quote.
+/// the margin `paykit-router` keeps for a service leg's quote.
 const QUOTE_FRESHNESS_S: u64 = 5;
 
 /// Whether a quote valid until `valid_until_unix` (0: no expiry) still has the margin left at
@@ -493,7 +494,7 @@ fn swap_eta_s(lockup_confirmations: u32) -> u64 {
 /// `None` when candidate `i` could not be asked, `Some(None)` when it gave no usable quote, and
 /// otherwise the route with its expected seconds and `valid_until_unix`. A quote counts only while
 /// it is [`fresh`] at `now_ms()`. `MostPrivate` asks one at a time and stops at the first quote
-/// fresh when it answers, which it keeps (solver-modes Section 4.3); the other modes ask every
+/// fresh when it answers, which it keeps (router-modes Section 4.3); the other modes ask every
 /// candidate and keep the quotes still fresh once all have answered. Returns how many were asked,
 /// and the usable quotes, each route with its expected seconds, in the order they were asked.
 async fn pick_quote<T, F, Fut>(

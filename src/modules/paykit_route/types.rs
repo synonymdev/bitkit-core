@@ -52,8 +52,8 @@ pub struct PaykitRouteRequest {
     pub amount: PaykitAmount,
     /// All of the contact's current Payment Endpoints, as Paykit resolved them. Pass the full list,
     /// endpoints of other assets and unknown identifiers included: the router filters them with
-    /// `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for network,
-    /// expiry and amount.
+    /// `paykit_route_filter_endpoints` and picks the endpoint, checking BOLT11 invoices for
+    /// network, expiry and amount.
     pub contact_endpoints: Vec<PaykitEndpoint>,
     /// What the wallet can spend, at most one balance per asset and rail.
     pub balances: Vec<PaykitBalance>,
@@ -71,7 +71,7 @@ pub struct PaykitRouteRequest {
     pub mode: Option<PaykitRouteMode>,
 }
 
-/// The user's route preference, as Paykit's route solver ranks routes. Every mode pays from the
+/// The user's route preference, as the Paykit Router ranks routes. Every mode pays from the
 /// wallet's own balance before any service leg.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, uniffi::Enum)]
 pub enum PaykitRouteMode {
