@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
 use bdk::bitcoin::ScriptBuf;
@@ -21,6 +22,7 @@ use super::types::{
     AccountType, AddressInfo, Network as OnchainNetwork, WalletBalance, WatcherEvent,
     DEFAULT_GAP_LIMIT,
 };
+use crate::ffi_guard::{catch_panic, lock_or_recover, panic_message};
 use bdk::bitcoin::Network as BdkNetwork;
 
 // ============================================================================
@@ -87,15 +89,113 @@ fn get_watchers() -> &'static StdMutex<HashMap<String, WatcherHandle>> {
     WATCHERS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+/// Lock the watcher registry. Every holder only inserts, removes or drains
+/// whole entries, so the map stays valid if one of them panics: recover the
+/// lock instead of failing every later start and stop.
+fn lock_watchers() -> MutexGuard<'static, HashMap<String, WatcherHandle>> {
+    lock_or_recover(get_watchers(), "onchain watchers")
+}
+
 /// Remove a watcher entry, but only if it still belongs to `generation`.
 ///
 /// Guards against a watcher's own teardown evicting a newer watcher that was
 /// started under the same `watcher_id` in the teardown window.
-fn remove_watcher_if_generation(watcher_id: &str, generation: u64) {
-    if let Ok(mut watchers) = get_watchers().lock() {
-        if watchers.get(watcher_id).map(|h| h.generation) == Some(generation) {
-            watchers.remove(watcher_id);
+/// Returns whether the entry was still this generation's and got removed.
+/// `stop_watcher` and `stop_all_watchers` remove it under the same lock, so
+/// `false` also means the watcher was stopped.
+fn remove_watcher_if_generation(watcher_id: &str, generation: u64) -> bool {
+    let mut watchers = lock_watchers();
+    if watchers.get(watcher_id).map(|h| h.generation) == Some(generation) {
+        watchers.remove(watcher_id);
+        true
+    } else {
+        false
+    }
+}
+
+/// Deliver `event` to the app's listener.
+///
+/// The listener is implemented in Kotlin or Swift. When UniFFI reports a
+/// failure of the call to Rust (a Kotlin exception; the Swift protocol cannot
+/// throw), the generated code panics on this thread. That panic is caught and
+/// logged here so it cannot take the watcher thread down. A trap in Swift ends
+/// the process before Rust sees it.
+fn notify_listener(listener: &dyn EventListener, watcher_id: &str, event: WatcherEvent) {
+    let delivered = catch_panic(
+        || {
+            listener.on_event(watcher_id.to_string(), event);
+            Ok(())
+        },
+        |message| message,
+    );
+    if let Err(message) = delivered {
+        log::error!("Watcher '{watcher_id}' listener {message}");
+    }
+}
+
+/// Reports the watcher's startup result to `start_watcher`, once.
+struct InitReporter {
+    init_tx: Option<oneshot::Sender<Result<(), AccountInfoError>>>,
+}
+
+impl InitReporter {
+    fn new(init_tx: oneshot::Sender<Result<(), AccountInfoError>>) -> Self {
+        Self {
+            init_tx: Some(init_tx),
         }
+    }
+
+    fn report(&mut self, result: Result<(), AccountInfoError>) {
+        if let Some(init_tx) = self.init_tx.take() {
+            let _ = init_tx.send(result);
+        }
+    }
+
+    fn reported(&self) -> bool {
+        self.init_tx.is_none()
+    }
+}
+
+/// Body of the watcher thread: runs `watch`, contains a panic in it, and always
+/// removes the watcher's registry entry afterwards.
+///
+/// A panic before startup was reported fails `start_watcher` with a
+/// `WatcherError`. A panic after it is logged and sent to the listener as
+/// `WatcherEvent::Error`, unless the watcher was already told to stop or its
+/// entry was already removed by a stop. The entry is removed before that event,
+/// so the listener can start the watcher again from it.
+fn run_watcher_thread(
+    watcher_id: &str,
+    generation: u64,
+    shutdown_rx: &watch::Receiver<bool>,
+    listener: &dyn EventListener,
+    init_tx: oneshot::Sender<Result<(), AccountInfoError>>,
+    watch: impl FnOnce(&mut InitReporter),
+) {
+    let mut init = InitReporter::new(init_tx);
+    let outcome = catch_unwind(AssertUnwindSafe(|| watch(&mut init)));
+
+    let mut last_event = None;
+    if let Err(payload) = outcome {
+        let panic = panic_message(payload.as_ref());
+        if init.reported() {
+            let message = format!("Watcher thread panicked and stopped: {panic}");
+            log::error!("Watcher '{watcher_id}': {message}");
+            if !*shutdown_rx.borrow() {
+                last_event = Some(WatcherEvent::Error { message });
+            }
+        } else {
+            let error_details = format!("Watcher thread panicked during startup: {panic}");
+            log::error!("Watcher '{watcher_id}': {error_details}");
+            init.report(Err(AccountInfoError::WatcherError { error_details }));
+        }
+    }
+
+    // A stop that lands after the shutdown check above still removed the
+    // entry first, so it is told apart here, atomically with the removal.
+    let still_ours = remove_watcher_if_generation(watcher_id, generation);
+    if let (true, Some(event)) = (still_ours, last_event) {
+        notify_listener(listener, watcher_id, event);
     }
 }
 
@@ -130,11 +230,7 @@ pub async fn start_watcher(
 
     // Atomically check-and-insert to avoid a duplicate-id race.
     {
-        let mut watchers = get_watchers()
-            .lock()
-            .map_err(|_| AccountInfoError::WatcherError {
-                error_details: "Failed to acquire watchers lock".to_string(),
-            })?;
+        let mut watchers = lock_watchers();
         match watchers.entry(watcher_id.clone()) {
             std::collections::hash_map::Entry::Occupied(_) => {
                 return Err(AccountInfoError::WatcherError {
@@ -161,8 +257,14 @@ pub async fn start_watcher(
     let spawn_result = std::thread::Builder::new()
         .name(format!("watcher-{}", watcher_id))
         .spawn(move || {
-            watcher_init_and_loop(params, setup, shutdown_rx, listener, init_tx);
-            remove_watcher_if_generation(&watcher_id_for_cleanup, generation);
+            run_watcher_thread(
+                &watcher_id_for_cleanup,
+                generation,
+                &shutdown_rx,
+                listener.as_ref(),
+                init_tx,
+                |init| watcher_init_and_loop(params, setup, &shutdown_rx, listener.as_ref(), init),
+            );
         });
 
     if let Err(e) = spawn_result {
@@ -191,22 +293,16 @@ pub async fn start_watcher(
 /// signal at the top of its poll loop, so teardown completes within one
 /// `SOCKET_TIMEOUT_SECS` window (a blocking socket read can't be interrupted
 /// mid-call).
+///
+/// Stopping a watcher that is not running succeeds. Its thread may have ended
+/// on its own (a panic frees the ID before the last `WatcherEvent::Error`), and
+/// the apps stop a watcher before forgetting a wallet or switching servers, so
+/// an error here would block both.
 pub fn stop_watcher(watcher_id: &str) -> Result<(), AccountInfoError> {
-    let mut watchers = get_watchers()
-        .lock()
-        .map_err(|_| AccountInfoError::WatcherError {
-            error_details: "Failed to acquire watchers lock".to_string(),
-        })?;
-
-    match watchers.remove(watcher_id) {
-        Some(handle) => {
-            let _ = handle.shutdown_tx.send(true);
-            Ok(())
-        }
-        None => Err(AccountInfoError::WatcherError {
-            error_details: format!("No watcher found with ID '{}'", watcher_id),
-        }),
+    if let Some(handle) = lock_watchers().remove(watcher_id) {
+        let _ = handle.shutdown_tx.send(true);
     }
+    Ok(())
 }
 
 /// Stop all active watchers.
@@ -214,10 +310,8 @@ pub fn stop_watcher(watcher_id: &str) -> Result<(), AccountInfoError> {
 /// Like [`stop_watcher`], each watcher tears down within one
 /// `SOCKET_TIMEOUT_SECS` window after the signal.
 pub fn stop_all_watchers() {
-    if let Ok(mut watchers) = get_watchers().lock() {
-        for (_, handle) in watchers.drain() {
-            let _ = handle.shutdown_tx.send(true);
-        }
+    for (_, handle) in lock_watchers().drain() {
+        let _ = handle.shutdown_tx.send(true);
     }
 }
 
@@ -485,17 +579,15 @@ fn ensure_synced(
     electrum_url: &str,
     stop_gap: usize,
 ) -> Result<(), AccountInfoError> {
-    if blockchain.is_none() {
-        *blockchain = Some(connect_sync_blockchain(electrum_url, stop_gap)?);
-    }
-    let bc = blockchain.as_ref().expect("blockchain set above");
-    match sync_wallet(wallet, bc) {
-        Ok(()) => Ok(()),
-        Err(e) => {
-            *blockchain = None;
-            Err(e)
-        }
-    }
+    // Take the connection out and put it back only after a good sync, so a
+    // failed sync leaves `None` behind.
+    let bc = match blockchain.take() {
+        Some(bc) => bc,
+        None => connect_sync_blockchain(electrum_url, stop_gap)?,
+    };
+    sync_wallet(wallet, &bc)?;
+    *blockchain = Some(bc);
+    Ok(())
 }
 
 /// Sleep for `duration`, waking early if shutdown is requested.
@@ -568,7 +660,7 @@ fn reconnect_loop(
 
 /// Initialize the watcher and enter the notification loop.
 ///
-/// Reports init success/failure back to the caller via `init_tx`.
+/// Reports init success/failure back to the caller via `init`.
 /// Runs entirely on a single dedicated thread because `Wallet<MemoryDatabase>`
 /// and `electrum_client::Client` are `!Send`.
 ///
@@ -597,9 +689,9 @@ fn reconnect_loop(
 fn watcher_init_and_loop(
     params: WatcherParams,
     setup: super::implementation::WalletSetup,
-    shutdown_rx: watch::Receiver<bool>,
-    listener: Arc<dyn EventListener>,
-    init_tx: oneshot::Sender<Result<(), AccountInfoError>>,
+    shutdown_rx: &watch::Receiver<bool>,
+    listener: &dyn EventListener,
+    init: &mut InitReporter,
 ) {
     let gap = params.gap_limit.unwrap_or(DEFAULT_GAP_LIMIT);
     // Wallet sync must scan at least as far as the subscribed scripts (last used
@@ -617,7 +709,7 @@ fn watcher_init_and_loop(
     let mut sub_client = match connect_electrum_with_timeout(&params.electrum_url) {
         Ok(c) => c,
         Err(e) => {
-            let _ = init_tx.send(Err(e));
+            init.report(Err(e));
             return;
         }
     };
@@ -625,7 +717,7 @@ fn watcher_init_and_loop(
     let mut tip_height = match sub_client.block_headers_subscribe() {
         Ok(header) => u32::try_from(header.height).unwrap_or(0),
         Err(e) => {
-            let _ = init_tx.send(Err(AccountInfoError::ElectrumError {
+            init.report(Err(AccountInfoError::ElectrumError {
                 error_details: format!("Failed to subscribe to headers: {}", e),
             }));
             return;
@@ -635,7 +727,7 @@ fn watcher_init_and_loop(
     let wallet = match create_wallet(&setup) {
         Ok(w) => w,
         Err(e) => {
-            let _ = init_tx.send(Err(e));
+            init.report(Err(e));
             return;
         }
     };
@@ -651,14 +743,14 @@ fn watcher_init_and_loop(
         &params.electrum_url,
         sync_stop_gap,
     ) {
-        let _ = init_tx.send(Err(e));
+        init.report(Err(e));
         return;
     }
 
     let mut subscribed_scripts = match derive_scripts(&wallet, gap) {
         Ok(s) => s,
         Err(e) => {
-            let _ = init_tx.send(Err(e));
+            init.report(Err(e));
             return;
         }
     };
@@ -666,7 +758,7 @@ fn watcher_init_and_loop(
     // A failed subscribe means no live push updates, so fail startup rather than
     // report success for a watcher that can only refresh on new blocks.
     if let Err(e) = subscribe_scripts(&sub_client, &subscribed_scripts) {
-        let _ = init_tx.send(Err(e));
+        init.report(Err(e));
         return;
     }
 
@@ -677,7 +769,7 @@ fn watcher_init_and_loop(
         &params.electrum_url,
         sync_stop_gap,
     ) {
-        let _ = init_tx.send(Err(e));
+        init.report(Err(e));
         return;
     }
 
@@ -685,7 +777,7 @@ fn watcher_init_and_loop(
     // initializing. If so, don't report success or call the listener for an
     // already-stopped watcher — report the cancellation and tear down.
     if *shutdown_rx.borrow() {
-        let _ = init_tx.send(Err(AccountInfoError::WatcherError {
+        init.report(Err(AccountInfoError::WatcherError {
             error_details: "Watcher stopped during startup".to_string(),
         }));
         for script in &subscribed_scripts {
@@ -695,11 +787,12 @@ fn watcher_init_and_loop(
     }
 
     // Init succeeded.
-    let _ = init_tx.send(Ok(()));
+    init.report(Ok(()));
 
     // Send initial state.
-    listener.on_event(
-        watcher_id.clone(),
+    notify_listener(
+        listener,
+        &watcher_id,
         build_tx_changed_event(
             &wallet,
             tip_height,
@@ -761,19 +854,20 @@ fn watcher_init_and_loop(
                 // resync (needs_resync == true) retry even while idle.
             }
             Err(e) => {
-                listener.on_event(
-                    watcher_id.clone(),
+                notify_listener(
+                    listener,
+                    &watcher_id,
                     WatcherEvent::Disconnected {
                         message: format!("Connection lost: {}", e),
                     },
                 );
-                match reconnect_loop(&params.electrum_url, &shutdown_rx, &subscribed_scripts) {
+                match reconnect_loop(&params.electrum_url, shutdown_rx, &subscribed_scripts) {
                     Some((new_client, new_tip)) => {
                         sub_client = new_client;
                         // Adopt the reconnected server's tip; keeping a higher
                         // stale tip would overstate confirmations.
                         tip_height = new_tip;
-                        listener.on_event(watcher_id.clone(), WatcherEvent::Reconnected);
+                        notify_listener(listener, &watcher_id, WatcherEvent::Reconnected);
                         // Drop the sync connection so the resync below rebuilds
                         // it, and force a resync to refresh post-reconnect state.
                         blockchain = None;
@@ -805,18 +899,19 @@ fn watcher_init_and_loop(
                 }
                 Ok(None) => {}
                 Err(e) => {
-                    listener.on_event(
-                        watcher_id.clone(),
+                    notify_listener(
+                        listener,
+                        &watcher_id,
                         WatcherEvent::Disconnected {
                             message: format!("script_pop error: {}", e),
                         },
                     );
-                    match reconnect_loop(&params.electrum_url, &shutdown_rx, &subscribed_scripts) {
+                    match reconnect_loop(&params.electrum_url, shutdown_rx, &subscribed_scripts) {
                         Some((new_client, new_tip)) => {
                             sub_client = new_client;
                             // Adopt the reconnected server's tip (see above).
                             tip_height = new_tip;
-                            listener.on_event(watcher_id.clone(), WatcherEvent::Reconnected);
+                            notify_listener(listener, &watcher_id, WatcherEvent::Reconnected);
                             blockchain = None;
                             needs_resync = true;
                             activity = true;
@@ -835,8 +930,9 @@ fn watcher_init_and_loop(
                 &params.electrum_url,
                 sync_stop_gap,
             ) {
-                listener.on_event(
-                    watcher_id.clone(),
+                notify_listener(
+                    listener,
+                    &watcher_id,
                     WatcherEvent::Error {
                         message: format!("{}", e),
                     },
@@ -846,7 +942,7 @@ fn watcher_init_and_loop(
                 // Back off first so a persistent failure doesn't busy-loop or
                 // spam Error events (the `continue` would otherwise skip the
                 // idle wait at the bottom of the loop).
-                if sleep_unless_shutdown(&shutdown_rx, resync_backoff) {
+                if sleep_unless_shutdown(shutdown_rx, resync_backoff) {
                     for script in &subscribed_scripts {
                         let _ = sub_client.script_unsubscribe(script);
                     }
@@ -895,8 +991,9 @@ fn watcher_init_and_loop(
                 last_internal = new_internal;
             }
 
-            listener.on_event(
-                watcher_id.clone(),
+            notify_listener(
+                listener,
+                &watcher_id,
                 build_tx_changed_event(
                     &wallet,
                     tip_height,
@@ -912,7 +1009,7 @@ fn watcher_init_and_loop(
         // next ping so a quiet watcher doesn't spin on `server.ping`. A
         // notification arriving during the wait is picked up by the next ping.
         if !activity
-            && sleep_unless_shutdown(&shutdown_rx, Duration::from_secs(IDLE_POLL_INTERVAL_SECS))
+            && sleep_unless_shutdown(shutdown_rx, Duration::from_secs(IDLE_POLL_INTERVAL_SECS))
         {
             for script in &subscribed_scripts {
                 let _ = sub_client.script_unsubscribe(script);
