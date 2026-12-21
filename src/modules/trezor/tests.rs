@@ -1607,11 +1607,7 @@ mod tests {
 
         assert!(!callback.open.load(Ordering::SeqCst));
         // The apps connect again after some errors, not after this one.
-        assert!(
-            matches!(&error, TrezorError::ConnectionError { error_details }
-                if error_details == "Connection cancelled"),
-            "{error:?}"
-        );
+        assert!(matches!(error, TrezorError::UserCancelled), "{error:?}");
     }
 
     #[tokio::test]
@@ -1640,7 +1636,7 @@ mod tests {
             )
             .await;
         assert!(
-            matches!(result, Err(TrezorError::ConnectionError { .. })),
+            matches!(result, Err(TrezorError::UserCancelled)),
             "{result:?}"
         );
         assert!(stored_device.lock().await.is_none());

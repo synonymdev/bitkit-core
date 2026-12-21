@@ -587,9 +587,9 @@ pub(super) struct NativeSessions {
     cancelled: std::sync::Mutex<Vec<PendingConnect>>,
 }
 
-/// The error of a cancelled attempt and of every native call it still makes.
-/// Avoids "disconnect", "session", "timeout" and "thp": Bitkit Android connects
-/// again after an error that contains one of them.
+/// The error of every native call a cancelled attempt still makes. The attempt
+/// itself ends with `TrezorError::UserCancelled`: the apps connect again after a
+/// connection error, not after a cancel.
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 const CONNECT_CANCELLED: &str = "Connection cancelled";
 
@@ -669,7 +669,7 @@ impl NativeSessions {
         let mut connected_path = connected_path.lock().await;
         if !remove_attempt(&mut pending, &attempt) {
             close_if_unused(&pending, connected_path.as_deref(), attempt.path, callback);
-            return Err(connect_cancelled());
+            return Err(TrezorError::UserCancelled);
         }
         *connected_device = Some(device);
         *connected_path = Some(attempt.path);
@@ -693,7 +693,7 @@ impl NativeSessions {
         if was_pending {
             error
         } else {
-            connect_cancelled()
+            TrezorError::UserCancelled
         }
     }
 
@@ -731,13 +731,6 @@ impl NativeSessions {
             result = result.and(device.disconnect().await.map_err(TrezorError::from));
         }
         result
-    }
-}
-
-#[cfg(any(target_os = "android", target_os = "ios", test))]
-fn connect_cancelled() -> TrezorError {
-    TrezorError::ConnectionError {
-        error_details: CONNECT_CANCELLED.to_string(),
     }
 }
 
