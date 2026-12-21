@@ -517,6 +517,9 @@ impl TransportCallback for CallbackAdapter {
     }
 
     fn save_thp_credential(&self, device_id: &str, credential_json: &str) -> bool {
+        // Held while the app stores it, so the next connect to the path starts
+        // after this and what it saves stays.
+        let _running = self.attempt.device_call.try_lock();
         // The library clears a credential by saving an empty one after its
         // retries failed, which for a cancelled attempt says nothing about it.
         if credential_json.is_empty() && self.attempt.is_cancelled() {
@@ -603,7 +606,8 @@ pub(super) struct PendingConnect {
     /// native calls from there on: the path may belong to a newer attempt. Also
     /// tells two attempts for a path apart.
     cancelled: Arc<AtomicBool>,
-    /// Locked while a native call that uses the device runs.
+    /// Locked while a native call that uses the device or saves its credential
+    /// runs.
     device_call: Arc<Mutex<()>>,
 }
 

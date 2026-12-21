@@ -985,6 +985,11 @@ mod tests {
         close_pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
         chunk_reads: AtomicUsize,
         chunk_writes: AtomicUsize,
+        /// The stored pairing credential.
+        credential: Mutex<String>,
+        /// Pauses the next `save_thp_credential` before it stores, like
+        /// `close_pause`.
+        save_pause: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
     }
 
     impl FakeTransportCallback {
@@ -1099,8 +1104,14 @@ mod tests {
             "123456".to_string()
         }
 
-        fn save_thp_credential(&self, _device_id: String, _credential_json: String) -> bool {
+        fn save_thp_credential(&self, _device_id: String, credential_json: String) -> bool {
             self.maybe_throw("save_thp_credential");
+            let pause = self.save_pause.lock().unwrap().take();
+            if let Some((started, resume)) = pause {
+                started.send(()).unwrap();
+                resume.recv().unwrap();
+            }
+            *self.credential.lock().unwrap() = credential_json;
             true
         }
 
@@ -1576,6 +1587,48 @@ mod tests {
         assert!(retry.await.unwrap());
         reconnect.await.unwrap();
         assert!(callback.open.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reconnect_waits_for_a_credential_clear_the_cancelled_attempt_is_in() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = Arc::new(NativeSessions::default());
+        let attempt = PendingConnect::new("usb:fake");
+        let handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt.clone());
+        sessions.begin(&attempt).await;
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *callback.save_pause.lock().unwrap() = Some((started_tx, resume_rx));
+
+        let clear =
+            tokio::task::spawn_blocking(move || handshake.save_thp_credential("usb:fake", ""));
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // Returns although the clear is still running.
+        sessions
+            .disconnect(
+                &tokio::sync::Mutex::new(None),
+                &tokio::sync::Mutex::new(None),
+                Some(callback.as_ref()),
+            )
+            .await
+            .unwrap();
+        let reconnect = tokio::spawn({
+            let (sessions, callback) = (Arc::clone(&sessions), Arc::clone(&callback));
+            async move {
+                let attempt = PendingConnect::new("usb:fake");
+                sessions.begin(&attempt).await;
+                let replacement = CallbackAdapter::new(callback as Arc<_>, attempt);
+                assert!(replacement.save_thp_credential("usb:fake", "new pairing"));
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        resume_tx.send(()).unwrap();
+
+        clear.await.unwrap();
+        reconnect.await.unwrap();
+        assert_eq!(*callback.credential.lock().unwrap(), "new pairing");
     }
 
     #[tokio::test]
