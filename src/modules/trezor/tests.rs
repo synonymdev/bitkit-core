@@ -1114,9 +1114,13 @@ mod tests {
         }
     }
 
+    fn test_adapter(callback: Arc<dyn TrezorTransportCallback>) -> CallbackAdapter {
+        CallbackAdapter::new(callback, PendingConnect::new("usb:fake"))
+    }
+
     #[test]
     fn test_transport_adapter_passes_working_callback_values_through() {
-        let adapter = CallbackAdapter::new(FakeTransportCallback::working());
+        let adapter = test_adapter(FakeTransportCallback::working());
 
         assert_eq!(adapter.enumerate_devices().len(), 1);
         assert!(adapter.open_device("usb:fake").success);
@@ -1138,7 +1142,7 @@ mod tests {
 
     #[test]
     fn test_transport_adapter_device_calls_fail_when_the_callback_throws() {
-        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+        let adapter = test_adapter(FakeTransportCallback::throwing());
 
         assert!(adapter.enumerate_devices().is_empty());
 
@@ -1187,7 +1191,7 @@ mod tests {
 
         let callback = FakeTransportCallback::working();
         callback.close_refused.store(true, Ordering::SeqCst);
-        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+        let adapter = test_adapter(Arc::clone(&callback) as Arc<_>);
 
         let close = adapter.close_device("usb:fake");
 
@@ -1204,7 +1208,7 @@ mod tests {
     #[test]
     fn test_transport_adapter_chunk_io_fails_when_the_callback_throws() {
         let callback = FakeTransportCallback::working();
-        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+        let adapter = test_adapter(Arc::clone(&callback) as Arc<_>);
         // A known chunk size, so only the read and the write themselves throw.
         assert_eq!(adapter.get_chunk_size("usb:fake"), 244);
         callback.throws.store(true, Ordering::SeqCst);
@@ -1228,7 +1232,7 @@ mod tests {
     #[test]
     fn test_transport_adapter_refuses_chunk_io_while_the_chunk_size_is_unknown() {
         let callback = FakeTransportCallback::throwing_chunk_size();
-        let adapter = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>);
+        let adapter = test_adapter(Arc::clone(&callback) as Arc<_>);
 
         // The library needs a number; it gets the smallest supported size.
         assert_eq!(adapter.get_chunk_size("usb:fake"), 64);
@@ -1263,7 +1267,7 @@ mod tests {
 
     #[test]
     fn test_transport_adapter_call_message_fails_instead_of_falling_back() {
-        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+        let adapter = test_adapter(FakeTransportCallback::throwing());
 
         // `None` would mean "not supported" and send the library down the
         // Protocol V1 chunk path.
@@ -1280,7 +1284,7 @@ mod tests {
 
     #[test]
     fn test_transport_adapter_pairing_and_credentials_fail_closed_when_the_callback_throws() {
-        let adapter = CallbackAdapter::new(FakeTransportCallback::throwing());
+        let adapter = test_adapter(FakeTransportCallback::throwing());
 
         // Empty is what the library reads as "pairing cancelled by user".
         assert_eq!(adapter.get_pairing_code(), "");
@@ -1292,9 +1296,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_callback_transport_reports_a_throwing_open_as_a_transport_error() {
-        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(
-            FakeTransportCallback::throwing(),
-        )));
+        let mut transport =
+            CallbackTransport::new(Arc::new(test_adapter(FakeTransportCallback::throwing())));
         transport.init().await.unwrap();
 
         let error = transport.acquire("usb:fake", None).await.unwrap_err();
@@ -1307,17 +1310,37 @@ mod tests {
         }
     }
 
+    /// Stores a session as `connect` does and returns the store.
+    async fn publish(
+        sessions: &NativeSessions,
+        attempt: PendingConnect,
+        device: ConnectedDevice,
+        callback: &Arc<FakeTransportCallback>,
+    ) -> (
+        tokio::sync::Mutex<Option<ConnectedDevice>>,
+        tokio::sync::Mutex<Option<String>>,
+    ) {
+        let stored = tokio::sync::Mutex::new(None);
+        let path = tokio::sync::Mutex::new(None);
+        sessions
+            .publish(attempt, device, &stored, &path, callback.as_ref())
+            .await
+            .unwrap();
+        (stored, path)
+    }
+
     /// Opens "usb:fake" as `connect` does, up to the initialization.
     async fn open_session(
         sessions: &NativeSessions,
         callback: &Arc<FakeTransportCallback>,
     ) -> (PendingConnect, ConnectedDevice) {
-        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(Arc::clone(
-            callback,
-        )
-            as Arc<_>)));
+        let attempt = PendingConnect::new("usb:fake");
+        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(
+            Arc::clone(callback) as Arc<_>,
+            attempt.clone(),
+        )));
         transport.init().await.unwrap();
-        let attempt = sessions.begin("usb:fake").await;
+        sessions.begin(&attempt).await;
         let session = transport.acquire("usb:fake", None).await.unwrap();
         let info = DeviceInfo {
             id: "usb:fake".to_string(),
@@ -1366,15 +1389,12 @@ mod tests {
     async fn test_disconnect_reports_a_close_that_threw_before_the_release() {
         let callback = FakeTransportCallback::throwing_chunk_size();
         let sessions = NativeSessions::default();
-        let (_, device) = open_session(&sessions, &callback).await;
+        let (attempt, device) = open_session(&sessions, &callback).await;
+        let (device, path) = publish(&sessions, attempt, device, &callback).await;
         callback.close_throws_once.store(true, Ordering::SeqCst);
 
         let result = sessions
-            .disconnect(
-                &tokio::sync::Mutex::new(Some(device)),
-                &tokio::sync::Mutex::new(Some("usb:fake".to_string())),
-                Some(callback.as_ref()),
-            )
+            .disconnect(&device, &path, Some(callback.as_ref()))
             .await;
 
         match result {
@@ -1392,18 +1412,15 @@ mod tests {
     async fn test_disconnect_leaves_the_handle_of_a_reconnect_open() {
         let callback = FakeTransportCallback::throwing_chunk_size();
         let sessions = Arc::new(NativeSessions::default());
-        let (_, device) = open_session(&sessions, &callback).await;
+        let (attempt, device) = open_session(&sessions, &callback).await;
+        let (device, path) = publish(&sessions, attempt, device, &callback).await;
         callback.close_throws_once.store(true, Ordering::SeqCst);
 
         let result = reconnect_during(&sessions, &callback, {
             let (sessions, callback) = (Arc::clone(&sessions), Arc::clone(&callback));
             async move {
                 sessions
-                    .disconnect(
-                        &tokio::sync::Mutex::new(Some(device)),
-                        &tokio::sync::Mutex::new(Some("usb:fake".to_string())),
-                        Some(callback.as_ref()),
-                    )
+                    .disconnect(&device, &path, Some(callback.as_ref()))
                     .await
             }
         })
@@ -1424,7 +1441,12 @@ mod tests {
             async move {
                 let connected_path = tokio::sync::Mutex::new(None);
                 sessions
-                    .abandon(attempt, &connected_path, callback.as_ref())
+                    .abandon(
+                        attempt,
+                        TrezorError::DeviceNotFound,
+                        &connected_path,
+                        callback.as_ref(),
+                    )
                     .await
             }
         })
@@ -1445,18 +1467,151 @@ mod tests {
         // The stored session uses the path.
         let (attempt, _device) = open_session(&sessions, &callback).await;
         sessions
-            .abandon(attempt, &stored_path, callback.as_ref())
+            .abandon(
+                attempt,
+                TrezorError::DeviceNotFound,
+                &stored_path,
+                callback.as_ref(),
+            )
             .await;
         assert_eq!(closes(), 0);
 
         // Another attempt uses the path: the last one to fail closes it.
         let (first, _first_device) = open_session(&sessions, &callback).await;
         let (second, _second_device) = open_session(&sessions, &callback).await;
-        sessions.abandon(second, &no_path, callback.as_ref()).await;
+        sessions
+            .abandon(
+                second,
+                TrezorError::DeviceNotFound,
+                &no_path,
+                callback.as_ref(),
+            )
+            .await;
         assert_eq!(closes(), 0);
-        sessions.abandon(first, &no_path, callback.as_ref()).await;
+        sessions
+            .abandon(
+                first,
+                TrezorError::DeviceNotFound,
+                &no_path,
+                callback.as_ref(),
+            )
+            .await;
         assert_eq!(closes(), 1);
         assert!(!callback.open.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_cancelled_attempt_no_longer_reaches_the_device() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = NativeSessions::default();
+        let attempt = PendingConnect::new("usb:fake");
+        // What the library holds while it runs the handshake.
+        let handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt.clone());
+        sessions.begin(&attempt).await;
+        assert!(handshake.open_device("usb:fake").success);
+
+        sessions
+            .disconnect(
+                &tokio::sync::Mutex::new(None),
+                &tokio::sync::Mutex::new(None),
+                Some(callback.as_ref()),
+            )
+            .await
+            .unwrap();
+        let _replacement = open_session(&sessions, &callback).await;
+        let closes = callback.close_calls.load(Ordering::SeqCst);
+        let reads = callback.chunk_reads.load(Ordering::SeqCst);
+        let writes = callback.chunk_writes.load(Ordering::SeqCst);
+
+        // The library's retry: close, reopen, talk, then clear the credential.
+        assert!(!handshake.close_device("usb:fake").success);
+        assert!(!handshake.open_device("usb:fake").success);
+        assert!(!handshake.write_chunk("usb:fake", &[1]).success);
+        assert!(!handshake.read_chunk("usb:fake").success);
+        assert!(!handshake.call_message("usb:fake", 1, &[]).unwrap().success);
+        assert_eq!(handshake.get_pairing_code(), "");
+        assert!(!handshake.save_thp_credential("usb:fake", ""));
+
+        assert_eq!(callback.close_calls.load(Ordering::SeqCst), closes);
+        assert_eq!(callback.chunk_reads.load(Ordering::SeqCst), reads);
+        assert_eq!(callback.chunk_writes.load(Ordering::SeqCst), writes);
+        assert!(callback.open.load(Ordering::SeqCst));
+        // A pairing that completed is still worth keeping.
+        assert!(handshake.save_thp_credential("usb:fake", "{}"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_reconnect_waits_for_a_close_the_cancelled_attempt_is_in() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = Arc::new(NativeSessions::default());
+        let attempt = PendingConnect::new("usb:fake");
+        let handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt.clone());
+        sessions.begin(&attempt).await;
+        assert!(handshake.open_device("usb:fake").success);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        *callback.close_pause.lock().unwrap() = Some((started_tx, resume_rx));
+
+        let retry = tokio::task::spawn_blocking(move || handshake.close_device("usb:fake").success);
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+        let reconnect = tokio::spawn({
+            let (sessions, callback) = (Arc::clone(&sessions), Arc::clone(&callback));
+            async move {
+                sessions
+                    .disconnect(
+                        &tokio::sync::Mutex::new(None),
+                        &tokio::sync::Mutex::new(None),
+                        Some(callback.as_ref()),
+                    )
+                    .await
+                    .unwrap();
+                open_session(&sessions, &callback).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        resume_tx.send(()).unwrap();
+
+        assert!(retry.await.unwrap());
+        reconnect.await.unwrap();
+        assert!(callback.open.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn test_open_that_ends_after_the_cancel_is_closed() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = NativeSessions::default();
+        let stored_path = tokio::sync::Mutex::new(None);
+        let attempt = PendingConnect::new("usb:fake");
+        sessions.begin(&attempt).await;
+        sessions
+            .disconnect(
+                &tokio::sync::Mutex::new(None),
+                &stored_path,
+                Some(callback.as_ref()),
+            )
+            .await
+            .unwrap();
+        // The app's open was already running and succeeds only now.
+        callback.open.store(true, Ordering::SeqCst);
+
+        let error = sessions
+            .abandon(
+                attempt,
+                TrezorError::DeviceNotFound,
+                &stored_path,
+                callback.as_ref(),
+            )
+            .await;
+
+        assert!(!callback.open.load(Ordering::SeqCst));
+        // The apps connect again after some errors, not after this one.
+        assert!(
+            matches!(&error, TrezorError::ConnectionError { error_details }
+                if error_details == "Connection cancelled"),
+            "{error:?}"
+        );
     }
 
     #[tokio::test]
@@ -1465,27 +1620,7 @@ mod tests {
         let sessions = NativeSessions::default();
         let stored_device = tokio::sync::Mutex::new(None);
         let stored_path = tokio::sync::Mutex::new(None);
-        // Still in `acquire`: cancelled, but its handshake is not cut.
         let (attempt, device) = open_session(&sessions, &callback).await;
-        sessions
-            .disconnect(&stored_device, &stored_path, Some(callback.as_ref()))
-            .await
-            .unwrap();
-        assert!(callback.open.load(Ordering::SeqCst));
-        let result = sessions
-            .publish(
-                attempt,
-                device,
-                &stored_device,
-                &stored_path,
-                callback.as_ref(),
-            )
-            .await;
-        assert!(result.is_err(), "{result:?}");
-        assert!(!callback.open.load(Ordering::SeqCst));
-
-        let (attempt, device) = open_session(&sessions, &callback).await;
-        attempt.set_acquired();
 
         // Closes the device under the attempt, so its pending read fails.
         sessions
@@ -1531,10 +1666,8 @@ mod tests {
     #[tokio::test]
     async fn test_callback_transport_writes_nothing_when_the_chunk_size_callback_throws() {
         let callback = FakeTransportCallback::throwing_chunk_size();
-        let mut transport = CallbackTransport::new(Arc::new(CallbackAdapter::new(Arc::clone(
-            &callback,
-        )
-            as Arc<_>)));
+        let mut transport =
+            CallbackTransport::new(Arc::new(test_adapter(Arc::clone(&callback) as Arc<_>)));
         transport.init().await.unwrap();
 
         // THP detection fails on the refused write and the library falls back
