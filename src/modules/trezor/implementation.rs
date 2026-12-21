@@ -512,20 +512,150 @@ pub(super) fn enumerate_native_devices(
     )
 }
 
-/// Ends the session for `disconnect`, running `close_native` before releasing
-/// it. `CallbackTransport::release` also closes the device but drops the result,
-/// and a close after a failed one finds no open handle and reports success, so
-/// closing first is the only way the caller learns that the close failed.
-pub(super) async fn end_session(
-    device: Option<ConnectedDevice>,
-    close_native: impl FnOnce() -> Result<(), TrezorError>,
-) -> Result<(), TrezorError> {
-    let closed = close_native();
-    let released = match device {
-        Some(mut device) => device.disconnect().await.map_err(TrezorError::from),
-        None => Ok(()),
-    };
-    closed.and(released)
+/// Orders the connections and closes of native Trezor devices. The app keys its handles by path, so a close for a path closes
+/// whichever session uses it by then.
+///
+/// `pending` is locked while a native device is being closed, and a new attempt
+/// waits for that before it opens anything. It is not locked while connecting:
+/// pairing and silent devices can take minutes, and the apps call `disconnect`
+/// during that time to end the attempt.
+///
+/// Lock order: `connected_device`, `pending`, `connected_path`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[derive(Default)]
+pub(super) struct NativeSessions {
+    /// The attempts still connecting. `disconnect` cancels one by removing it.
+    pending: Mutex<Vec<PendingConnect>>,
+}
+
+/// One `connect` call, from before it opens the device.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[derive(Clone)]
+pub(super) struct PendingConnect {
+    path: String,
+    /// Whether `acquire` is done. Also tells two attempts for a path apart.
+    acquired: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl PendingConnect {
+    /// Lets `disconnect` close the device under this attempt from now on.
+    pub(super) fn set_acquired(&self) {
+        self.acquired.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl NativeSessions {
+    /// Waits for a running close, then registers an attempt to open `path`.
+    pub(super) async fn begin(&self, path: &str) -> PendingConnect {
+        let attempt = PendingConnect {
+            path: path.to_string(),
+            acquired: Arc::new(AtomicBool::new(false)),
+        };
+        self.pending.lock().await.push(attempt.clone());
+        attempt
+    }
+
+    /// Stores the session of an attempt that succeeded, or closes the device and
+    /// returns an error when `disconnect` was called in the meantime.
+    pub(super) async fn publish(
+        &self,
+        attempt: PendingConnect,
+        device: ConnectedDevice,
+        connected_device: &Mutex<Option<ConnectedDevice>>,
+        connected_path: &Mutex<Option<String>>,
+        callback: &dyn crate::TrezorTransportCallback,
+    ) -> Result<(), TrezorError> {
+        let mut connected_device = connected_device.lock().await;
+        let mut pending = self.pending.lock().await;
+        let mut connected_path = connected_path.lock().await;
+        if !remove_attempt(&mut pending, &attempt) {
+            close_if_unused(&pending, connected_path.as_deref(), attempt.path, callback);
+            return Err(TrezorError::ConnectionError {
+                error_details: "Disconnected while connecting".to_string(),
+            });
+        }
+        *connected_device = Some(device);
+        *connected_path = Some(attempt.path);
+        Ok(())
+    }
+
+    /// Closes the native device of an attempt that failed, so the next connect
+    /// does not find it held.
+    pub(super) async fn abandon(
+        &self,
+        attempt: PendingConnect,
+        connected_path: &Mutex<Option<String>>,
+        callback: &dyn crate::TrezorTransportCallback,
+    ) {
+        let mut pending = self.pending.lock().await;
+        remove_attempt(&mut pending, &attempt);
+        let connected_path = connected_path.lock().await;
+        close_if_unused(&pending, connected_path.as_deref(), attempt.path, callback);
+    }
+
+    /// Closes the stored native device, releases its session and cancels the
+    /// pending attempts. An attempt past `acquire` has its device closed too, so
+    /// it fails at once. During `acquire` it is left to end on its own: the
+    /// library retries a handshake whose link closed, and drops the stored
+    /// pairing credential after repeated failures.
+    ///
+    /// The close comes before the release: `CallbackTransport::release` also
+    /// closes the device but drops the result, and a close after a failed one
+    /// finds no open handle and reports success, so closing first is the only
+    /// way the caller learns that the close failed.
+    pub(super) async fn disconnect(
+        &self,
+        connected_device: &Mutex<Option<ConnectedDevice>>,
+        connected_path: &Mutex<Option<String>>,
+        callback: Option<&dyn crate::TrezorTransportCallback>,
+    ) -> Result<(), TrezorError> {
+        let mut connected_device = connected_device.lock().await;
+        let mut pending = self.pending.lock().await;
+        let mut paths: Vec<String> = connected_path.lock().await.take().into_iter().collect();
+        for attempt in pending.drain(..) {
+            if attempt.acquired.load(Ordering::SeqCst) && !paths.contains(&attempt.path) {
+                paths.push(attempt.path);
+            }
+        }
+
+        let mut result = Ok(());
+        if let Some(callback) = callback {
+            for path in paths {
+                result = result.and(close_native_device(callback, path));
+            }
+        }
+        if let Some(mut device) = connected_device.take() {
+            result = result.and(device.disconnect().await.map_err(TrezorError::from));
+        }
+        result
+    }
+}
+
+/// Removes `attempt` and returns whether it was still pending.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn remove_attempt(pending: &mut Vec<PendingConnect>, attempt: &PendingConnect) -> bool {
+    let before = pending.len();
+    pending.retain(|other| !Arc::ptr_eq(&other.acquired, &attempt.acquired));
+    pending.len() != before
+}
+
+/// Closes `path` for an attempt that ended without a session, unless the stored
+/// session or another attempt uses the handle.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn close_if_unused(
+    pending: &[PendingConnect],
+    connected_path: Option<&str>,
+    path: String,
+    callback: &dyn crate::TrezorTransportCallback,
+) {
+    if connected_path == Some(path.as_str()) || pending.iter().any(|other| other.path == path) {
+        return;
+    }
+    if let Err(error) = close_native_device(callback, path) {
+        log::warn!("[trezor] closing after a failed connect: {error}");
+    }
 }
 
 /// `close_device` for `disconnect`.
@@ -640,6 +770,10 @@ pub struct TrezorManager {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     connected_device: Mutex<Option<ConnectedDevice>>,
 
+    /// Orders native closes and connection attempts (mobile only)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    native_sessions: NativeSessions,
+
     /// Initialization state
     initialized: Mutex<bool>,
 }
@@ -660,6 +794,8 @@ impl TrezorManager {
             connected_path: Mutex::new(None),
             #[cfg(any(target_os = "android", target_os = "ios"))]
             connected_device: Mutex::new(None),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            native_sessions: NativeSessions::default(),
             initialized: Mutex::new(false),
         }
     }
@@ -865,11 +1001,19 @@ impl TrezorManager {
                 .with_session_passphrase(session_passphrase.to_string(), session_on_device);
             transport.init().await.map_err(TrezorError::from)?;
 
+            let attempt = self.native_sessions.begin(&device.path).await;
+
             // Acquire a session (this triggers THP handshake for BLE)
-            let session = transport
-                .acquire(&device.path, None)
-                .await
-                .map_err(TrezorError::from)?;
+            let session = match transport.acquire(&device.path, None).await {
+                Ok(session) => session,
+                Err(error) => {
+                    self.native_sessions
+                        .abandon(attempt, &self.connected_path, callback.as_ref())
+                        .await;
+                    return Err(TrezorError::from(error));
+                }
+            };
+            attempt.set_acquired();
 
             // Determine transport type from cached device info
             let transport_type = match device.transport_type {
@@ -915,35 +1059,23 @@ impl TrezorManager {
                 Err(error) => {
                     // Nothing was stored yet, so a device connected before this
                     // attempt stays the reported and the used one.
-                    //
-                    // `disconnect` releases the session through
-                    // `CallbackTransport::release`, which closes the native device.
-                    // When the stored session uses the same path, that would close
-                    // the handle under it, so the failed attempt is only dropped
-                    // (nothing in it releases on drop). Otherwise the release closes
-                    // the device once, and the next connect does not find it held.
-                    let still_in_use =
-                        self.connected_path.lock().await.as_deref() == Some(device.path.as_str());
-                    if !still_in_use {
-                        if let Err(release_error) = connected.disconnect().await {
-                            log::debug!(
-                                "[trezor] error releasing the failed session: {release_error}"
-                            );
-                        }
-                    }
+                    self.native_sessions
+                        .abandon(attempt, &self.connected_path, callback.as_ref())
+                        .await;
                     return Err(TrezorError::from(error));
                 }
             };
 
             // Store the connected device and its path only once it is usable.
-            {
-                let mut stored_device = self.connected_device.lock().await;
-                *stored_device = Some(connected);
-            }
-            {
-                let mut connected_path = self.connected_path.lock().await;
-                *connected_path = Some(device.path.clone());
-            }
+            self.native_sessions
+                .publish(
+                    attempt,
+                    connected,
+                    &self.connected_device,
+                    &self.connected_path,
+                    callback.as_ref(),
+                )
+                .await?;
 
             Ok(TrezorFeatures::from(features))
         }
@@ -1134,21 +1266,22 @@ impl TrezorManager {
 
     /// Disconnect from the currently connected device.
     pub async fn disconnect(&self) -> Result<(), TrezorError> {
-        // Same lock order as `connect`: the device, then the path.
-        let mut connected_device = self.connected_device.lock().await;
+        // Mobile: close the native device as well.
         #[cfg(any(target_os = "android", target_os = "ios"))]
-        let connected_path = self.connected_path.lock().await.take();
+        {
+            let callback = crate::get_transport_callback().map(|callback| callback.as_ref());
+            self.native_sessions
+                .disconnect(&self.connected_device, &self.connected_path, callback)
+                .await
+        }
 
-        end_session(connected_device.take(), || {
-            // Mobile: close the native device as well.
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            if let (Some(path), Some(callback)) = (connected_path, crate::get_transport_callback())
-            {
-                return close_native_device(callback.as_ref(), path);
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Some(mut device) = self.connected_device.lock().await.take() {
+                device.disconnect().await.map_err(TrezorError::from)?;
             }
             Ok(())
-        })
-        .await
+        }
     }
 
     /// Get the currently connected device info.
