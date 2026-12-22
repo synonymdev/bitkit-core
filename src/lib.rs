@@ -1848,6 +1848,20 @@ pub async fn pubky_revoke_grant_session(
     .await
 }
 
+/// End every grant of the identity with a capability on exactly `path`, and
+/// return how many ended. A grant on a folder above it, root included, is kept.
+#[uniffi::export]
+pub async fn pubky_revoke_grants_for_path(
+    secret_key_hex: String,
+    path: String,
+) -> Result<u32, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_revoke_grants_for_path(secret_key_hex, path),
+        pubky_runtime_error,
+    )
+    .await
+}
+
 /// Rebroadcast the newest signed identity record of a public key, unchanged.
 /// Returns `false` when no record was found.
 #[uniffi::export]

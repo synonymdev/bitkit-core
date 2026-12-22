@@ -33443,6 +33443,24 @@ public func pubkyRevokeGrantSession(sessionSecret: String, clientId: String)asyn
         )
 }
 /**
+ * End every grant of the identity with a capability on exactly `path`, and
+ * return how many ended. A grant on a folder above it, root included, is kept.
+ */
+public func pubkyRevokeGrantsForPath(secretKeyHex: String, path: String)async throws  -> UInt32  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_revoke_grants_for_path(FfiConverterString.lower(secretKeyHex),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_u32,
+            completeFunc: ffi_bitkitcore_rust_future_complete_u32,
+            freeFunc: ffi_bitkitcore_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
  * Derive the wallet's Pubky identity secret key (hex) from its BIP39 mnemonic:
  * the first 32 bytes of the seed with an empty passphrase, as Pubky Ring and
  * Paykit v0.1 derive it.
@@ -35249,6 +35267,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_revoke_grant_session() != 33892) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_revoke_grants_for_path() != 57424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_secret_key_from_mnemonic() != 6079) {

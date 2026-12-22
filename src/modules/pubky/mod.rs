@@ -12,6 +12,7 @@ mod lock;
 mod profile;
 mod profile_json;
 mod resolve;
+mod revoke_grants;
 mod session;
 #[cfg(test)]
 mod shop_tests;
@@ -34,4 +35,5 @@ pub(crate) use profile::fetch_public_file_if_any;
 pub use profile::*;
 pub use profile_json::PubkyProfileUpdate;
 pub use resolve::*;
+pub use revoke_grants::pubky_revoke_grants_for_path;
 pub use session::*;

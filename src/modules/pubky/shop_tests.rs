@@ -1,12 +1,18 @@
-//! Tests for the calls that connect a shop, against a local stand-in for the
-//! relay.
+//! Tests for the calls that connect and disconnect a shop, against local
+//! stand-ins for the relay and the homeserver.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use crypto_secretbox::aead::{Aead, KeyInit};
 use crypto_secretbox::XSalsa20Poly1305;
+use pubky::{Capabilities, Capability, CookieSessionRecord, PubkySigner, PublicKey};
+use pubky_common::auth::grant_session_responses::GrantInfo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 use super::companion_claim::{derive_channel_id, MAX_COMPANION_MESSAGE_LEN};
+use super::revoke_grants::{names_path, revoke_grants_for_path};
 use super::*;
 
 const PARAMETER: &str = "x-bitkit-claim";
@@ -176,4 +182,235 @@ async fn a_grant_approval_accepts_a_link_with_dispatch_parameters() {
     let claims = pubky::GrantClaims::decode(std::str::from_utf8(&grant).unwrap()).unwrap();
     assert_eq!(claims.client_id.as_str(), "shop.example");
     assert_eq!(pubky::Capabilities::from(claims.caps).to_string(), CAPS);
+}
+
+const APP: &str = "/pub/pubky-dispatch/v1/apps/app.json";
+
+/// A homeserver account that lists grants and ends them.
+#[derive(Default)]
+struct Account {
+    grants: Vec<GrantInfo>,
+    /// Status of the answer to ending the grant of this client.
+    refusals: HashMap<&'static str, u16>,
+    signed_in: bool,
+    requests: Vec<String>,
+}
+
+impl Account {
+    fn answer(&mut self, user: &PublicKey, head: &str) -> (u16, Vec<u8>) {
+        let request = head.lines().next().unwrap().trim_end_matches(" HTTP/1.1");
+        self.requests.push(request.to_string());
+        if request == "POST /session" {
+            self.signed_in = true;
+            let root = Capabilities::from(vec![Capability::root()]);
+            return (200, CookieSessionRecord::new(user, root, None).serialize());
+        }
+        if !self.signed_in || !head.contains(&format!("{}=session", user.z32())) {
+            return (401, vec![]);
+        }
+        match request.split_once(' ').unwrap() {
+            ("DELETE", "/session") => self.signed_in = false,
+            ("GET", "/auth/grant/sessions") => {
+                return (200, serde_json::to_vec(&self.grants).unwrap());
+            }
+            ("DELETE", path) => {
+                let id = path.strip_prefix("/auth/grant/session/").unwrap();
+                let at = self.grants.iter().position(|g| g.grant_id.as_str() == id);
+                let at = at.expect("only a listed grant is ended");
+                if let Some(status) = self.refusals.get(self.grants[at].client_id.as_str()) {
+                    return (*status, vec![]);
+                }
+                self.grants.remove(at);
+            }
+            _ => return (404, vec![]),
+        }
+        (200, vec![])
+    }
+
+    fn clients(&self) -> Vec<&str> {
+        self.grants.iter().map(|g| g.client_id.as_str()).collect()
+    }
+}
+
+/// An identity on a local homeserver that holds `grants` (client ID and
+/// capabilities), found through a PKARR cache and no network.
+async fn account(grants: &[(&str, &str)]) -> (PubkySigner, Arc<Mutex<Account>>) {
+    use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let homeserver = pkarr::Keypair::random();
+    let identity = pubky::Keypair::random();
+    let mut endpoint = SVCB::new(1, ".".try_into().unwrap());
+    endpoint.set_port(address.port());
+    let homeserver_record = SignedPacket::builder()
+        .https(".".try_into().unwrap(), endpoint, 3600)
+        .address(".".try_into().unwrap(), address.ip(), 3600)
+        .sign(&homeserver)
+        .unwrap();
+    let host = homeserver.public_key().to_string();
+    let identity_record = SignedPacket::builder()
+        .https(
+            "_pubky".try_into().unwrap(),
+            SVCB::new(0, host.as_str().try_into().unwrap()),
+            3600,
+        )
+        .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
+        .unwrap();
+    let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
+    for record in [&homeserver_record, &identity_record] {
+        cache.put(&record.public_key().into(), record);
+    }
+    let mut client = pubky::PubkyHttpClient::builder();
+    client.pkarr(|pkarr| {
+        pkarr
+            .no_default_network()
+            .bootstrap(&["127.0.0.1:1"])
+            .cache(cache)
+    });
+    let signer = pubky::Pubky::with_client(client.build().unwrap()).signer(identity.clone());
+
+    let account = Arc::new(Mutex::new(Account {
+        grants: grants
+            .iter()
+            .map(|(client_id, capabilities)| GrantInfo {
+                grant_id: pubky::GrantId::generate(),
+                client_id: client_id.to_string(),
+                capabilities: capabilities.to_string(),
+                issued_at: 0,
+                expires_at: u64::MAX,
+            })
+            .collect(),
+        ..Account::default()
+    }));
+    let (state, user) = (account.clone(), identity.public_key());
+    let tls = tokio_rustls::TlsAcceptor::from(Arc::new(homeserver.to_rpk_rustls_server_config()));
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let mut stream = tls.accept(stream).await.unwrap();
+            let (head, _) = read_request(&mut stream).await;
+            let (status, body) = state.lock().unwrap().answer(&user, &head);
+            let mut reply = format!(
+                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\
+                 set-cookie: {}=session\r\n\r\n",
+                body.len(),
+                user.z32()
+            )
+            .into_bytes();
+            reply.extend(body);
+            stream.write_all(&reply).await.unwrap();
+            let _ = stream.shutdown().await;
+        }
+    });
+    (signer, account)
+}
+
+#[test]
+fn a_grant_names_a_path_only_exactly() {
+    for (capabilities, named) in [
+        ("/pub/pubky-dispatch/v1/apps/app.json:rw", true),
+        ("/pub/pubky-dispatch/v1/apps/app.json:r", true),
+        ("/pub/pubky-dispatch/v1/apps/app.json:w", true),
+        // An action of a later version.
+        ("/pub/pubky-dispatch/v1/apps/app.json:rwx", true),
+        // The app's record beside its own backup folder.
+        (
+            "/priv/pubky-dispatch/v1/apps/app/:rw,/pub/pubky-dispatch/v1/apps/app.json:rw",
+            true,
+        ),
+        // Root, and folders above the path.
+        ("/:rw", false),
+        ("/pub/:rw", false),
+        (
+            "/pub/pubky-dispatch/v1/:rw,/priv/pubky-dispatch/v1/signer-backup.json:rw",
+            false,
+        ),
+        // Other paths that look alike.
+        ("/pub/pubky-dispatch/v1/apps/app.json/:rw", false),
+        ("/pub/pubky-dispatch/v1/apps/app.json2:rw", false),
+        ("/priv/pubky-dispatch/v1/apps/app.json:rw", false),
+        ("", false),
+    ] {
+        assert_eq!(names_path(capabilities, APP), named, "{capabilities}");
+    }
+}
+
+#[tokio::test]
+async fn ending_the_grants_of_a_path_keeps_all_others_and_leaves_no_session() {
+    let (signer, account) = account(&[
+        ("app", &format!("{APP}:rw")),
+        ("wallet.root", "/:rw"),
+        ("wallet.folder", "/pub/pubky-dispatch/v1/:rw"),
+        ("app.read", &format!("{APP}:r")),
+        ("other.app", "/pub/pubky-dispatch/v1/apps/other.json:rw"),
+        ("app.write", &format!("{APP}:w")),
+        (
+            "app.backup",
+            &format!("{APP}:rw,/priv/pubky-dispatch/v1/apps/app/:rw"),
+        ),
+    ])
+    .await;
+
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 4);
+    {
+        let mut account = account.lock().unwrap();
+        assert_eq!(
+            account.clients(),
+            ["wallet.root", "wallet.folder", "other.app"]
+        );
+        assert!(!account.signed_in);
+        account.requests.clear();
+    }
+
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 0);
+    // A cookie sign-in, so the call added no grant of its own.
+    assert_eq!(
+        account.lock().unwrap().requests,
+        [
+            "POST /session",
+            "GET /auth/grant/sessions",
+            "DELETE /session"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_grant_that_fails_to_end_stops_no_other_and_fails_the_call() {
+    let app = format!("{APP}:rw");
+    let (signer, account) = account(&[("first", &app), ("second", &app), ("third", &app)]).await;
+    account.lock().unwrap().refusals.insert("second", 503);
+
+    let result = revoke_grants_for_path(&signer, APP).await;
+    assert!(
+        matches!(&result, Err(PubkyError::Transport { reason }) if reason.contains("503")),
+        "{result:?}"
+    );
+    {
+        let mut account = account.lock().unwrap();
+        assert_eq!(account.clients(), ["second"]);
+        assert!(!account.signed_in);
+        account.refusals.clear();
+    }
+
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 1);
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn ending_grants_refuses_root_and_paths_no_grant_can_name() {
+    let (signer, account) = account(&[("wallet.root", "/:rw")]).await;
+    for path in ["/", "", "pub/app.json", "/pub/../app.json", "/pub/app:rw"] {
+        assert!(
+            matches!(
+                revoke_grants_for_path(&signer, path).await,
+                Err(PubkyError::InvalidInput { .. })
+            ),
+            "{path}"
+        );
+    }
+    assert!(account.lock().unwrap().requests.is_empty());
+    assert!(matches!(
+        pubky_revoke_grants_for_path("not a key".into(), APP.into()).await,
+        Err(PubkyError::KeyError { .. })
+    ));
 }
