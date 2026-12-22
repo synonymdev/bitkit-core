@@ -1370,6 +1370,14 @@ mod tests {
 
     /// Runs `close` until its native close is under way, starts a reconnect,
     /// lets the close finish, and returns what `close` returned.
+    /// Polls `future` once and asserts that it is waiting, so a test checks the
+    /// wait without depending on when a task runs.
+    fn assert_waiting<F: std::future::Future + Unpin>(future: &mut F) {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        let poll = std::pin::Pin::new(future).poll(&mut context);
+        assert!(poll.is_pending(), "did not wait");
+    }
+
     async fn reconnect_during<T: Send + 'static>(
         sessions: &Arc<NativeSessions>,
         callback: &Arc<FakeTransportCallback>,
@@ -1383,16 +1391,12 @@ mod tests {
         tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
             .await
             .unwrap();
-        let reconnect = tokio::spawn({
-            let (sessions, callback) = (Arc::clone(sessions), Arc::clone(callback));
-            async move { open_session(&sessions, &callback).await }
-        });
-        // Long enough for an attempt that does not wait to open the device.
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let mut reconnect = Box::pin(open_session(sessions, callback));
+        assert_waiting(&mut reconnect);
         resume_tx.send(()).unwrap();
 
         let result = closing.await.unwrap();
-        reconnect.await.unwrap();
+        reconnect.await;
         result
     }
 
@@ -1567,25 +1571,20 @@ mod tests {
         tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
             .await
             .unwrap();
-        let reconnect = tokio::spawn({
-            let (sessions, callback) = (Arc::clone(&sessions), Arc::clone(&callback));
-            async move {
-                sessions
-                    .disconnect(
-                        &tokio::sync::Mutex::new(None),
-                        &tokio::sync::Mutex::new(None),
-                        Some(callback.as_ref()),
-                    )
-                    .await
-                    .unwrap();
-                open_session(&sessions, &callback).await
-            }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        sessions
+            .disconnect(
+                &tokio::sync::Mutex::new(None),
+                &tokio::sync::Mutex::new(None),
+                Some(callback.as_ref()),
+            )
+            .await
+            .unwrap();
+        let mut reconnect = Box::pin(open_session(&sessions, &callback));
+        assert_waiting(&mut reconnect);
         resume_tx.send(()).unwrap();
 
         assert!(retry.await.unwrap());
-        reconnect.await.unwrap();
+        reconnect.await;
         assert!(callback.open.load(Ordering::SeqCst));
     }
 
@@ -1614,20 +1613,15 @@ mod tests {
             )
             .await
             .unwrap();
-        let reconnect = tokio::spawn({
-            let (sessions, callback) = (Arc::clone(&sessions), Arc::clone(&callback));
-            async move {
-                let attempt = PendingConnect::new("usb:fake");
-                sessions.begin(&attempt).await;
-                let replacement = CallbackAdapter::new(callback as Arc<_>, attempt);
-                assert!(replacement.save_thp_credential("usb:fake", "new pairing"));
-            }
-        });
-        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        let attempt = PendingConnect::new("usb:fake");
+        let mut reconnect = Box::pin(sessions.begin(&attempt));
+        assert_waiting(&mut reconnect);
         resume_tx.send(()).unwrap();
 
         clear.await.unwrap();
-        reconnect.await.unwrap();
+        reconnect.await;
+        let replacement = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt);
+        assert!(replacement.save_thp_credential("usb:fake", "new pairing"));
         assert_eq!(*callback.credential.lock().unwrap(), "new pairing");
     }
 
