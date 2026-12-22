@@ -465,15 +465,13 @@ proptest! {
 
     #[test]
     fn a_link_is_accepted_only_for_the_one_claim_it_announces(
-        parameter in "[A-Za-z0-9_.-]{1,64}",
+        // The prefix keeps it apart from the names Pubky reads itself, such as `af` and `epk`.
+        parameter in "x-[A-Za-z0-9_.-]{1,62}",
         claim_type in "[A-Za-z0-9_.-]{1,128}",
         other in "[A-Za-z0-9_.-]{1,128}",
     ) {
         let relay = "https://relay.example/inbox";
         let base = shop_url(relay);
-        // A name the link already uses cannot announce another claim.
-        let taken = url::Url::parse(&base).unwrap();
-        prop_assume!(taken.query_pairs().all(|(name, _)| name != parameter));
         let announcing = |value: &str| format!("{base}&{parameter}={value}");
         let parse = |link: &str| parse_companion_request(link, &parameter, &claim_type);
         let refused = |link: &str| {
