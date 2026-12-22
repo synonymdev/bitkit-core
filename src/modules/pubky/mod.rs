@@ -14,6 +14,8 @@ mod profile_json;
 mod resolve;
 mod session;
 #[cfg(test)]
+mod shop_tests;
+#[cfg(test)]
 mod tests;
 
 pub use auth::*;

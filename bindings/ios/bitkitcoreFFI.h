@@ -1463,6 +1463,11 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_cancel_grant_auth(RustBuffer request_id
 uint64_t uniffi_bitkitcore_fn_func_pubky_configure_client(RustBuffer config
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_DELIVER_COMPANION_MESSAGE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_DELIVER_COMPANION_MESSAGE
+uint64_t uniffi_bitkitcore_fn_func_pubky_deliver_companion_message(RustBuffer auth_url, RustBuffer query_parameter, RustBuffer claim_type, RustBuffer message
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
 uint64_t uniffi_bitkitcore_fn_func_pubky_grant_sign_in(RustBuffer secret_key_hex, RustBuffer client_id, RustBuffer capabilities
@@ -3075,6 +3080,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_cancel_grant_auth(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_CONFIGURE_CLIENT
 uint16_t uniffi_bitkitcore_checksum_func_pubky_configure_client(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_DELIVER_COMPANION_MESSAGE
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_DELIVER_COMPANION_MESSAGE
+uint16_t uniffi_bitkitcore_checksum_func_pubky_deliver_companion_message(void
     
 );
 #endif

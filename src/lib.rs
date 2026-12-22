@@ -1718,6 +1718,10 @@ fn companion_runtime_error(reason: String) -> PubkyCompanionClaimError {
     PubkyCompanionClaimError::AuthorizationFailure { reason }
 }
 
+fn companion_delivery_runtime_error(reason: String) -> PubkyCompanionClaimError {
+    PubkyCompanionClaimError::RelayDeliveryFailure { reason }
+}
+
 /// Return the default Pubky client settings.
 #[uniffi::export]
 pub fn default_pubky_client_config() -> PubkyClientConfig {
@@ -1942,6 +1946,27 @@ pub async fn pubky_approve_auth_with_companion_claim(
             claim,
         ),
         companion_runtime_error,
+    )
+    .await
+}
+
+/// Deliver an already signed message (1 to 2,008 bytes) over the companion
+/// claim channel of a Pubky grant auth URL. Approves nothing.
+#[uniffi::export]
+pub async fn pubky_deliver_companion_message(
+    auth_url: String,
+    query_parameter: String,
+    claim_type: String,
+    message: Vec<u8>,
+) -> Result<(), PubkyCompanionClaimError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_deliver_companion_message(
+            auth_url,
+            query_parameter,
+            claim_type,
+            message,
+        ),
+        companion_delivery_runtime_error,
     )
     .await
 }
