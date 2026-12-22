@@ -6,12 +6,15 @@ use std::sync::{Arc, Mutex};
 
 use crypto_secretbox::aead::{Aead, KeyInit};
 use crypto_secretbox::XSalsa20Poly1305;
+use proptest::prelude::*;
 use pubky::{Capabilities, Capability, CookieSessionRecord, PubkySigner, PublicKey};
 use pubky_common::auth::grant_session_responses::GrantInfo;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-use super::companion_claim::{derive_channel_id, MAX_COMPANION_MESSAGE_LEN};
+use super::companion_claim::{
+    derive_channel_id, parse_companion_request, MAX_COMPANION_MESSAGE_LEN,
+};
 use super::revoke_grants::{names_path, revoke_grants_for_path};
 use super::*;
 
@@ -438,4 +441,58 @@ async fn ending_grants_refuses_root_and_paths_no_grant_can_name() {
         pubky_revoke_grants_for_path("not a key".into(), APP.into()).await,
         Err(PubkyError::KeyError { .. })
     ));
+}
+
+/// Canonical paths from few segments, so that two often agree.
+const SCOPE: &str = r"/|(/(pub|priv|app|app\.json)){1,3}/?";
+
+proptest! {
+    #[test]
+    fn a_grant_names_a_path_exactly_when_one_scope_equals_it(
+        capabilities in proptest::collection::vec((SCOPE, "r|w|rw|e|rwe"), 0..5),
+        other in SCOPE,
+    ) {
+        let listed: Vec<Capability> = capabilities
+            .iter()
+            .map(|(scope, actions)| format!("{scope}:{actions}").parse().unwrap())
+            .collect();
+        let listed = Capabilities::from(listed).to_string();
+        for path in capabilities.iter().map(|(scope, _)| scope).chain([&other]) {
+            let named = capabilities.iter().any(|(scope, _)| scope == path);
+            prop_assert_eq!(names_path(&listed, path), named, "{} in {}", path, listed);
+        }
+    }
+
+    #[test]
+    fn a_link_is_accepted_only_for_the_one_claim_it_announces(
+        parameter in "[A-Za-z0-9_.-]{1,64}",
+        claim_type in "[A-Za-z0-9_.-]{1,128}",
+        other in "[A-Za-z0-9_.-]{1,128}",
+    ) {
+        let relay = "https://relay.example/inbox";
+        let base = shop_url(relay);
+        // A name the link already uses cannot announce another claim.
+        let taken = url::Url::parse(&base).unwrap();
+        prop_assume!(taken.query_pairs().all(|(name, _)| name != parameter));
+        let announcing = |value: &str| format!("{base}&{parameter}={value}");
+        let parse = |link: &str| parse_companion_request(link, &parameter, &claim_type);
+        let refused = |link: &str| {
+            matches!(parse(link), Err(PubkyCompanionClaimError::InvalidAuthUrl { .. }))
+        };
+
+        let link = announcing(&claim_type);
+        let request = parse(&link).map_err(|e| TestCaseError::fail(format!("{e}: {link}")))?;
+        prop_assert_eq!(request.relay.as_str(), relay);
+        prop_assert_eq!(*request.secret, SECRET);
+
+        for changed in [&other, &format!("{claim_type}x"), &claim_type[1..].to_string()] {
+            if *changed != claim_type {
+                prop_assert!(refused(&announcing(changed)), "{}", changed);
+            }
+        }
+        for second in [&claim_type, &other] {
+            let twice = format!("{link}&{parameter}={second}");
+            prop_assert!(refused(&twice), "{}", twice);
+        }
+    }
 }

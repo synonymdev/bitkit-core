@@ -175,12 +175,12 @@ async fn deliver_claim(
         .map_err(relay_delivery_failure)
 }
 
-struct CompanionRequest {
-    relay: Url,
-    secret: Zeroizing<[u8; 32]>,
+pub(super) struct CompanionRequest {
+    pub(super) relay: Url,
+    pub(super) secret: Zeroizing<[u8; 32]>,
 }
 
-fn parse_companion_request(
+pub(super) fn parse_companion_request(
     auth_url: &str,
     query_parameter: &str,
     expected_claim_type: &str,
