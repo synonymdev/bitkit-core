@@ -1551,8 +1551,8 @@ mod tests {
         assert_eq!(callback.chunk_reads.load(Ordering::SeqCst), reads);
         assert_eq!(callback.chunk_writes.load(Ordering::SeqCst), writes);
         assert!(callback.open.load(Ordering::SeqCst));
-        // A pairing that completed is still worth keeping.
-        assert!(handshake.save_thp_credential("usb:fake", "{}"));
+        // A pairing that completed is not saved over the replacement's.
+        assert!(!handshake.save_thp_credential("usb:fake", "{}"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1622,6 +1622,35 @@ mod tests {
         reconnect.await;
         let replacement = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt);
         assert!(replacement.save_thp_credential("usb:fake", "new pairing"));
+        assert_eq!(*callback.credential.lock().unwrap(), "new pairing");
+    }
+
+    #[tokio::test]
+    async fn test_pairing_of_a_cancelled_attempt_is_not_saved_after_a_reconnect() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = NativeSessions::default();
+        let attempt = PendingConnect::new("usb:fake");
+        let handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt.clone());
+        sessions.begin(&attempt).await;
+        sessions
+            .disconnect(
+                &tokio::sync::Mutex::new(None),
+                &tokio::sync::Mutex::new(None),
+                Some(callback.as_ref()),
+            )
+            .await
+            .unwrap();
+        let other_path = PendingConnect::new("usb:other");
+        sessions.begin(&other_path).await;
+        // Without a reconnect to its path, a completed pairing is kept.
+        assert!(handshake.save_thp_credential("usb:fake", "old pairing"));
+
+        let attempt = PendingConnect::new("usb:fake");
+        sessions.begin(&attempt).await;
+        let replacement = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, attempt);
+        assert!(replacement.save_thp_credential("usb:fake", "new pairing"));
+
+        assert!(!handshake.save_thp_credential("usb:fake", "old pairing"));
         assert_eq!(*callback.credential.lock().unwrap(), "new pairing");
     }
 

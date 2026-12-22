@@ -522,7 +522,10 @@ impl TransportCallback for CallbackAdapter {
         let _running = self.attempt.device_call.try_lock();
         // The library clears a credential by saving an empty one after its
         // retries failed, which for a cancelled attempt says nothing about it.
-        if credential_json.is_empty() && self.attempt.is_cancelled() {
+        // A completed pairing is kept, unless a newer connect to the path has
+        // started and may save its own.
+        let cancelled = self.attempt.is_cancelled();
+        if (credential_json.is_empty() && cancelled) || self.attempt.is_superseded() {
             return false;
         }
         // A panic reads as "not saved".
@@ -586,7 +589,7 @@ pub(super) fn enumerate_native_devices(
 pub(super) struct NativeSessions {
     /// The attempts still connecting. `disconnect` cancels one by removing it.
     pending: Mutex<Vec<PendingConnect>>,
-    /// Cancelled attempts that may still be in a native call.
+    /// Cancelled attempts that may still be in a native call or save a pairing.
     cancelled: std::sync::Mutex<Vec<PendingConnect>>,
 }
 
@@ -609,6 +612,8 @@ pub(super) struct PendingConnect {
     /// Locked while a native call that uses the device or saves its credential
     /// runs.
     device_call: Arc<Mutex<()>>,
+    /// Set on a cancelled attempt when a new connect to its path begins.
+    superseded: Arc<AtomicBool>,
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
@@ -618,7 +623,12 @@ impl PendingConnect {
             path: path.to_string(),
             cancelled: Arc::default(),
             device_call: Arc::default(),
+            superseded: Arc::default(),
         }
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::SeqCst)
     }
 
     fn is_cancelled(&self) -> bool {
@@ -645,7 +655,15 @@ impl NativeSessions {
         self.pending.lock().await.push(attempt.clone());
         let ending: Vec<PendingConnect> = {
             let mut cancelled = self.lock_cancelled();
-            cancelled.retain(|other| other.device_call.try_lock().is_err());
+            for other in cancelled.iter().filter(|other| other.path == attempt.path) {
+                other.superseded.store(true, Ordering::SeqCst);
+            }
+            // Kept while its adapter may still save a pairing that is not
+            // superseded, or is in a native call.
+            cancelled.retain(|other| {
+                let alive = Arc::strong_count(&other.device_call) > 1;
+                alive && (!other.is_superseded() || other.device_call.try_lock().is_err())
+            });
             let same_path = cancelled.iter().filter(|other| other.path == attempt.path);
             same_path.cloned().collect()
         };
