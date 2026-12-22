@@ -1655,6 +1655,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cancelled_attempts_are_dropped_once_unused() {
+        let callback = FakeTransportCallback::throwing_chunk_size();
+        let sessions = NativeSessions::default();
+        let (no_device, no_path) = (tokio::sync::Mutex::new(None), tokio::sync::Mutex::new(None));
+        let disconnect = || sessions.disconnect(&no_device, &no_path, Some(callback.as_ref()));
+        let unused = PendingConnect::new("usb:a");
+        sessions.begin(&unused).await;
+        let kept = PendingConnect::new("usb:b");
+        let handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, kept.clone());
+        sessions.begin(&kept).await;
+        disconnect().await.unwrap();
+        drop(unused);
+
+        // `connect` let go of the first; the second may still save a pairing.
+        sessions.begin(&PendingConnect::new("usb:c")).await;
+        assert_eq!(sessions.cancelled_count(), 1);
+
+        // Cancelled between registering and its check of the earlier attempts:
+        // it does not supersede itself, so a pairing it completed is kept.
+        let late = PendingConnect::new("usb:d");
+        let late_handshake = CallbackAdapter::new(Arc::clone(&callback) as Arc<_>, late.clone());
+        sessions.register(&late).await;
+        disconnect().await.unwrap();
+        sessions.begin(&late).await;
+        assert!(late_handshake.save_thp_credential("usb:d", "pairing"));
+        drop(handshake);
+    }
+
+    #[tokio::test]
     async fn test_open_that_ends_after_the_cancel_is_closed() {
         let callback = FakeTransportCallback::throwing_chunk_size();
         let sessions = NativeSessions::default();

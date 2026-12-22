@@ -655,7 +655,11 @@ impl NativeSessions {
         self.pending.lock().await.push(attempt.clone());
         let ending: Vec<PendingConnect> = {
             let mut cancelled = self.lock_cancelled();
-            for other in cancelled.iter().filter(|other| other.path == attempt.path) {
+            // `disconnect` may have cancelled `attempt` itself already.
+            let others = cancelled.iter().filter(|other| {
+                other.path == attempt.path && !Arc::ptr_eq(&other.cancelled, &attempt.cancelled)
+            });
+            for other in others {
                 other.superseded.store(true, Ordering::SeqCst);
             }
             // Kept while its adapter may still save a pairing that is not
@@ -670,6 +674,18 @@ impl NativeSessions {
         for other in ending {
             drop(other.device_call.lock().await);
         }
+    }
+
+    /// The first step of `begin`, so a test can cancel an attempt before the
+    /// second.
+    #[cfg(test)]
+    pub(super) async fn register(&self, attempt: &PendingConnect) {
+        self.pending.lock().await.push(attempt.clone());
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancelled_count(&self) -> usize {
+        self.lock_cancelled().len()
     }
 
     fn lock_cancelled(&self) -> std::sync::MutexGuard<'_, Vec<PendingConnect>> {
