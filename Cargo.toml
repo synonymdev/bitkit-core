@@ -108,6 +108,8 @@ serde_json = "1.0.114"
 hex = "0.4.3"
 test-case = "3.3.1"
 tempfile = "3.2"
+# TLS for the Pubky tests' stand-in homeserver (already in the lockfile).
+tokio-rustls = { version = "0.26", default-features = false }
 serial_test = "3.2.0"
 rust_decimal = "1.30"
 proptest = "1.5"

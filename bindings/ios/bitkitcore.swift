@@ -25396,7 +25396,7 @@ extension PubkyAuthKind: Codable {}
 
 
 /**
- * Failure while approving Pubky auth with a companion claim.
+ * Failure while delivering a companion claim or approving Pubky auth with one.
  */
 public enum PubkyCompanionClaimError: Swift.Error {
 
@@ -33296,6 +33296,24 @@ public func pubkyConfigureClient(config: PubkyClientConfig)async throws   {
         )
 }
 /**
+ * Deliver an already signed message (1 to 2,008 bytes) over the companion
+ * claim channel of a Pubky grant auth URL. Approves nothing.
+ */
+public func pubkyDeliverCompanionMessage(authUrl: String, queryParameter: String, claimType: String, message: Data)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_deliver_companion_message(FfiConverterString.lower(authUrl),FfiConverterString.lower(queryParameter),FfiConverterString.lower(claimType),FfiConverterData.lower(message)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyCompanionClaimError_lift
+        )
+}
+/**
  * Sign in with the identity's secret key and return a grant session with
  * exactly `capabilities`.
  */
@@ -33421,6 +33439,24 @@ public func pubkyRevokeGrantSession(sessionSecret: String, clientId: String)asyn
             completeFunc: ffi_bitkitcore_rust_future_complete_void,
             freeFunc: ffi_bitkitcore_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
+ * End every grant of the identity with a capability on exactly `path`, and
+ * return how many ended. A grant on a folder above it, root included, is kept.
+ */
+public func pubkyRevokeGrantsForPath(secretKeyHex: String, path: String)async throws  -> UInt32  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_revoke_grants_for_path(FfiConverterString.lower(secretKeyHex),FfiConverterString.lower(path)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_u32,
+            completeFunc: ffi_bitkitcore_rust_future_complete_u32,
+            freeFunc: ffi_bitkitcore_rust_future_free_u32,
+            liftFunc: FfiConverterUInt32.lift,
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
@@ -35203,6 +35239,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_configure_client() != 31574) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_pubky_deliver_companion_message() != 523) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_pubky_grant_sign_in() != 44133) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -35228,6 +35267,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_revoke_grant_session() != 33892) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_revoke_grants_for_path() != 57424) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_secret_key_from_mnemonic() != 6079) {

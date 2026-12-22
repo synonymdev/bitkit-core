@@ -9,11 +9,12 @@ use crypto_secretbox::aead::{Aead, AeadCore, KeyInit, OsRng};
 use crypto_secretbox::XSalsa20Poly1305;
 use pubky::deep_links::{DeepLink, GrantRelayChannel};
 use pubky::errors::RequestError;
-use pubky::{HttpRelayInboxChannel, Keypair};
+use pubky::{HttpRelayInboxChannel, Keypair, PubkyHttpClient};
 use sha2::{Digest, Sha256};
 use url::Url;
 use zeroize::Zeroizing;
 
+use super::auth::parse_pubky_auth_url;
 use super::client::get_pubky;
 use super::grant::{approve_checked_auth, check_auth_approval, parse_client_id};
 use super::keys::keypair_from_hex;
@@ -21,6 +22,12 @@ use super::keys::keypair_from_hex;
 const ED25519_SIGNATURE_LEN: usize = 64;
 const MAX_QUERY_PARAMETER_LEN: usize = 64;
 const MAX_CLAIM_TYPE_LEN: usize = 128;
+/// Largest request body an HTTP relay takes (`http-relay`'s default limit).
+const MAX_RELAY_BODY_LEN: usize = 2048;
+/// XSalsa20 nonce and Poly1305 tag that encryption adds to a message.
+const ENCRYPTION_OVERHEAD: usize = 24 + 16;
+/// Largest message [`pubky_deliver_companion_message`] delivers.
+pub(super) const MAX_COMPANION_MESSAGE_LEN: usize = MAX_RELAY_BODY_LEN - ENCRYPTION_OVERHEAD;
 
 /// App-defined data delivered with one Pubky auth approval.
 ///
@@ -50,7 +57,7 @@ impl fmt::Debug for PubkyAuthCompanionClaim {
     }
 }
 
-/// Failure while approving Pubky auth with a companion claim.
+/// Failure while delivering a companion claim or approving Pubky auth with one.
 #[derive(uniffi::Error, thiserror::Error, Debug, Clone)]
 #[non_exhaustive]
 pub enum PubkyCompanionClaimError {
@@ -97,18 +104,9 @@ pub async fn pubky_approve_auth_with_companion_claim(
             reason: e.to_string(),
         }
     })?;
-    validate_identifier(
-        &claim.query_parameter,
-        "companion query parameter",
-        MAX_QUERY_PARAMETER_LEN,
-    )?;
-    validate_identifier(
-        &claim.claim_type,
-        "companion claim type",
-        MAX_CLAIM_TYPE_LEN,
-    )?;
+    validate_claim_names(&claim.query_parameter, &claim.claim_type)?;
     let client_id = parse_client_id(&client_id).map_err(invalid_auth_url)?;
-    let request = parse_companion_request(&auth_url, &claim)?;
+    let request = parse_companion_request(&auth_url, &claim.query_parameter, &claim.claim_type)?;
     let pubky = get_pubky().map_err(invalid_auth_url)?;
     let signer = pubky.signer(keypair.clone());
     // A request that approval would refuse must not receive the signed claim.
@@ -116,16 +114,7 @@ pub async fn pubky_approve_auth_with_companion_claim(
         .await
         .map_err(invalid_auth_url)?;
     let signed = encode_signed_claim(&claim, &request.secret, &keypair);
-    let encrypted = encrypt_claim(&signed, &request.secret)?;
-    let channel = HttpRelayInboxChannel::new(
-        request.relay.clone(),
-        derive_channel_id(&claim.claim_type, &request.secret),
-    )
-    .map_err(invalid_auth_url)?;
-    channel
-        .produce(pubky.client(), &encrypted)
-        .await
-        .map_err(relay_delivery_failure)?;
+    deliver_claim(pubky.client(), &request, &claim.claim_type, &signed).await?;
     approve_checked_auth(&signer, &auth_url, signup)
         .await
         .map_err(|e| PubkyCompanionClaimError::AuthorizationFailure {
@@ -133,14 +122,68 @@ pub async fn pubky_approve_auth_with_companion_claim(
         })
 }
 
-struct CompanionRequest {
-    relay: Url,
-    secret: Zeroizing<[u8; 32]>,
+/// Deliver an already signed message over the companion claim channel of a
+/// Pubky grant auth URL. Approves nothing and needs no identity key.
+///
+/// The URL must carry exactly one `query_parameter` whose value is
+/// `claim_type`, and use a shared-secret relay channel. The channel and the
+/// encryption are those of [`pubky_approve_auth_with_companion_claim`].
+/// `message` is opaque: it is sent as given, and must hold 1 to 2,008 bytes,
+/// what fits an HTTP relay's 2,048-byte limit once encrypted
+/// ([`PubkyCompanionClaimError::InvalidClaim`] otherwise). After
+/// [`PubkyCompanionClaimError::RelayDeliveryFailure`] the message may still
+/// have arrived; every other error means that nothing was sent.
+pub async fn pubky_deliver_companion_message(
+    auth_url: String,
+    query_parameter: String,
+    claim_type: String,
+    message: Vec<u8>,
+) -> Result<(), PubkyCompanionClaimError> {
+    let auth_url = Zeroizing::new(auth_url);
+    validate_claim_names(&query_parameter, &claim_type)?;
+    if message.is_empty() || message.len() > MAX_COMPANION_MESSAGE_LEN {
+        return Err(PubkyCompanionClaimError::InvalidClaim {
+            reason: format!(
+                "companion message must hold 1 to {MAX_COMPANION_MESSAGE_LEN} bytes, not {}",
+                message.len()
+            ),
+        });
+    }
+    // Approval refuses a URL that repeats a parameter, so it gets no message.
+    parse_pubky_auth_url(auth_url.to_string()).map_err(invalid_auth_url)?;
+    let request = parse_companion_request(&auth_url, &query_parameter, &claim_type)?;
+    let pubky = get_pubky().map_err(invalid_auth_url)?;
+    deliver_claim(pubky.client(), &request, &claim_type, &message).await
 }
 
-fn parse_companion_request(
+/// Encrypt `plaintext` and post it to the claim's relay channel.
+async fn deliver_claim(
+    client: &PubkyHttpClient,
+    request: &CompanionRequest,
+    claim_type: &str,
+    plaintext: &[u8],
+) -> Result<(), PubkyCompanionClaimError> {
+    let encrypted = encrypt_claim(plaintext, &request.secret)?;
+    let channel = HttpRelayInboxChannel::new(
+        request.relay.clone(),
+        derive_channel_id(claim_type, &request.secret),
+    )
+    .map_err(invalid_auth_url)?;
+    channel
+        .produce(client, &encrypted)
+        .await
+        .map_err(relay_delivery_failure)
+}
+
+pub(super) struct CompanionRequest {
+    pub(super) relay: Url,
+    pub(super) secret: Zeroizing<[u8; 32]>,
+}
+
+pub(super) fn parse_companion_request(
     auth_url: &str,
-    claim: &PubkyAuthCompanionClaim,
+    query_parameter: &str,
+    expected_claim_type: &str,
 ) -> Result<CompanionRequest, PubkyCompanionClaimError> {
     let url = Url::parse(auth_url).map_err(invalid_auth_url)?;
     if url.scheme() != "pubkyauth" {
@@ -161,11 +204,10 @@ fn parse_companion_request(
             "companion claims require a shared-secret relay channel",
         ));
     };
-    let claim_type = unique_query_value(&url, &claim.query_parameter)?;
-    if claim_type != claim.claim_type {
+    let claim_type = unique_query_value(&url, query_parameter)?;
+    if claim_type != expected_claim_type {
         return Err(invalid_auth_url(format!(
-            "{} query parameter does not match the supplied claim type",
-            claim.query_parameter
+            "{query_parameter} query parameter does not match the supplied claim type"
         )));
     }
     if !matches!(relay.scheme(), "http" | "https") || relay.host_str().is_none() {
@@ -177,6 +219,18 @@ fn parse_companion_request(
         relay,
         secret: Zeroizing::new(secret),
     })
+}
+
+fn validate_claim_names(
+    query_parameter: &str,
+    claim_type: &str,
+) -> Result<(), PubkyCompanionClaimError> {
+    validate_identifier(
+        query_parameter,
+        "companion query parameter",
+        MAX_QUERY_PARAMETER_LEN,
+    )?;
+    validate_identifier(claim_type, "companion claim type", MAX_CLAIM_TYPE_LEN)
 }
 
 fn validate_identifier(
