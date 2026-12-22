@@ -192,6 +192,8 @@ struct Account {
     grants: Vec<GrantInfo>,
     /// Status of the answer to ending the grant of this client.
     refusals: HashMap<&'static str, u16>,
+    /// How many of the next sign-outs are answered with 503.
+    failing_sign_outs: usize,
     signed_in: bool,
     requests: Vec<String>,
 }
@@ -209,6 +211,10 @@ impl Account {
             return (401, vec![]);
         }
         match request.split_once(' ').unwrap() {
+            ("DELETE", "/session") if self.failing_sign_outs > 0 => {
+                self.failing_sign_outs -= 1;
+                return (503, vec![]);
+            }
             ("DELETE", "/session") => self.signed_in = false,
             ("GET", "/auth/grant/sessions") => {
                 return (200, serde_json::to_vec(&self.grants).unwrap());
@@ -394,6 +400,25 @@ async fn a_grant_that_fails_to_end_stops_no_other_and_fails_the_call() {
 
     assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 1);
     assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_sign_out_that_fails_for_a_moment_is_tried_again() {
+    let (signer, account) = account(&[("app", &format!("{APP}:rw"))]).await;
+    account.lock().unwrap().failing_sign_outs = 1;
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 1);
+    {
+        let mut account = account.lock().unwrap();
+        assert!(!account.signed_in);
+        account.requests.clear();
+        // One that keeps failing is left after three tries.
+        account.failing_sign_outs = usize::MAX;
+    }
+
+    assert_eq!(revoke_grants_for_path(&signer, APP).await.unwrap(), 0);
+    let requests = &account.lock().unwrap().requests;
+    let sign_outs = requests.iter().filter(|r| *r == "DELETE /session");
+    assert_eq!(sign_outs.count(), 3);
 }
 
 #[tokio::test]

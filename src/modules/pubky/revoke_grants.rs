@@ -3,11 +3,16 @@
 // A cookie session has the root right and leaves no grant behind.
 #![allow(deprecated)]
 
-use pubky::{Capability, GrantManager, PubkySigner};
+use std::time::Duration;
+
+use pubky::{Capability, GrantManager, PubkySession, PubkySigner};
 
 use super::client::get_pubky;
-use super::errors::{describe, retryable_or_identity, PubkyError};
+use super::errors::{describe, is_retryable, retryable_or_identity, PubkyError};
 use super::keys::keypair_from_hex;
+
+const SIGN_OUT_MAX_ATTEMPTS: usize = 3;
+const SIGN_OUT_RETRY_DELAY: Duration = Duration::from_millis(500);
 
 /// End every active grant of the identity that names `path`, and return how
 /// many ended.
@@ -45,13 +50,27 @@ pub(super) async fn revoke_grants_for_path(
         .await
         .map_err(|e| retryable_or_identity("sign in to end Pubky grants", e))?;
     let result = revoke_named_grants(&GrantManager::new(&session), path).await;
-    if let Err((e, _)) = session.signout().await {
-        log::warn!(
-            "{}",
-            describe("Failed to sign out after ending Pubky grants", &e)
-        );
-    }
+    sign_out(session).await;
     result
+}
+
+/// Sign out the session of one call, trying again while the failure may pass.
+/// A failure is only logged: the grants have been dealt with by then.
+async fn sign_out(mut session: PubkySession) {
+    for attempt in 1..=SIGN_OUT_MAX_ATTEMPTS {
+        let Err((e, open)) = session.signout().await else {
+            return;
+        };
+        if attempt == SIGN_OUT_MAX_ATTEMPTS || !is_retryable(&e) {
+            log::warn!(
+                "{}",
+                describe("Failed to sign out after ending Pubky grants", &e)
+            );
+            return;
+        }
+        session = open;
+        tokio::time::sleep(SIGN_OUT_RETRY_DELAY).await;
+    }
 }
 
 async fn revoke_named_grants(manager: &GrantManager, path: &str) -> Result<u32, PubkyError> {
