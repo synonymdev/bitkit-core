@@ -1366,6 +1366,22 @@ struct Relay {
     cut: Arc<std::sync::Mutex<Cut>>,
     /// The broadcast requests the relay read.
     broadcasts: Arc<std::sync::atomic::AtomicUsize>,
+    /// The raw transaction of the last broadcast request, as hex.
+    last_broadcast: Arc<std::sync::Mutex<Option<String>>>,
+    /// A txid the relay takes out of every history the server sends: a server whose
+    /// mempool lost the transaction while other nodes keep it.
+    hidden: Arc<std::sync::Mutex<Option<String>>>,
+}
+
+/// `line` without the history entries of `txid`.
+fn without_tx(line: &str, txid: &str) -> String {
+    let Ok(mut reply) = serde_json::from_str::<Value>(line) else {
+        return line.to_string();
+    };
+    if let Some(entries) = reply["result"].as_array_mut() {
+        entries.retain(|entry| entry["tx_hash"].as_str() != Some(txid));
+    }
+    reply.to_string()
 }
 
 async fn start_relay() -> Relay {
@@ -1379,6 +1395,10 @@ async fn start_relay() -> Relay {
     let shared = Arc::clone(&cut);
     let broadcasts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = Arc::clone(&broadcasts);
+    let last_broadcast = Arc::new(std::sync::Mutex::new(None));
+    let last = Arc::clone(&last_broadcast);
+    let hidden = Arc::new(std::sync::Mutex::new(None::<String>));
+    let hide = Arc::clone(&hidden);
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
@@ -1387,6 +1407,8 @@ async fn start_relay() -> Relay {
             let upstream = upstream.clone();
             let cut = Arc::clone(&shared);
             let seen = Arc::clone(&seen);
+            let last = Arc::clone(&last);
+            let hide = Arc::clone(&hide);
             tokio::spawn(async move {
                 let Ok(server) = TcpStream::connect(&upstream).await else {
                     return;
@@ -1401,6 +1423,10 @@ async fn start_relay() -> Relay {
                             let Ok(Some(line)) = line else { return };
                             let mode = if line.contains("blockchain.transaction.broadcast") {
                                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                if let Ok(request) = serde_json::from_str::<Value>(&line) {
+                                    *last.lock().unwrap() =
+                                        request["params"][0].as_str().map(str::to_string);
+                                }
                                 let mut cut = cut.lock().unwrap();
                                 let mode = *cut;
                                 if mode == Cut::AfterTheServerThenAnotherBackend {
@@ -1439,6 +1465,11 @@ async fn start_relay() -> Relay {
                         }
                         line = from_server.next_line() => {
                             let Ok(Some(line)) = line else { return };
+                            let hidden = hide.lock().unwrap().clone();
+                            let line = match hidden {
+                                Some(txid) if line.contains(&txid) => without_tx(&line, &txid),
+                                _ => line,
+                            };
                             if client_write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
                                 return;
                             }
@@ -1452,6 +1483,8 @@ async fn start_relay() -> Relay {
         url,
         cut,
         broadcasts,
+        last_broadcast,
+        hidden,
     }
 }
 
@@ -1517,9 +1550,17 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     wallet.clone().sync().await.unwrap();
     assert_eq!(pending_rows(&wallet).await.len(), 1);
     assert_eq!(wallet.clone().balance().await.unwrap(), counted);
-    // Past the wait it is dropped, on the server's word that it has no such transaction.
-    // Its entry stays for a retry.
+    // Past the wait one sync that misses it still drops nothing: the server may have been
+    // restarted a moment ago.
     wallet.set_eviction_grace_for_test(0);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        pending_rows(&wallet).await[0].state,
+        OnchainBroadcastState::Unknown
+    );
+    assert_eq!(wallet.clone().balance().await.unwrap(), counted);
+    // The second in a row drops it, on the server's word that it has no such
+    // transaction. Its entry stays for a retry.
     wallet.clone().sync().await.unwrap();
     let rows = pending_rows(&wallet).await;
     assert_eq!(rows.len(), 1);
@@ -2067,5 +2108,430 @@ async fn regtest_a_child_lifts_its_parent_below_a_well_paid_grandparent() {
     );
     mine(1).await;
     sync_until_rows(&wallet, "the three to confirm", |rows| rows.is_empty()).await;
+    wallet.stop().await.unwrap();
+}
+
+// ── Review round 3: one payment, paid once ──────────────────────────────
+
+async fn raw_tx(txid: &str) -> String {
+    rpc("getrawtransaction", json!([txid]))
+        .await
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+/// Hands a raw transaction to the node as another node would relay it. `None` when the
+/// node took it, else its refusal.
+async fn relay_to_node(hex: &str) -> Option<String> {
+    let response = rpc_try("sendrawtransaction", json!([hex])).await;
+    (!response["error"].is_null()).then(|| response["error"]["message"].to_string())
+}
+
+async fn spends_a_coin_of(txid: &str, coins: &[(String, u32)]) -> bool {
+    inputs_of(txid)
+        .await
+        .iter()
+        .any(|input| coins.contains(input))
+}
+
+async fn syncs(wallet: &Arc<OnchainWallet>, count: usize) {
+    for _ in 0..count {
+        wallet.clone().sync().await.unwrap();
+    }
+}
+
+fn unknown_txid(result: &OnchainSendResult) -> String {
+    match result {
+        OnchainSendResult::Unknown { txid, .. } => txid.clone(),
+        other => panic!("not unknown: {other:?}"),
+    }
+}
+
+/// A-H1 of review round 3. A payment the server never got is dropped; its follow-up is
+/// lost on the way too. Until the follow-up is settled no other send to the address goes
+/// out, and the one that then does shares a coin with both, so a node that kept either
+/// cannot confirm it beside the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_dropped_payment() {
+    let relay = start_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        relay.url.clone(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000), (NativeSegwit, 150_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let recipient = node_address().await;
+
+    // The payment never reaches the server. Two syncs that miss it drop it.
+    *relay.cut.lock().unwrap() = Cut::BeforeTheServer;
+    let lost = unknown_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 40_000, rate(3), None)
+            .await
+            .unwrap(),
+    );
+    let lost_hex = relay.last_broadcast.lock().unwrap().clone().unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        pending_rows(&wallet).await[0].state,
+        OnchainBroadcastState::Unknown,
+        "one sync drops nothing"
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        pending_rows(&wallet).await[0].state,
+        OnchainBroadcastState::Dropped
+    );
+
+    // The follow-up is lost as well: its outcome is not known.
+    let follow_up = unknown_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 30_000, rate(3), None)
+            .await
+            .unwrap(),
+    );
+    let follow_up_hex = relay.last_broadcast.lock().unwrap().clone().unwrap();
+    *relay.cut.lock().unwrap() = Cut::Never;
+    let broadcasts = relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient.clone(), 20_000, rate(3), None)
+            .await,
+        Err(OnchainWalletError::UnsettledBroadcastPaysAddress {
+            txid: follow_up.clone()
+        })
+    );
+    assert_eq!(
+        relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst),
+        broadcasts
+    );
+
+    // Settled as dropped, it no longer blocks: the next send takes a coin of both.
+    syncs(&wallet, 2).await;
+    let third = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 20_000, rate(3), None)
+            .await
+            .unwrap(),
+    );
+    assert!(mempool_entry(&third).await.is_some());
+    assert_eq!(pending_rows(&wallet).await.len(), 1);
+
+    // Nodes that kept the first two hand them to this one. Neither gets in beside the
+    // third: they spend its coin and pay less.
+    for hex in [&lost_hex, &follow_up_hex] {
+        let refusal = relay_to_node(hex).await;
+        assert!(refusal.is_some(), "a rival of the payment was taken");
+    }
+    assert!(mempool_entry(&lost).await.is_none() && mempool_entry(&follow_up).await.is_none());
+    mine(1).await;
+    sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
+    // The recipient was paid once.
+    assert_eq!(received_at(&recipient).await, 20_000);
+    wallet.stop().await.unwrap();
+}
+
+/// A-M1 of review round 3. Sending a dropped fee bump again would replace the original,
+/// and with it a payment made from the original's change.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_dropped_fee_bump_is_not_sent_again_over_a_later_payment() {
+    let relay = start_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        relay.url.clone(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let recipient = node_address().await;
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    // The bump never reaches the server.
+    *relay.cut.lock().unwrap() = Cut::BeforeTheServer;
+    let bump = unknown_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(10))
+            .await
+            .unwrap(),
+    );
+    *relay.cut.lock().unwrap() = Cut::Never;
+    sync_until_rows(&wallet, "the bump to be dropped", |rows| {
+        rows.iter()
+            .any(|row| row.txid == bump && row.state == OnchainBroadcastState::Dropped)
+            && rows
+                .iter()
+                .any(|row| row.txid == original && row.state == OnchainBroadcastState::Accepted)
+    })
+    .await;
+
+    // The only coin left is the original's change: a payment to someone else spends it.
+    let other = node_address().await;
+    let payment = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(other.clone(), 20_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    assert!(spends_a_coin_of(&payment, &[(original.clone(), 0), (original.clone(), 1)]).await);
+
+    let broadcasts = relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        wallet.clone().rebroadcast_transaction(bump.clone()).await,
+        Err(OnchainWalletError::TransactionHasDescendant {
+            descendant_txid: payment.clone()
+        })
+    );
+    assert_eq!(
+        relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst),
+        broadcasts
+    );
+    assert!(mempool_entry(&original).await.is_some() && mempool_entry(&payment).await.is_some());
+    mine(1).await;
+    sync_until_rows(&wallet, "both to confirm", |rows| rows.is_empty()).await;
+    assert_eq!(received_at(&recipient).await, 40_000);
+    assert_eq!(received_at(&other).await, 20_000);
+    wallet.stop().await.unwrap();
+}
+
+/// B-L4 of review round 3. The server lost a payment that the node still holds. A new send
+/// to the address has to spend its coin, and the node takes it only as a replacement, so
+/// it must pay as one whatever rate was asked for.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_send_forced_onto_a_dropped_payments_coin_replaces_it_at_the_node() {
+    let relay = start_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        relay.url.clone(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000), (NativeSegwit, 150_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let recipient = node_address().await;
+    let held = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 40_000, rate(20), None)
+            .await
+            .unwrap(),
+    );
+    let held_fee = sats(&mempool_entry(&held).await.unwrap()["fees"]["base"]);
+    let held_coins = inputs_of(&held).await;
+
+    // The server stops listing it, as one with a full mempool does. The node keeps it.
+    *relay.hidden.lock().unwrap() = Some(held.clone());
+    sync_until_rows(&wallet, "the payment to be dropped", |rows| {
+        rows.len() == 1 && rows[0].state == OnchainBroadcastState::Dropped
+    })
+    .await;
+    assert!(mempool_entry(&held).await.is_some());
+
+    // A new payment at 1 sat/vB: on its own it would be refused as a replacement that
+    // pays too little.
+    let quote = wallet
+        .clone()
+        .calculate_total_fee(recipient.clone(), 25_000, rate(1), None)
+        .await
+        .unwrap();
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient.clone(), 25_000, rate(1), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.mining_fee_sats(), quote);
+    assert!(quote > held_fee, "{quote} does not beat {held_fee}");
+    let forced = sent_txid(&prepared.broadcast().await.unwrap());
+    assert!(spends_a_coin_of(&forced, &held_coins).await);
+    // The node took it in place of the old one.
+    assert!(mempool_entry(&forced).await.is_some());
+    assert!(mempool_entry(&held).await.is_none());
+    assert_eq!(
+        sats(&mempool_entry(&forced).await.unwrap()["fees"]["base"]),
+        quote
+    );
+    *relay.hidden.lock().unwrap() = None;
+    mine(1).await;
+    sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
+    assert_eq!(received_at(&recipient).await, 25_000);
+    wallet.stop().await.unwrap();
+}
+
+/// B-H1 of review round 3. The node is restarted and comes back with an empty mempool,
+/// which takes a fee bump with it. The transaction the bump replaced must not come back
+/// as if it were the payment, and a second payment to the address must not be able to
+/// confirm beside the bump, which other nodes still have.
+///
+/// The test restarts the node itself, with the command in
+/// `ONCHAIN_WALLET_RESTART_BITCOIND` (`docker restart bitcoin`), and needs a node that
+/// does not keep its mempool over a restart (`persistmempool=0`). See the README.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind with persistmempool=0 and ONCHAIN_WALLET_RESTART_BITCOIND"]
+async fn regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address() {
+    let restart = std::env::var("ONCHAIN_WALLET_RESTART_BITCOIND")
+        .expect("set ONCHAIN_WALLET_RESTART_BITCOIND to the command that restarts bitcoind");
+    assert_eq!(
+        rpc("getmempoolinfo", json!([])).await["loaded"],
+        json!(true)
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000), (NativeSegwit, 150_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let funded = wallet.clone().balance().await.unwrap();
+    // The recipient is not the node's own wallet, which would put a payment to itself
+    // back into the mempool when it starts.
+    let recipient_dir = tempfile::tempdir().unwrap();
+    let recipient_wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        recipient_dir.path(),
+    )
+    .await;
+    let recipient = recipient_wallet.clone().new_address().await.unwrap();
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 30_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let coins = inputs_of(&original).await;
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(8))
+            .await
+            .unwrap(),
+    );
+    sync_until_rows(&wallet, "the bump to be listed", |rows| {
+        rows.len() == 1 && rows[0].txid == bump && rows[0].state == OnchainBroadcastState::Accepted
+    })
+    .await;
+    let bump_hex = raw_tx(&bump).await;
+
+    // The restart. Other nodes keep the bump.
+    let status = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&restart)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .await
+        .expect("the restart command did not run");
+    assert!(status.success());
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let up = reqwest::Client::new()
+            .post(
+                std::env::var("ONCHAIN_WALLET_BITCOIND_RPC")
+                    .unwrap_or_else(|_| "http://127.0.0.1:43782".into()),
+            )
+            .basic_auth("polaruser", Some("polarpass"))
+            .json(&json!({ "jsonrpc": "1.0", "id": "t", "method": "getmempoolinfo", "params": [] }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        if let Ok(response) = up {
+            if let Ok(body) = response.json::<Value>().await {
+                if body["result"]["loaded"] == json!(true) {
+                    break;
+                }
+            }
+        }
+        assert!(started.elapsed() < WAIT, "bitcoind did not come back");
+    }
+    assert!(
+        mempool_entry(&bump).await.is_none(),
+        "the node kept its mempool: start it with persistmempool=0"
+    );
+
+    // The wallet finds the bump gone, by two syncs that miss it. electrs may need a
+    // moment to reach the node again.
+    let started = Instant::now();
+    loop {
+        if wallet.clone().sync().await.is_ok() {
+            let rows = pending_rows(&wallet).await;
+            if rows.len() == 1 && rows[0].state == OnchainBroadcastState::Dropped {
+                assert_eq!(rows[0].txid, bump);
+                break;
+            }
+        }
+        assert!(started.elapsed() < WAIT, "the bump was not dropped");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // Neither the bump nor what it replaced counts: the coins are back, and the
+    // original's change is not there to spend.
+    let listed: Vec<String> = wallet
+        .clone()
+        .list_transactions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.txid)
+        .collect();
+    assert!(!listed.contains(&bump) && !listed.contains(&original));
+    assert_eq!(wallet.clone().balance().await.unwrap(), funded);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(wallet.clone().balance().await.unwrap(), funded);
+
+    // A second payment to the address spends the coin of the lost one.
+    let second = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 20_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    assert!(spends_a_coin_of(&second, &coins).await);
+    // A node that kept the bump relays it. Only one of the two can be in the mempool.
+    let refusal = relay_to_node(&bump_hex).await;
+    let both = mempool_entry(&bump).await.is_some() && mempool_entry(&second).await.is_some();
+    assert!(
+        !both,
+        "the bump and the second payment are both in the mempool: {refusal:?}"
+    );
+    mine(1).await;
+    sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
+    let paid = sync_until(&recipient_wallet, "the payment to arrive", |balance| {
+        balance.confirmed_sats > 0
+    })
+    .await
+    .total_sats;
+    assert!(
+        paid == 20_000 || paid == 30_000,
+        "paid {paid} for one payment"
+    );
+    recipient_wallet.stop().await.unwrap();
     wallet.stop().await.unwrap();
 }
