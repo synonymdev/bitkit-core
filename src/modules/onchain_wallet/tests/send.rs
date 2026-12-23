@@ -3076,7 +3076,7 @@ mod properties {
                     // and the fee of spending the ones worth spending.
                     let input_fee = sat_per_vb * 68;
                     let worth: u64 = match &chosen {
-                        Some(_) => available.saturating_sub(input_fee),
+                        Some(chosen) => available.saturating_sub(input_fee * chosen.len() as u64),
                         None => coins
                             .iter()
                             .filter(|coin| **coin > input_fee)
