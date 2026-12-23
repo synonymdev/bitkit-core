@@ -251,6 +251,8 @@ pub struct OnchainWallet {
     prepared_ttl_secs: AtomicU64,
     /// Seconds after a broadcast in which a sync does not drop the transaction.
     eviction_grace_secs: AtomicU64,
+    /// How many syncs in a row must miss a tracked transaction before it is dropped.
+    misses_before_drop: AtomicU32,
     unknown_dismiss_age_secs: AtomicU64,
     /// Prepared sends whose objects were freed, until a call forgets them.
     freed_sends: Mutex<Vec<u64>>,
@@ -609,6 +611,7 @@ impl OnchainWallet {
             full_scan_script_limit: AtomicU32::new(MAX_FULL_SCAN_SCRIPTS),
             prepared_ttl_secs: AtomicU64::new(send::DEFAULT_PREPARED_TTL_SECS),
             eviction_grace_secs: AtomicU64::new(send::DEFAULT_EVICTION_GRACE_SECS),
+            misses_before_drop: AtomicU32::new(send::DEFAULT_MISSES_BEFORE_DROP),
             unknown_dismiss_age_secs: AtomicU64::new(send::DEFAULT_UNKNOWN_DISMISS_AGE_SECS),
             freed_sends: Mutex::new(Vec::new()),
             lookup_turn: AtomicU64::new(0),
@@ -1093,11 +1096,16 @@ impl OnchainWallet {
     fn stop_blocking(&self) {
         // A running sync sees this at its next request and ends.
         self.signals.stopped.store(true, Ordering::Release);
+        // A panic under the lock may have left the wallets half changed. What they have
+        // staged is then not written: the store keeps what the last whole write left.
+        let whole = !self.state.is_poisoned();
         // Recovering a poisoned lock is safe here: the state is only dropped.
         let state = lock_or_recover(&self.state, "onchain wallet state").take();
         if let Some(mut state) = state {
-            // Last chance for a change that an earlier failed write left staged.
-            if let Err(error) = Self::commit(&mut state, Vec::new(), Vec::new()) {
+            if !whole {
+                log::warn!("onchain wallet: stopping after a panic, staged changes not written");
+            } else if let Err(error) = Self::commit(&mut state, Vec::new(), Vec::new()) {
+                // Last chance for a change that an earlier failed write left staged.
                 log::warn!("onchain wallet: stopping with an unwritten change: {error}");
             }
         }
@@ -1239,6 +1247,54 @@ impl OnchainWallet {
                 _ => (txid, at),
             })
             .collect();
+    }
+
+    /// The unconfirmed transactions in a sync's answers that the wallet handed a rival of
+    /// to a server after the sync took its requests: a fee bump of one, or another send
+    /// on a coin of one. The server's word that it has such a transaction is older than
+    /// the send, and taking it would put the replaced transaction back in front of its
+    /// replacement until the next sync. The next sync asks again.
+    fn outdated_by_sends(
+        state: &WalletState,
+        planned: &HashMap<Txid, send::Tracked>,
+        fetched: &[(OnchainWalletAccount, u64, Update, OnchainSyncKind)],
+    ) -> HashSet<Txid> {
+        let spent_since = state.sends.spent_since(planned);
+        let mut outdated = HashSet::new();
+        if spent_since.is_empty() {
+            return outdated;
+        }
+        let seen: HashSet<Txid> = fetched
+            .iter()
+            .flat_map(|(_, _, update, _)| update.tx_update.seen_ats.iter())
+            .map(|(txid, _)| *txid)
+            .collect();
+        for txid in seen {
+            let listed = fetched
+                .iter()
+                .flat_map(|(_, _, update, _)| update.tx_update.txs.iter())
+                .find(|tx| tx.compute_txid() == txid)
+                .cloned();
+            let known = || {
+                state
+                    .aggregate
+                    .wallets()
+                    .values()
+                    .find_map(|wallet| wallet.tx_graph().get_tx(txid))
+            };
+            let Some(tx) = listed.or_else(known) else {
+                continue;
+            };
+            let rival = tx
+                .input
+                .iter()
+                .filter_map(|input| spent_since.get(&input.previous_output))
+                .any(|senders| senders.iter().any(|sender| *sender != txid));
+            if rival {
+                outdated.insert(txid);
+            }
+        }
+        outdated
     }
 
     /// Applies one account's update to its wallet and queues its sync time for the write
@@ -1413,6 +1469,10 @@ impl OnchainWallet {
                 .map(|(txid, _)| *txid)
                 .collect();
             let lost = self.lost_by_server(state, &tracked, &listed, &gone);
+            let lost = self.lost_twice(state, lost);
+            // What the server said of a transaction before this wallet replaced it, or
+            // sent another in its place, is out of date.
+            let outdated = Self::outdated_by_sends(state, &tracked, &fetched);
             let at = now_secs();
             for (account, instance, mut update, kind) in fetched {
                 // An account unloaded, or unloaded and loaded again, since the plan.
@@ -1424,6 +1484,10 @@ impl OnchainWallet {
                     .tx_update
                     .evicted_ats
                     .retain(|(txid, _)| Self::may_evict(state, *txid, &lost));
+                update
+                    .tx_update
+                    .seen_ats
+                    .retain(|(txid, _)| !outdated.contains(txid));
                 Self::order_times(&state.aggregate, &mut update);
                 observed.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
                 observed.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
