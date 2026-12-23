@@ -110,10 +110,12 @@ where
 			.as_ref()
 			.and_then(|tx| tx.output.get(outpoint.vout as usize).cloned())
 	});
-	wallets.values().any(|wallet| {
-		wallet.get_utxo(outpoint).is_some()
-			|| prevout.as_ref().is_some_and(|txout| wallet.is_mine(txout.script_pubkey.clone()))
-	})
+	// The script says whose the output is without reading the chain. A wallet asked for one
+	// of its unspent outputs walks all its transactions, so that question is kept for an
+	// input whose script did not answer.
+	prevout.as_ref().is_some_and(|txout| {
+		wallets.values().any(|wallet| wallet.is_mine(txout.script_pubkey.clone()))
+	}) || wallets.values().any(|wallet| wallet.get_utxo(outpoint).is_some())
 }
 
 fn is_finalized(input: &psbt::Input) -> bool {
