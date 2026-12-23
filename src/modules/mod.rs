@@ -5,6 +5,7 @@ pub mod jade;
 pub mod legacy_paykit;
 pub mod lnurl;
 pub mod onchain;
+pub mod onchain_wallet;
 pub mod paykit_route;
 pub mod pubky;
 pub mod pubky_swaps;
