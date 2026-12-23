@@ -11,11 +11,13 @@ mod wallet;
 pub use errors::OnchainWalletError;
 pub use types::{
     OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType, OnchainAddressTypeBalance,
-    OnchainKeychainKind, OnchainSyncKind, OnchainSyncResult, OnchainWalletAccount,
-    OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletStatus,
-    OnchainWalletTransaction, OnchainWalletUtxo,
+    OnchainBroadcastKind, OnchainBroadcastRejection, OnchainBroadcastState,
+    OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate, OnchainKeychainKind,
+    OnchainOutPoint, OnchainPendingBroadcast, OnchainSendResult, OnchainSyncKind,
+    OnchainSyncResult, OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance,
+    OnchainWalletConfig, OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo,
 };
-pub use wallet::{onchain_wallet_delete_store, OnchainWallet};
+pub use wallet::{onchain_wallet_delete_store, OnchainWallet, PreparedOnchainSend};
 
 #[cfg(test)]
 mod tests;
