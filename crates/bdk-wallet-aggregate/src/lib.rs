@@ -1064,6 +1064,26 @@ where
 		})
 	}
 
+	/// Run coin selection across all wallets for a payment to `recipient_script`, whose exact
+	/// output weight is charged. A selection this returns funds a transaction with that one
+	/// recipient at `fee_rate`, with or without change.
+	pub fn select_utxos_for_payment(
+		&self, target_amount: u64, available_utxos: Vec<LocalOutput>, fee_rate: FeeRate,
+		algorithm: CoinSelectionAlgorithm, drain_script: &Script, recipient_script: &Script,
+	) -> Result<Vec<OutPoint>, Error> {
+		utxo::select_utxos_with_algorithm(utxo::SelectionRequest {
+			target_amount,
+			available_utxos,
+			fee_rate,
+			algorithm,
+			drain_script,
+			excluded_outpoints: &[],
+			wallets: &self.wallets,
+			recipient_script: Some(recipient_script),
+			include_payment_overhead: true,
+		})
+	}
+
 	// ─── Fee Calculation ─────────────────────────────────────────────────
 
 	/// Calculate the fee of a transaction by looking up input values across
@@ -2187,6 +2207,158 @@ mod tests {
 		utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
 		builder.manually_selected_only();
 		builder.finish().expect("builder must accept the changeless low-fee selection");
+	}
+
+	/// A wallet of a few large coins and many coins that cost more to spend than they hold.
+	fn wallet_with_uneconomical_coins() -> AggregateWallet<u8, NoopPersister> {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		for index in 0..4u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(9_000), index + 1);
+		}
+		for index in 0..14u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(2_000), index + 0x40);
+		}
+		AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![])
+	}
+
+	/// At 40 sat/vB a P2WPKH input costs 2,720 sats, so the 2,000 sat coins only lower what a
+	/// selection pays. The large coins fund the payment alone; a random draw over every coin
+	/// used to fail here depending on the order it drew them in.
+	#[test]
+	fn selection_leaves_out_coins_that_cost_more_than_they_hold() {
+		let fee_rate = FeeRate::from_sat_per_vb(40).unwrap();
+		let target_amount = 15_000u64;
+		for algorithm in [
+			CoinSelectionAlgorithm::BranchAndBound,
+			CoinSelectionAlgorithm::LargestFirst,
+			CoinSelectionAlgorithm::OldestFirst,
+			CoinSelectionAlgorithm::SingleRandomDraw,
+		] {
+			// The random algorithms draw another order each run.
+			for _ in 0..40 {
+				let mut aggregate = wallet_with_uneconomical_coins();
+				let drain_script = aggregate
+					.primary_wallet()
+					.peek_address(KeychainKind::Internal, 0)
+					.address
+					.script_pubkey();
+				let recipient = recipient_script();
+				let unspent = aggregate.list_unspent();
+				let selected = aggregate
+					.select_utxos_for_payment(
+						target_amount,
+						unspent.clone(),
+						fee_rate,
+						algorithm,
+						&drain_script,
+						&recipient,
+					)
+					.unwrap_or_else(|e| panic!("{algorithm:?} selection failed: {e:?}"));
+				assert!(!selected.is_empty());
+				for utxo in unspent.iter().filter(|u| selected.contains(&u.outpoint)) {
+					assert_eq!(utxo.txout.value.to_sat(), 9_000, "{algorithm:?}");
+				}
+
+				let infos = aggregate.prepare_outpoints_for_psbt(&selected).unwrap();
+				let mut builder = aggregate.primary_wallet_mut().build_tx();
+				builder.add_recipient(recipient, Amount::from_sat(target_amount)).fee_rate(fee_rate);
+				utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
+				builder.manually_selected_only();
+				builder.finish().unwrap_or_else(|e| panic!("{algorithm:?} build failed: {e}"));
+			}
+		}
+	}
+
+	#[test]
+	fn selection_over_only_uneconomical_coins_reports_insufficient_funds() {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		for index in 0..10u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(2_000), index + 1);
+		}
+		let aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+		let drain_script = aggregate
+			.primary_wallet()
+			.peek_address(KeychainKind::Internal, 0)
+			.address
+			.script_pubkey();
+		for algorithm in [
+			CoinSelectionAlgorithm::BranchAndBound,
+			CoinSelectionAlgorithm::LargestFirst,
+			CoinSelectionAlgorithm::OldestFirst,
+			CoinSelectionAlgorithm::SingleRandomDraw,
+		] {
+			assert_eq!(
+				aggregate.select_utxos_for_payment(
+					1_000,
+					aggregate.list_unspent(),
+					FeeRate::from_sat_per_vb(40).unwrap(),
+					algorithm,
+					&drain_script,
+					&recipient_script(),
+				),
+				Err(Error::InsufficientFunds),
+				"{algorithm:?}"
+			);
+		}
+	}
+
+	/// The wallet of synonymdev/bitkit-android#843: every algorithm funds the payment, at
+	/// every fee rate the coins can carry it at, and the builder accepts what was selected.
+	#[test]
+	fn fragmented_wallet_funds_a_payment_with_every_algorithm_and_fee_rate() {
+		let utxo_amounts = [
+			2_000u64, 3_500, 4_200, 5_000, 6_100, 7_800, 2_500, 3_000, 8_900, 4_500, 2_100, 5_500,
+			3_200, 6_700, 9_100, 4_800, 2_700, 7_300,
+		];
+		let target_amount = 35_000u64;
+		for sat_per_vb in [1u64, 2, 3, 5, 8, 10, 15, 20] {
+			let fee_rate = FeeRate::from_sat_per_vb(sat_per_vb).unwrap();
+			for algorithm in [
+				CoinSelectionAlgorithm::BranchAndBound,
+				CoinSelectionAlgorithm::LargestFirst,
+				CoinSelectionAlgorithm::OldestFirst,
+				CoinSelectionAlgorithm::SingleRandomDraw,
+			] {
+				for _ in 0..10 {
+					let mut persister = NoopPersister;
+					let mut wallet = create_empty_wallet(&mut persister);
+					for (index, amount) in utxo_amounts.iter().enumerate() {
+						fund_wallet(&mut wallet, Amount::from_sat(*amount), index as u8 + 1);
+					}
+					let mut aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+					let drain_script = aggregate
+						.primary_wallet()
+						.peek_address(KeychainKind::Internal, 0)
+						.address
+						.script_pubkey();
+					let recipient = recipient_script();
+					let selected = aggregate
+						.select_utxos_for_payment(
+							target_amount,
+							aggregate.list_unspent(),
+							fee_rate,
+							algorithm,
+							&drain_script,
+							&recipient,
+						)
+						.unwrap_or_else(|e| {
+							panic!("{algorithm:?} at {sat_per_vb} sat/vB failed: {e:?}")
+						});
+					let infos = aggregate.prepare_outpoints_for_psbt(&selected).unwrap();
+					let mut builder = aggregate.primary_wallet_mut().build_tx();
+					builder
+						.add_recipient(recipient, Amount::from_sat(target_amount))
+						.fee_rate(fee_rate);
+					utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
+					builder.manually_selected_only();
+					builder.finish().unwrap_or_else(|e| {
+						panic!("{algorithm:?} at {sat_per_vb} sat/vB did not build: {e}")
+					});
+				}
+			}
+		}
 	}
 
 	#[test]
