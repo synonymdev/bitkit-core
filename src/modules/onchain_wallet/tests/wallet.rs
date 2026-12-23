@@ -1227,3 +1227,91 @@ async fn a_panic_during_a_change_is_an_error_and_the_wallet_reopens() {
     let wallet = open(dir.path(), &chain);
     assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 1);
 }
+
+#[tokio::test]
+async fn a_long_history_is_listed_in_time_linear_in_its_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    chain.send_prevouts.store(true, Ordering::SeqCst);
+    let mut config = config(NativeSegwit);
+    config.address_types_to_monitor = vec![Taproot, Legacy, NestedSegwit];
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+    let mut addresses = Vec::new();
+    for _ in 0..20 {
+        addresses.push(wallet.clone().new_address().await.unwrap());
+    }
+    const COUNT: usize = 2_000;
+    let mut height = chain.mine();
+    for i in 0..COUNT {
+        let txid = chain.receive(&addresses[i % addresses.len()], 10_000);
+        if i % 100 == 0 {
+            height = chain.mine();
+        }
+        if i < COUNT - 3 {
+            chain.confirm_at(txid, height);
+        }
+    }
+
+    wallet.clone().sync().await.unwrap();
+    let started = std::time::Instant::now();
+    let total = balance(&wallet).await.total_sats;
+    let balance_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let utxos = wallet.clone().list_utxos().await.unwrap();
+    let utxos_time = started.elapsed();
+    let started = std::time::Instant::now();
+    let transactions = wallet.clone().list_transactions().await.unwrap();
+    let list_time = started.elapsed();
+    let started = std::time::Instant::now();
+    wallet.clone().sync().await.unwrap();
+    let second_sync_time = started.elapsed();
+    assert_eq!(total, COUNT as u64 * 10_000);
+    assert_eq!(utxos.len(), COUNT);
+    assert_eq!(transactions.len(), COUNT);
+    assert_eq!(transactions.iter().filter(|tx| !tx.is_confirmed).count(), 3);
+    for transaction in &transactions {
+        assert_eq!(transaction.amount_sats, 10_000);
+        assert_eq!(transaction.fee_sats, Some(PREVOUT_SATS - 10_000));
+    }
+    // Quadratic work took 30 s here in a debug build. A slow machine gets room.
+    assert!(list_time < Duration::from_secs(5), "{list_time:?}");
+    assert!(balance_time < Duration::from_secs(5), "{balance_time:?}");
+    assert!(utxos_time < Duration::from_secs(5), "{utxos_time:?}");
+    assert!(
+        second_sync_time < Duration::from_secs(10),
+        "{second_sync_time:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_payment_between_two_accounts_has_the_whole_wallets_amount_and_fee() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut config = config(NativeSegwit);
+    config.address_types_to_monitor = vec![Taproot];
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+    let segwit = wallet.clone().new_address().await.unwrap();
+    let taproot = wallet.clone().new_address_for_type(Taproot).await.unwrap();
+    let funding = chain.receive_confirmed(&segwit, 100_000);
+    // Spends the segwit output: 60,000 to taproot, 30,000 to someone else, 10,000 fee.
+    let outsider = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    let spend = chain.spend(
+        bitcoin::OutPoint::new(funding, 0),
+        &[(&taproot, 60_000), (outsider, 30_000)],
+    );
+    chain.confirm(spend);
+    wallet.clone().sync().await.unwrap();
+    // The taproot account learns the spent output on the next sync at the latest.
+    wallet.clone().sync().await.unwrap();
+
+    let transactions = wallet.clone().list_transactions().await.unwrap();
+    assert_eq!(transactions.len(), 2);
+    let spend_entry = transactions
+        .iter()
+        .find(|tx| tx.txid == spend.to_string())
+        .unwrap();
+    assert_eq!(spend_entry.amount_sats, 60_000 - 100_000);
+    assert_eq!(spend_entry.fee_sats, Some(10_000));
+    assert!(spend_entry.is_confirmed);
+    assert_eq!(balance(&wallet).await.total_sats, 60_000);
+}

@@ -1,8 +1,8 @@
 //! A stand-in for an Electrum server, and helpers to open wallets on it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender};
 use std::sync::{Arc, Mutex};
 
@@ -38,7 +38,7 @@ pub(super) enum Call {
 /// A chain the tests write, served through [`ChainSource`].
 pub(super) struct FakeChain {
     blocks: Mutex<Vec<BlockHash>>,
-    txs: Mutex<Vec<(Arc<Transaction>, Option<u32>)>>,
+    txs: Mutex<Txs>,
     pub calls: Mutex<Vec<Call>>,
     pub connects: AtomicUsize,
     /// One entry per coming scan call: `Some` fails that call.
@@ -47,19 +47,44 @@ pub(super) struct FakeChain {
     /// Set to make the next scan call report it started, then wait to be released.
     pub pause: Mutex<Option<(SyncSender<()>, Receiver<()>)>>,
     next_tx: AtomicUsize,
+    /// Makes a full scan report a payment at every script it is asked about, with a short
+    /// wait per script, like a server that never lets a scan reach its stop gap.
+    pub every_script_used: AtomicBool,
+    /// Scripts full scans asked about.
+    pub scripts_asked: AtomicUsize,
+    /// Sends the outputs a transaction spends along with it, as bdk_electrum does, so fees
+    /// are known. Each is worth `PREVOUT_SATS`.
+    pub send_prevouts: AtomicBool,
+}
+
+pub(super) const PREVOUT_SATS: u64 = 1_000_000;
+
+/// The chain's transactions with the height that confirmed each, found by txid and by the
+/// scripts they pay.
+#[derive(Default)]
+struct Txs {
+    list: Vec<(Arc<Transaction>, Txid, Option<u32>)>,
+    by_txid: HashMap<Txid, usize>,
+    by_script: HashMap<ScriptBuf, Vec<usize>>,
+    /// The transaction that spends an output, as a server lists it in the history of the
+    /// spent output's script.
+    spends: HashMap<OutPoint, usize>,
 }
 
 impl FakeChain {
     pub(super) fn new() -> Arc<Self> {
         Arc::new(Self {
             blocks: Mutex::new(vec![genesis_block(Network::Regtest).block_hash()]),
-            txs: Mutex::new(Vec::new()),
+            txs: Mutex::new(Txs::default()),
             calls: Mutex::new(Vec::new()),
             connects: AtomicUsize::new(0),
             failures: Mutex::new(Vec::new()),
             connect_failure: Mutex::new(None),
             pause: Mutex::new(None),
             next_tx: AtomicUsize::new(1),
+            every_script_used: AtomicBool::new(false),
+            scripts_asked: AtomicUsize::new(0),
+            send_prevouts: AtomicBool::new(false),
         })
     }
 
@@ -114,19 +139,64 @@ impl FakeChain {
                 .collect(),
         };
         let txid = tx.compute_txid();
-        self.txs.lock().unwrap().push((Arc::new(tx), None));
+        let mut txs = self.txs.lock().unwrap();
+        let position = txs.list.len();
+        txs.list.push((Arc::new(tx), txid, None));
+        txs.by_txid.insert(txid, position);
+        txs.by_script.entry(script).or_default().push(position);
+        txid
+    }
+
+    /// Spends `outpoint` to `outputs` (address, sats) in an unconfirmed transaction.
+    pub(super) fn spend(&self, outpoint: OutPoint, outputs: &[(&str, u64)]) -> Txid {
+        let outputs: Vec<TxOut> = outputs
+            .iter()
+            .map(|(address, sats)| TxOut {
+                value: Amount::from_sat(*sats),
+                script_pubkey: address
+                    .parse::<Address<_>>()
+                    .unwrap()
+                    .assume_checked()
+                    .script_pubkey(),
+            })
+            .collect();
+        let tx = Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn {
+                previous_output: outpoint,
+                ..Default::default()
+            }],
+            output: outputs.clone(),
+        };
+        let txid = tx.compute_txid();
+        let mut txs = self.txs.lock().unwrap();
+        let position = txs.list.len();
+        txs.list.push((Arc::new(tx), txid, None));
+        txs.by_txid.insert(txid, position);
+        for output in outputs {
+            txs.by_script
+                .entry(output.script_pubkey)
+                .or_default()
+                .push(position);
+        }
+        txs.spends.insert(outpoint, position);
         txid
     }
 
     /// Confirms `txid` in a new block.
     pub(super) fn confirm(&self, txid: Txid) -> u32 {
         let height = self.mine();
-        for (tx, confirmed) in self.txs.lock().unwrap().iter_mut() {
-            if tx.compute_txid() == txid {
-                *confirmed = Some(height);
-            }
-        }
+        self.confirm_at(txid, height);
         height
+    }
+
+    /// Confirms `txid` in the block at `height`, which must exist.
+    pub(super) fn confirm_at(&self, txid: Txid, height: u32) {
+        let mut txs = self.txs.lock().unwrap();
+        if let Some(position) = txs.by_txid.get(&txid).copied() {
+            txs.list[position].2 = Some(height);
+        }
     }
 
     pub(super) fn receive_confirmed(&self, address: &str, sats: u64) -> Txid {
@@ -171,18 +241,38 @@ impl FakeChain {
         update: &mut TxUpdate<ConfirmationBlockTime>,
     ) -> bool {
         let blocks = self.blocks.lock().unwrap();
-        let mut found = false;
-        for (tx, confirmed) in self.txs.lock().unwrap().iter() {
-            if !tx
-                .output
-                .iter()
-                .any(|output| &output.script_pubkey == script)
-            {
-                continue;
+        let txs = self.txs.lock().unwrap();
+        let mut positions = txs.by_script.get(script).cloned().unwrap_or_default();
+        // A script's history also has the transactions that spend its outputs.
+        for position in positions.clone() {
+            let (tx, txid, _) = &txs.list[position];
+            for vout in 0..tx.output.len() {
+                if tx.output[vout].script_pubkey != *script {
+                    continue;
+                }
+                let spent = OutPoint::new(*txid, vout as u32);
+                if let Some(spender) = txs.spends.get(&spent) {
+                    if !positions.contains(spender) {
+                        positions.push(*spender);
+                    }
+                }
             }
-            found = true;
-            let txid = tx.compute_txid();
+        }
+        for position in &positions {
+            let (tx, txid, confirmed) = &txs.list[*position];
+            let txid = *txid;
             update.txs.push(Arc::clone(tx));
+            if self.send_prevouts.load(Ordering::SeqCst) {
+                for input in &tx.input {
+                    update.txouts.insert(
+                        input.previous_output,
+                        TxOut {
+                            value: Amount::from_sat(PREVOUT_SATS),
+                            script_pubkey: ScriptBuf::new(),
+                        },
+                    );
+                }
+            }
             match confirmed {
                 Some(height) => {
                     update.anchors.insert((
@@ -201,7 +291,7 @@ impl FakeChain {
                 }
             }
         }
-        found
+        !positions.is_empty()
     }
 }
 
@@ -219,7 +309,12 @@ impl ChainSource for FakeChain {
         for keychain in request.keychains() {
             let mut unused = 0;
             for (index, script) in request.iter_spks(keychain) {
-                if self.add_txs_paying(&script, &mut response.tx_update) {
+                self.scripts_asked.fetch_add(1, Ordering::SeqCst);
+                let every = self.every_script_used.load(Ordering::SeqCst);
+                if every {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                if self.add_txs_paying(&script, &mut response.tx_update) || every {
                     last_active.insert(keychain, index);
                     unused = 0;
                 } else {

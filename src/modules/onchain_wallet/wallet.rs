@@ -246,6 +246,28 @@ fn validate_update(update: &Update) -> Result<(), OnchainWalletError> {
     Ok(())
 }
 
+/// The fee of `tx`, when every output it spends is known to some account: the server sends
+/// them with the wallet's transactions. `None` for a coinbase or an unknown input.
+fn transaction_fee(aggregate: &Aggregate, tx: &Transaction) -> Option<u64> {
+    if tx.is_coinbase() {
+        return None;
+    }
+    let mut inputs = 0u64;
+    for input in &tx.input {
+        let value = aggregate
+            .wallets()
+            .values()
+            .find_map(|wallet| wallet.tx_graph().get_txout(input.previous_output))?
+            .value;
+        inputs = inputs.checked_add(value.to_sat())?;
+    }
+    let mut outputs = 0u64;
+    for output in &tx.output {
+        outputs = outputs.checked_add(output.value.to_sat())?;
+    }
+    inputs.checked_sub(outputs)
+}
+
 fn validate_account_index(account_index: u32) -> Result<(), OnchainWalletError> {
     if account_index == 0 || account_index > MAX_ONCHAIN_WALLET_ACCOUNT_INDEX {
         return Err(OnchainWalletError::InvalidIndex);
@@ -724,8 +746,17 @@ impl OnchainWallet {
         self.read_state(|state| {
             // A transaction between two accounts is in both wallets; it is listed once, as
             // confirmed only when every wallet that has it agrees on the block.
-            let mut by_txid: HashMap<bitcoin::Txid, (Arc<Transaction>, OnchainWalletTransaction)> =
-                HashMap::new();
+            //
+            // Amounts come from each wallet's own script index, one lookup per input and
+            // output. Looking a transaction up by txid would walk the wallet's whole history
+            // again for every transaction.
+            struct Listed {
+                tx: Arc<Transaction>,
+                entry: OnchainWalletTransaction,
+                sent: u128,
+                received: u128,
+            }
+            let mut by_txid: HashMap<bitcoin::Txid, Listed> = HashMap::new();
             for wallet in state.aggregate.wallets().values() {
                 for wallet_tx in wallet.transactions() {
                     let txid = wallet_tx.tx_node.txid;
@@ -736,51 +767,72 @@ impl OnchainWallet {
                             last_seen,
                         } => (None, first_seen, last_seen),
                     };
-                    let entry = OnchainWalletTransaction {
-                        txid: txid.to_string(),
-                        amount_sats: 0,
-                        fee_sats: None,
-                        is_confirmed: confirmation.is_some(),
-                        confirmation_height: confirmation.map(|anchor| anchor.block_id.height),
-                        confirmation_block_hash: confirmation
-                            .map(|anchor| anchor.block_id.hash.to_string()),
-                        confirmation_time: confirmation.map(|anchor| anchor.confirmation_time),
-                        first_seen,
-                        last_seen,
-                    };
+                    // Each wallet counts only its own scripts, so the sums over the wallets
+                    // are the whole wallet's.
+                    let (sent, received) = wallet.sent_and_received(&wallet_tx.tx_node.tx);
+                    let (sent, received) =
+                        (u128::from(sent.to_sat()), u128::from(received.to_sat()));
                     match by_txid.get_mut(&txid) {
                         None => {
-                            by_txid.insert(txid, (Arc::clone(&wallet_tx.tx_node.tx), entry));
+                            let entry = OnchainWalletTransaction {
+                                txid: txid.to_string(),
+                                amount_sats: 0,
+                                fee_sats: None,
+                                is_confirmed: confirmation.is_some(),
+                                confirmation_height: confirmation
+                                    .map(|anchor| anchor.block_id.height),
+                                confirmation_block_hash: confirmation
+                                    .map(|anchor| anchor.block_id.hash.to_string()),
+                                confirmation_time: confirmation
+                                    .map(|anchor| anchor.confirmation_time),
+                                first_seen,
+                                last_seen,
+                            };
+                            by_txid.insert(
+                                txid,
+                                Listed {
+                                    tx: Arc::clone(&wallet_tx.tx_node.tx),
+                                    entry,
+                                    sent,
+                                    received,
+                                },
+                            );
                         }
-                        Some((_, known)) => {
-                            if known.confirmation_block_hash != entry.confirmation_block_hash {
+                        Some(listed) => {
+                            listed.sent = listed.sent.saturating_add(sent);
+                            listed.received = listed.received.saturating_add(received);
+                            let known = &mut listed.entry;
+                            let same_block = known.confirmation_block_hash
+                                == confirmation.map(|anchor| anchor.block_id.hash.to_string());
+                            if !same_block {
                                 known.is_confirmed = false;
                                 known.confirmation_height = None;
                                 known.confirmation_block_hash = None;
                                 known.confirmation_time = None;
                             }
-                            known.first_seen = match (known.first_seen, entry.first_seen) {
+                            known.first_seen = match (known.first_seen, first_seen) {
                                 (Some(a), Some(b)) => Some(a.min(b)),
                                 (a, b) => a.or(b),
                             };
-                            known.last_seen = known.last_seen.max(entry.last_seen);
+                            known.last_seen = known.last_seen.max(last_seen);
                         }
                     }
                 }
             }
             let mut transactions: Vec<OnchainWalletTransaction> = by_txid
-                .into_iter()
-                .map(|(txid, (tx, mut entry))| {
-                    if let Some((sent, received)) = state.aggregate.sent_and_received(txid) {
-                        let net = i128::from(received) - i128::from(sent);
-                        entry.amount_sats =
-                            i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX });
-                    }
-                    entry.fee_sats = state
-                        .aggregate
-                        .calculate_tx_fee(&tx)
-                        .ok()
-                        .map(|fee| fee.to_sat());
+                .into_values()
+                .map(|listed| {
+                    let Listed {
+                        tx,
+                        mut entry,
+                        sent,
+                        received,
+                    } = listed;
+                    let net = i128::try_from(received).unwrap_or(i128::MAX)
+                        - i128::try_from(sent).unwrap_or(i128::MAX);
+                    entry.amount_sats =
+                        i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX });
+                    entry.fee_sats = transaction_fee(&state.aggregate, &tx);
                     entry
                 })
                 .collect();
