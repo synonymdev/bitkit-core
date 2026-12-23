@@ -307,6 +307,9 @@ impl ChainSource for FakeChain {
         let mut response = FullScanResponse::default();
         let mut last_active = BTreeMap::new();
         for keychain in request.keychains() {
+            // As bdk_electrum: unused scripts count towards the stop gap only past the last
+            // revealed one.
+            let last_revealed = request.last_revealed(&keychain);
             let mut unused = 0;
             for (index, script) in request.iter_spks(keychain) {
                 self.scripts_asked.fetch_add(1, Ordering::SeqCst);
@@ -317,7 +320,7 @@ impl ChainSource for FakeChain {
                 if self.add_txs_paying(&script, &mut response.tx_update) || every {
                     last_active.insert(keychain, index);
                     unused = 0;
-                } else {
+                } else if last_revealed.map_or(true, |last| index > last) {
                     unused += 1;
                     if unused >= stop_gap {
                         break;
