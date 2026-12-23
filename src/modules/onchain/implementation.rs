@@ -15,7 +15,7 @@ use bdk::bitcoin::{
 };
 use bdk::blockchain::ElectrumBlockchain;
 use bdk::database::MemoryDatabase;
-use bdk::electrum_client::ElectrumApi;
+use bdk::electrum_client::{self, ConfigBuilder, ElectrumApi};
 use bdk::keys::bip39::Mnemonic as BdkMnemonic;
 use bdk::template::{Bip44, Bip49, Bip86, P2Wpkh};
 use bdk::wallet::signer::SignOptions;
@@ -1076,6 +1076,11 @@ pub(crate) fn decode_and_compute_txid(
 /// locally computed txid is returned, so retrying a broadcast after an ambiguous
 /// network failure completes cleanly. Genuine connectivity failures and unrelated
 /// broadcast rejections are preserved as typed errors.
+///
+/// The transaction is sent once per call. An error that starts with
+/// `Broadcast failed: Electrum server error:` answers that one attempt, so it can't
+/// hide an earlier one that got through. After any other `Broadcast failed:` error the
+/// transaction may be out.
 pub async fn broadcast_raw_tx(
     serialized_tx: String,
     electrum_url: &str,
@@ -1086,16 +1091,24 @@ pub async fn broadcast_raw_tx(
     run_blocking(
         "Broadcast",
         move || {
-            let client = bdk::electrum_client::Client::new(&electrum_url_owned).map_err(|e| {
-                BroadcastError::ElectrumError {
+            // No automatic resend: if the first reply is lost, a server that refuses the second
+            // attempt would make a transaction that is already out look refused.
+            let config = ConfigBuilder::new().retry(0).build();
+            let client = electrum_client::Client::from_config(&electrum_url_owned, config)
+                .map_err(|e| BroadcastError::ElectrumError {
                     error_details: format!("Failed to connect to Electrum: {}", e),
-                }
-            })?;
+                })?;
 
             match client.transaction_broadcast_raw(&tx_bytes) {
                 Ok(_) => Ok(()),
                 Err(e) => {
-                    let message = e.to_string();
+                    let message = match e {
+                        // The client drops the cause when it doesn't retry.
+                        electrum_client::Error::AllAttemptsErrored(errors) if errors.is_empty() => {
+                            "no answer from the Electrum server".to_string()
+                        }
+                        e => e.to_string(),
+                    };
                     if is_already_known_broadcast_error(&message) {
                         Ok(())
                     } else {
