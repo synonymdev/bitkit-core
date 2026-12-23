@@ -115,7 +115,8 @@ pub(super) async fn pending(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBr
 pub(super) fn stored_rows(wallet: &OnchainWallet) -> String {
     wallet.store_for_test().query_for_test(
         "SELECT COALESCE(group_concat(state || ':' || kind || ':' || attempts, ','), '')
-         FROM (SELECT * FROM broadcasts WHERE state <> 'retired' ORDER BY rowid)",
+         FROM (SELECT * FROM broadcasts WHERE state NOT IN ('retired', 'dismissed')
+               ORDER BY rowid)",
     )
 }
 
@@ -123,7 +124,7 @@ pub(super) fn stored_rows(wallet: &OnchainWallet) -> String {
 pub(super) fn retired_rows(wallet: &OnchainWallet) -> u64 {
     wallet
         .store_for_test()
-        .query_for_test("SELECT count(*) FROM broadcasts WHERE state = 'retired'")
+        .query_for_test("SELECT count(*) FROM broadcasts WHERE state IN ('retired', 'dismissed')")
         .parse()
         .unwrap()
 }
@@ -131,11 +132,11 @@ pub(super) fn retired_rows(wallet: &OnchainWallet) -> u64 {
 /// A confirmed broadcast keeps its row, unlisted, until its block is six deep.
 pub(super) async fn assert_row_ends(wallet: &Arc<OnchainWallet>, chain: &FakeChain) {
     assert!(pending(wallet).await.is_empty());
+    // What lost to it is kept as long, unlisted too.
     let rows = stored_rows(wallet);
-    assert!(
-        rows.starts_with("confirmed:") && !rows.contains(','),
-        "{rows}"
-    );
+    let mut states = rows.split(',').map(|row| row.split(':').next().unwrap());
+    assert_eq!(states.next(), Some("confirmed"), "{rows}");
+    assert!(states.all(|state| state == "conflicted"), "{rows}");
     for _ in 0..4 {
         chain.mine();
     }
@@ -144,6 +145,7 @@ pub(super) async fn assert_row_ends(wallet: &Arc<OnchainWallet>, chain: &FakeCha
     chain.mine();
     wallet.clone().sync().await.unwrap();
     assert_eq!(stored_rows(wallet), "");
+    assert_eq!(retired_rows(wallet), 0);
 }
 
 pub(super) fn outpoint(utxo: &OnchainWalletUtxo) -> OnchainOutPoint {
@@ -382,31 +384,33 @@ async fn a_transaction_the_server_refused_can_be_sent_when_it_is_built_again() {
     wallet.clone().sync().await.unwrap();
     assert_eq!(balance(&wallet).await, before);
     assert_eq!(stored_rows(&wallet), "dropped:send_all:1");
-    // The wallet still has it, so the same transaction is not a new send: a refusal of
-    // this copy would not say what became of the first one.
+    // A node may still hold the dropped one, so the third is laid out as its
+    // replacement: another transaction, at a higher fee, and the same payment.
+    let third = send().await.unwrap();
+    let third_txid = accepted(&third);
+    assert_ne!(third_txid, txid(&first));
+    let replacement = chain.tx(third_txid).unwrap();
+    let dropped = chain.broadcasts.lock().unwrap()[0].clone();
+    assert_eq!(inputs(&replacement), inputs(&dropped));
+    assert!(fee_of(&chain, &replacement) > fee_of(&chain, &dropped));
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 3);
+    // The dropped one is tracked no more, and kept: it can still confirm.
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
+    assert_eq!(retired_rows(&wallet), 1);
     assert_eq!(
-        send().await,
-        Err(OnchainWalletError::TransactionAlreadyBroadcast {
-            txid: txid(&first).to_string()
-        })
+        wallet
+            .clone()
+            .rebroadcast_transaction(txid(&first).to_string())
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
     );
-    assert_eq!(wallet.held_for_test(), (0, 0));
-    assert_eq!(chain.broadcast_count(), 2);
-    let third = wallet
-        .clone()
-        .rebroadcast_transaction(txid(&first).to_string())
-        .await
-        .unwrap();
-    assert_eq!(resent(&third), txid(&first));
-    assert_eq!(listed(&wallet).await.len(), 2);
-    assert_eq!(stored_rows(&wallet), "accepted:send_all:2");
-    assert_eq!(wallet.held_for_test(), (0, 0));
 
     // It is still there after a sync and a restart.
     wallet.clone().sync().await.unwrap();
     wallet.clone().stop().await.unwrap();
     let reopened = open(dir.path(), &chain);
-    assert!(listed(&reopened).await.contains(&txid(&first).to_string()));
+    assert!(listed(&reopened).await.contains(&third_txid.to_string()));
     assert_eq!(balance(&reopened).await.total_sats, 0);
 }
 
@@ -1034,6 +1038,27 @@ async fn an_unreachable_server_fails_the_send_with_nothing_stored() {
     assert_eq!(wallet.held_for_test(), (0, 0));
     *chain.connect_failure.lock().unwrap() = None;
 
+    // A server that does not answer in time is not asked a second time: the send would
+    // take a second round of timeouts to fail.
+    wallet.clone().sync().await.unwrap();
+    let connects = chain.connects.load(Ordering::SeqCst);
+    let pings = chain.pings.load(Ordering::SeqCst);
+    chain
+        .ping_failures
+        .lock()
+        .unwrap()
+        .push_back(Some(OnchainWalletError::Timeout));
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await;
+    assert_eq!(result, Err(OnchainWalletError::Timeout));
+    assert_eq!(chain.pings.load(Ordering::SeqCst), pings + 1);
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects);
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(stored_rows(&wallet), "");
+
     // A dead kept connection alone is replaced, and the send goes out.
     wallet.clone().sync().await.unwrap();
     let connects = chain.connects.load(Ordering::SeqCst);
@@ -1579,9 +1604,10 @@ async fn sends_at_once_never_spend_a_coin_twice() {
     let wallet = funded(dir.path(), &chain, &coins).await;
 
     let mut sends = Vec::new();
-    for _ in 0..10 {
+    // To ten addresses: a second payment to one address waits for the first one's answer.
+    for n in 0..10 {
         sends.push(tokio::spawn(wallet.clone().send_to_address(
-            recipient(),
+            address_of(40 + n),
             25_000,
             rate(2),
             None,
@@ -1826,10 +1852,11 @@ async fn a_send_that_did_not_reach_the_network_takes_no_change_address() {
         .await
         .unwrap();
     prepared.cancel().await.unwrap();
-    chain.ping_failures.lock().unwrap().extend([
-        Some(OnchainWalletError::Timeout),
-        Some(OnchainWalletError::Timeout),
-    ]);
+    chain
+        .ping_failures
+        .lock()
+        .unwrap()
+        .push_back(Some(OnchainWalletError::Timeout));
     assert!(wallet
         .clone()
         .send_to_address(recipient(), 40_000, rate(2), None)
@@ -1880,6 +1907,8 @@ async fn a_send_that_did_not_reach_the_network_takes_no_change_address() {
     assert_eq!(change_of(&chain.last_broadcast()), second_script);
     // It arrived after all.
     chain.add_tx(chain.last_broadcast());
+    // A sync finds it, and the next payment to the address is one more payment.
+    wallet.clone().sync().await.unwrap();
     let third_script = change_script_at(&wallet, 2);
     let held = wallet
         .clone()
@@ -2241,14 +2270,16 @@ async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
         .await
         .unwrap();
     let bump = accepted(&result);
-    assert_eq!(stored_rows(&wallet), "dropped:rbf:1,accepted:rbf:1");
-    // The dropped one spends the same coin, so it is gone for good once the bump confirms.
+    // It took the place of the original and of the dropped bump.
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+    assert_eq!(retired_rows(&wallet), 2);
+    // The dropped one spends the same coin, so it is gone for good once the bump is deep.
     assert_eq!(
         wallet
             .clone()
             .rebroadcast_transaction(txid(&lost).to_string())
             .await,
-        Err(OnchainWalletError::InputsAlreadySpent)
+        Err(OnchainWalletError::TransactionNotFound)
     );
     chain.confirm(bump);
     wallet.clone().sync().await.unwrap();
@@ -4251,7 +4282,10 @@ async fn a_new_send_that_spends_a_coin_of_a_dropped_one_conflicts_with_it() {
             .unwrap(),
     );
     assert!(inputs(&chain.last_broadcast()).is_superset(&inputs(&tx)));
-    assert_eq!(stored_rows(&wallet), "dropped:send:1,accepted:send_all:1");
+    // The new one took the dropped one's place: it is the same payment, and the dropped
+    // one is kept unlisted for as long as it could confirm.
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
+    assert_eq!(retired_rows(&wallet), 1);
     // The dropped one can no longer be sent or replaced: the wallet would double spend
     // its own payment.
     assert_eq!(
@@ -4259,20 +4293,20 @@ async fn a_new_send_that_spends_a_coin_of_a_dropped_one_conflicts_with_it() {
             .clone()
             .rebroadcast_transaction(sent.to_string())
             .await,
-        Err(OnchainWalletError::InputsAlreadySpent)
+        Err(OnchainWalletError::TransactionNotFound)
     );
     assert_eq!(
         wallet
             .clone()
             .bump_fee_by_rbf(sent.to_string(), rate(20))
             .await,
-        Err(OnchainWalletError::InputsAlreadySpent)
+        Err(OnchainWalletError::TransactionNotFound)
     );
     assert_eq!(chain.broadcast_count(), 2);
 
     // Its entry ends when the other confirms.
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "dropped:send:1,accepted:send_all:1");
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
     chain.confirm(other);
     wallet.clone().sync().await.unwrap();
     assert_row_ends(&wallet, &chain).await;
@@ -4517,7 +4551,7 @@ async fn an_expired_prepared_send_hides_no_coin_from_the_reads() {
         .unwrap();
     assert!(spendable(&wallet).await.is_empty());
 
-    // Its time is over. The reads cannot drop it, and do not count its hold either.
+    // Its time is over: the next call that looks at held coins drops it.
     wallet.set_prepared_ttl_for_test(0);
     assert_eq!(spendable(&wallet).await.len(), 1);
     let selection = wallet
@@ -4531,7 +4565,7 @@ async fn an_expired_prepared_send_hides_no_coin_from_the_reads() {
         .await
         .unwrap();
     assert_eq!(selection.len(), 1);
-    assert_eq!(wallet.held_for_test(), (1, 1));
+    assert_eq!(wallet.held_for_test(), (0, 0));
     assert_eq!(
         prepared.clone().broadcast().await,
         Err(OnchainWalletError::PreparedSendExpired)
@@ -4757,9 +4791,10 @@ async fn an_accepted_fee_bump_is_in_front_whatever_a_sync_did_meanwhile() {
             .bump_fee_by_rbf(original.to_string(), rate(10)),
     );
     wait_for(started).await;
-    // The server still lists the original, so the sync puts it in front again.
+    // The server still lists the original. What it says of it is older than the bump
+    // that is on its way, so the sync leaves the bump in front.
     wallet.clone().sync().await.unwrap();
-    assert!(listed(&wallet).await.contains(&original.to_string()));
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
 
     release.send(()).unwrap();
     let bump = accepted(&bump.await.unwrap().unwrap());
