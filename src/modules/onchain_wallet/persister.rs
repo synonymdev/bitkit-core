@@ -3,20 +3,25 @@ use std::sync::Arc;
 use bdk_wallet::{ChangeSet, WalletPersister};
 
 use super::errors::OnchainWalletError;
-use super::store::{SideWrite, Store};
+use super::store::{AccountWrite, SideWrite, Store};
 
 /// Appends after which the account's rows are rewritten as one.
 const COMPACT_EVERY_APPENDS: usize = 128;
 
-/// Writes one account's change sets to the store.
+/// Loads one account's change sets from the store and creates the account in it.
+///
+/// It does not write the changes of a loaded account: those go out through the wallet's one
+/// write, with the changes of every other account and the broadcast rows that belong to
+/// them, so that no part reaches the disk without the rest. The persister holds what that
+/// write needs to know about the account.
 pub(super) struct AccountPersister {
     store: Arc<Store>,
     account_id: i64,
-    /// Writes that commit with the next change set, or on [`Self::flush`].
+    /// Writes that commit with the account's next change set.
     side_writes: Vec<SideWrite>,
     appends: usize,
-    /// The aggregate wallet reports a failed write without its cause; this keeps it.
-    last_error: Option<OnchainWalletError>,
+    /// True until the account's first change set, its descriptors, is stored.
+    creating: bool,
 }
 
 impl AccountPersister {
@@ -26,7 +31,7 @@ impl AccountPersister {
             account_id,
             side_writes: Vec::new(),
             appends: 0,
-            last_error: None,
+            creating: false,
         }
     }
 
@@ -39,34 +44,22 @@ impl AccountPersister {
         self.side_writes.push(side_write);
     }
 
-    /// Writes queued side writes that no change set carried. On failure they stay queued.
-    pub(super) fn flush(&mut self) -> Result<(), OnchainWalletError> {
-        self.store
-            .write_side_writes(self.account_id, &self.side_writes)?;
-        self.side_writes.clear();
-        Ok(())
-    }
-
-    /// The side writes waiting for the next change set, for a write that carries the
-    /// change sets of several accounts at once.
+    /// The side writes waiting for the next write.
     pub(super) fn queued(&self) -> &[SideWrite] {
         &self.side_writes
     }
 
-    /// Tells the persister that a batch stored its account's change set, or its first
-    /// `side_writes` queued writes alone.
-    pub(super) fn batch_stored(&mut self, changeset: bool, side_writes: usize) {
+    /// Tells the persister that the wallet's write stored the account's change set, when
+    /// `changeset`, and its first `side_writes` queued writes. Returns whether the
+    /// account's rows are due to be rewritten as one.
+    pub(super) fn stored(&mut self, changeset: bool, side_writes: usize) -> bool {
         self.side_writes
             .drain(..side_writes.min(self.side_writes.len()));
-        if changeset {
-            self.last_error = None;
-            self.appends += 1;
+        if !changeset {
+            return false;
         }
-    }
-
-    /// The cause of the last failed write, once.
-    pub(super) fn take_error(&mut self) -> Option<OnchainWalletError> {
-        self.last_error.take()
+        self.appends += 1;
+        self.appends.is_multiple_of(COMPACT_EVERY_APPENDS)
     }
 }
 
@@ -74,28 +67,28 @@ impl WalletPersister for AccountPersister {
     type Error = OnchainWalletError;
 
     fn initialize(persister: &mut Self) -> Result<ChangeSet, Self::Error> {
-        persister.store.load_changeset(persister.account_id)
+        let changeset = persister.store.load_changeset(persister.account_id)?;
+        persister.creating = changeset.descriptor.is_none();
+        Ok(changeset)
     }
 
     fn persist(persister: &mut Self, changeset: &ChangeSet) -> Result<(), Self::Error> {
-        if let Err(error) =
-            persister
-                .store
-                .append(persister.account_id, changeset, &persister.side_writes)
-        {
-            // BDK keeps the change set staged, and the side writes stay queued here, so the
-            // next write carries both.
-            persister.last_error = Some(error.clone());
-            return Err(error);
+        // BDK calls this when it creates a wallet. Nothing else may: a change set written
+        // here would reach the disk without the rows that belong to it.
+        if !persister.creating {
+            return Err(OnchainWalletError::internal(
+                "an account's changes are written by the wallet, not by its persister",
+            ));
         }
-        persister.side_writes.clear();
-        persister.last_error = None;
-        persister.appends += 1;
-        if persister.appends.is_multiple_of(COMPACT_EVERY_APPENDS) {
-            if let Err(error) = persister.store.compact(persister.account_id) {
-                log::warn!("onchain wallet: change sets were not compacted: {error}");
-            }
-        }
+        persister.store.write_batch(
+            &[AccountWrite {
+                account_id: persister.account_id,
+                changeset: Some(changeset.clone()),
+                side_writes: Vec::new(),
+            }],
+            &[],
+        )?;
+        persister.creating = false;
         Ok(())
     }
 }

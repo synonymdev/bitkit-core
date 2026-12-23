@@ -100,6 +100,17 @@ pub enum OnchainWalletError {
     /// it with `bump_fee_by_rbf`.
     #[error("The transaction was broadcast before")]
     TransactionAlreadyBroadcast { txid: String },
+    /// The send pays an address that the broadcast `txid`, listed as `Dropped`, also pays,
+    /// and cannot spend one of that transaction's coins. Both could then confirm and pay
+    /// the recipient twice. Answer the dropped broadcast first: send it again with
+    /// `rebroadcast_transaction`, replace it with `bump_fee_by_rbf`, or give it up with
+    /// `dismiss_dropped_broadcast`, after which sends to the address are free again.
+    #[error("A dropped broadcast pays the same address")]
+    DroppedBroadcastPaysAddress { txid: String },
+    /// The transaction spends an output of `parent_txid`, which a sync dropped. Sending
+    /// the child alone would be refused. Send the parent again first.
+    #[error("The transaction spends an output of a dropped transaction")]
+    ParentTransactionDropped { parent_txid: String },
     /// A pending transaction of this wallet spends an output of the one to replace and
     /// would be cancelled with it. `descendant_txid` is the last transaction of that chain:
     /// raise its fee instead, by replacing it or with a child, and miners take the chain.

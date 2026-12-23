@@ -21,7 +21,7 @@ use OnchainBroadcastRejection as Rejection;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn rate(sat_per_vb: u64) -> OnchainFeeRate {
+pub(super) fn rate(sat_per_vb: u64) -> OnchainFeeRate {
     OnchainFeeRate {
         sat_per_kwu: sat_per_vb * 250,
     }
@@ -31,14 +31,22 @@ fn recipient_script() -> ScriptBuf {
     ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0xab; 20]))
 }
 
+/// Another regtest address no wallet in these tests owns.
+pub(super) fn address_of(byte: u8) -> String {
+    let script = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([byte; 20]));
+    Address::from_script(&script, Network::Regtest)
+        .unwrap()
+        .to_string()
+}
+
 /// A regtest address no wallet in these tests owns.
-fn recipient() -> String {
+pub(super) fn recipient() -> String {
     Address::from_script(&recipient_script(), Network::Regtest)
         .unwrap()
         .to_string()
 }
 
-fn txid(result: &OnchainSendResult) -> Txid {
+pub(super) fn txid(result: &OnchainSendResult) -> Txid {
     match result {
         OnchainSendResult::Accepted { txid, .. }
         | OnchainSendResult::Rejected { txid, .. }
@@ -46,7 +54,7 @@ fn txid(result: &OnchainSendResult) -> Txid {
     }
 }
 
-fn accepted(result: &OnchainSendResult) -> Txid {
+pub(super) fn accepted(result: &OnchainSendResult) -> Txid {
     assert!(
         matches!(result, OnchainSendResult::Accepted { .. }),
         "{result:?}"
@@ -54,7 +62,7 @@ fn accepted(result: &OnchainSendResult) -> Txid {
     txid(result)
 }
 
-fn resent(result: &OnchainRebroadcastResult) -> Txid {
+pub(super) fn resent(result: &OnchainRebroadcastResult) -> Txid {
     match result {
         OnchainRebroadcastResult::Accepted { txid } => txid.parse().unwrap(),
         other => panic!("not accepted: {other:?}"),
@@ -62,13 +70,17 @@ fn resent(result: &OnchainRebroadcastResult) -> Txid {
 }
 
 /// Pays `sats` to a new address of the wallet in a confirmed transaction.
-async fn fund(wallet: &Arc<OnchainWallet>, chain: &FakeChain, sats: u64) -> OutPoint {
+pub(super) async fn fund(wallet: &Arc<OnchainWallet>, chain: &FakeChain, sats: u64) -> OutPoint {
     let address = wallet.clone().new_address().await.unwrap();
     OutPoint::new(chain.receive_confirmed(&address, sats), 0)
 }
 
 /// A synced native segwit wallet with one confirmed coin per entry of `coins`.
-async fn funded(dir: &Path, chain: &Arc<FakeChain>, coins: &[u64]) -> Arc<OnchainWallet> {
+pub(super) async fn funded(
+    dir: &Path,
+    chain: &Arc<FakeChain>,
+    coins: &[u64],
+) -> Arc<OnchainWallet> {
     let wallet = open(dir, chain);
     for sats in coins {
         fund(&wallet, chain, *sats).await;
@@ -77,15 +89,15 @@ async fn funded(dir: &Path, chain: &Arc<FakeChain>, coins: &[u64]) -> Arc<Onchai
     wallet
 }
 
-async fn balance(wallet: &Arc<OnchainWallet>) -> OnchainWalletBalance {
+pub(super) async fn balance(wallet: &Arc<OnchainWallet>) -> OnchainWalletBalance {
     wallet.clone().balance().await.unwrap()
 }
 
-async fn spendable(wallet: &Arc<OnchainWallet>) -> Vec<OnchainWalletUtxo> {
+pub(super) async fn spendable(wallet: &Arc<OnchainWallet>) -> Vec<OnchainWalletUtxo> {
     wallet.clone().list_spendable_outputs().await.unwrap()
 }
 
-async fn listed(wallet: &Arc<OnchainWallet>) -> Vec<String> {
+pub(super) async fn listed(wallet: &Arc<OnchainWallet>) -> Vec<String> {
     wallet
         .clone()
         .list_transactions()
@@ -96,18 +108,36 @@ async fn listed(wallet: &Arc<OnchainWallet>) -> Vec<String> {
         .collect()
 }
 
-async fn pending(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBroadcast> {
+pub(super) async fn pending(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBroadcast> {
     wallet.clone().list_pending_broadcasts().await.unwrap()
 }
 
-fn stored_rows(wallet: &OnchainWallet) -> String {
+pub(super) fn stored_rows(wallet: &OnchainWallet) -> String {
     wallet.store_for_test().query_for_test(
         "SELECT COALESCE(group_concat(state || ':' || kind || ':' || attempts, ','), '')
          FROM (SELECT * FROM broadcasts ORDER BY rowid)",
     )
 }
 
-fn outpoint(utxo: &OnchainWalletUtxo) -> OnchainOutPoint {
+/// A confirmed broadcast keeps its row, unlisted, until its block is six deep.
+pub(super) async fn assert_row_ends(wallet: &Arc<OnchainWallet>, chain: &FakeChain) {
+    assert!(pending(wallet).await.is_empty());
+    let rows = stored_rows(wallet);
+    assert!(
+        rows.starts_with("confirmed:") && !rows.contains(','),
+        "{rows}"
+    );
+    for _ in 0..4 {
+        chain.mine();
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(wallet), rows);
+    chain.mine();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(wallet), "");
+}
+
+pub(super) fn outpoint(utxo: &OnchainWalletUtxo) -> OnchainOutPoint {
     OnchainOutPoint {
         txid: utxo.txid.clone(),
         vout: utxo.vout,
@@ -145,18 +175,18 @@ fn rate_paid(chain: &FakeChain, tx: &Transaction) -> u64 {
     fee_of(chain, tx) * 1000 / tx.weight().to_wu()
 }
 
-fn inputs(tx: &Transaction) -> HashSet<OutPoint> {
+pub(super) fn inputs(tx: &Transaction) -> HashSet<OutPoint> {
     tx.input.iter().map(|input| input.previous_output).collect()
 }
 
-fn pause_next_broadcast(chain: &FakeChain) -> (Receiver<()>, SyncSender<()>) {
+pub(super) fn pause_next_broadcast(chain: &FakeChain) -> (Receiver<()>, SyncSender<()>) {
     let (started_tx, started_rx) = sync_channel(1);
     let (release_tx, release_rx) = sync_channel(1);
     *chain.broadcast_pause.lock().unwrap() = Some((started_tx, release_rx));
     (started_rx, release_tx)
 }
 
-async fn wait_for(started: Receiver<()>) {
+pub(super) async fn wait_for(started: Receiver<()>) {
     tokio::task::spawn_blocking(move || started.recv_timeout(WAIT).unwrap())
         .await
         .unwrap();
@@ -164,7 +194,10 @@ async fn wait_for(started: Receiver<()>) {
 
 /// Copies the store as it is on disk now and opens a wallet on the copy: what a process
 /// that died at this point would find at its next start.
-fn open_copy_of(dir: &Path, chain: &Arc<FakeChain>) -> (tempfile::TempDir, Arc<OnchainWallet>) {
+pub(super) fn open_copy_of(
+    dir: &Path,
+    chain: &Arc<FakeChain>,
+) -> (tempfile::TempDir, Arc<OnchainWallet>) {
     let copy = tempfile::tempdir().unwrap();
     for entry in std::fs::read_dir(dir).unwrap() {
         let entry = entry.unwrap();
@@ -247,7 +280,7 @@ async fn an_accepted_send_pays_the_recipient_and_keeps_the_change() {
     chain.confirm(sent);
     reopened.clone().sync().await.unwrap();
     assert!(pending(&reopened).await.is_empty());
-    assert_eq!(stored_rows(&reopened), "");
+    assert_row_ends(&reopened, &chain).await;
     assert_eq!(self::balance(&reopened).await.confirmed_sats, 60_000 - fee);
 }
 
@@ -442,7 +475,7 @@ async fn a_sync_settles_an_unknown_send_that_arrived() {
 
     chain.confirm(sent);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
     let transactions = wallet.clone().list_transactions().await.unwrap();
     let confirmed = transactions
         .iter()
@@ -466,7 +499,7 @@ async fn a_sync_settles_an_unknown_send_that_confirmed_before_it_was_seen() {
     let sent = txid(&result);
     chain.confirm(sent);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
     assert_eq!(
         balance(&wallet).await.confirmed_sats,
         60_000 - fee_of(&chain, &chain.last_broadcast())
@@ -822,7 +855,6 @@ async fn a_crash_before_the_outcome_is_stored_is_settled_by_a_sync() {
         let result = send.await.unwrap().unwrap();
         let sent = txid(&result);
 
-        // The caller still gets what the server said, and the wallet acts on it.
         match reply {
             FakeBroadcast::Accept => {
                 accepted(&result);
@@ -831,10 +863,16 @@ async fn a_crash_before_the_outcome_is_stored_is_settled_by_a_sync() {
                     OnchainBroadcastState::Accepted
                 );
             }
+            // A refusal the wallet could not store is not passed on as one: after a
+            // restart the transaction would be back.
             _ => {
-                assert!(matches!(result, OnchainSendResult::Rejected { .. }));
-                assert_eq!(balance(&wallet).await, before);
-                assert!(pending(&wallet).await.is_empty());
+                assert!(matches!(result, OnchainSendResult::Unknown { .. }));
+                assert_ne!(balance(&wallet).await, before);
+                assert_eq!(
+                    pending(&wallet).await[0].state,
+                    OnchainBroadcastState::Unknown
+                );
+                assert!(listed(&wallet).await.contains(&sent.to_string()));
             }
         }
         // The store still says "unknown", which is what a restart would read.
@@ -853,12 +891,16 @@ async fn a_crash_before_the_outcome_is_stored_is_settled_by_a_sync() {
             }
         }
 
-        // Without a crash the next write brings the store in line.
+        // Without a crash a sync settles it the same way.
         store.fail_writes(false);
+        wallet.set_eviction_grace_for_test(0);
         wallet.clone().sync().await.unwrap();
         match reply {
             FakeBroadcast::Accept => assert_eq!(stored_rows(&wallet), "accepted:send:1"),
-            _ => assert_eq!(stored_rows(&wallet), ""),
+            _ => {
+                assert_eq!(stored_rows(&wallet), "dropped:send:1");
+                assert_eq!(balance(&wallet).await, before);
+            }
         }
         drop(store);
         wallet.clone().stop().await.unwrap();
@@ -1742,7 +1784,7 @@ fn change_script_at(wallet: &Arc<OnchainWallet>, index: u32) -> ScriptBuf {
     panic!("the next change index is {next}, not {index}");
 }
 
-fn change_of(tx: &Transaction) -> ScriptBuf {
+pub(super) fn change_of(tx: &Transaction) -> ScriptBuf {
     tx.output
         .iter()
         .find(|output| output.script_pubkey != recipient_script())
@@ -1929,7 +1971,7 @@ async fn a_fee_bump_replaces_the_transaction_and_keeps_its_payment() {
     accepted(&again);
     chain.confirm(txid(&again));
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
     assert_eq!(
         balance(&wallet).await.confirmed_sats,
         60_000 - fee_of(&chain, &chain.last_broadcast())
@@ -2201,7 +2243,7 @@ async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
     );
     chain.confirm(bump);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
 }
 
 #[tokio::test]
@@ -3965,7 +4007,7 @@ async fn a_parent_with_an_unknown_fee_needs_a_rate_from_the_caller() {
 // ── Dropped broadcasts ──────────────────────────────────────────────────
 
 /// A wallet with a send the server took and then lost, which a sync marked dropped.
-async fn with_a_dropped_send(
+pub(super) async fn with_a_dropped_send(
     dir: &Path,
     chain: &Arc<FakeChain>,
     coins: &[u64],
@@ -4033,7 +4075,7 @@ async fn a_dropped_send_stays_listed_and_can_be_sent_again() {
     assert_eq!(stored_rows(&wallet), "accepted:send:2");
     chain.confirm(sent);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
 }
 
 #[tokio::test]
@@ -4172,7 +4214,7 @@ async fn a_new_send_that_spends_a_coin_of_a_dropped_one_conflicts_with_it() {
     assert_eq!(stored_rows(&wallet), "dropped:send:1,accepted:send_all:1");
     chain.confirm(other);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
 }
 
 #[tokio::test]
@@ -4209,7 +4251,7 @@ async fn a_dropped_send_the_server_has_again_is_tracked_again() {
     chain.add_tx(tx);
     chain.confirm(sent);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_row_ends(&wallet, &chain).await;
     assert!(listed(&wallet).await.contains(&sent.to_string()));
 }
 
@@ -4729,32 +4771,37 @@ async fn a_stop_writes_the_outcome_a_failed_write_left_behind() {
     );
 }
 
-#[tokio::test]
-async fn a_broadcast_without_an_answer_gives_up_the_kept_connection() {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_send_without_an_answer_does_not_touch_another_send() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
     let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
     let connects = chain.connects.load(Ordering::SeqCst);
 
-    accepted(
-        &wallet
-            .clone()
-            .send_to_address(recipient(), 40_000, rate(2), None)
-            .await
-            .unwrap(),
-    );
-    assert_eq!(chain.connects.load(Ordering::SeqCst), connects);
-
-    // The connection may be why no answer came, so the next call opens a new one.
-    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
-    let lost = wallet
+    // The second send is built first, so the two spend one confirmed coin each.
+    let prepared = wallet
         .clone()
-        .send_to_address(recipient(), 40_000, rate(2), None)
+        .prepare_send_to_address(address_of(0xcd), 30_000, rate(2), None)
         .await
         .unwrap();
+    // The first send waits for an answer that never comes.
+    chain.plan_broadcasts(&[FakeBroadcast::Accept, FakeBroadcast::Lose]);
+    let (started, release) = pause_next_broadcast(&chain);
+    let slow = tokio::spawn(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None),
+    );
+    wait_for(started).await;
+    // The second one goes out meanwhile, on its own connection, and gets its own answer.
+    accepted(&prepared.clone().broadcast().await.unwrap());
+    release.send(()).unwrap();
+    let lost = slow.await.unwrap().unwrap();
     assert!(matches!(lost, OnchainSendResult::Unknown { .. }));
+    assert_eq!(chain.broadcast_count(), 2);
+    // The lost answer says nothing about the connection syncs use.
     wallet.clone().sync().await.unwrap();
-    assert_eq!(chain.connects.load(Ordering::SeqCst), connects + 1);
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

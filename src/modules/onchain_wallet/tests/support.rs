@@ -14,11 +14,12 @@ use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::hashes::Hash;
 use bitcoin::transaction::Version;
 use bitcoin::{
-    Address, Amount, BlockHash, Network, OutPoint, ScriptBuf, Transaction, TxIn, TxOut, Txid,
+    Address, Amount, BlockHash, Network, OutPoint, Script, ScriptBuf, Transaction, TxIn, TxOut,
+    Txid,
 };
 
 use super::super::descriptors::Seed;
-use super::super::electrum::{BroadcastReply, ChainSource, Connector};
+use super::super::electrum::{BroadcastReply, Broadcaster, ChainSource, Connector};
 use super::super::errors::OnchainWalletError;
 use super::super::types::{OnchainAddressType, OnchainBroadcastRejection, OnchainWalletConfig};
 use super::super::wallet::OnchainWallet;
@@ -52,6 +53,7 @@ pub(super) enum FakeBroadcast {
 
 /// A chain the tests write, served through [`ChainSource`].
 pub(super) struct FakeChain {
+    me: std::sync::Weak<FakeChain>,
     blocks: Mutex<Vec<BlockHash>>,
     txs: Mutex<Txs>,
     pub calls: Mutex<Vec<Call>>,
@@ -94,6 +96,8 @@ pub(super) struct FakeChain {
     pub lookup_failure: Mutex<Option<OnchainWalletError>>,
     /// Makes lookups say the server has a transaction it dropped.
     pub lookup_says_known: AtomicBool,
+    /// Makes lookups answer without saying, as for a history too long to judge by.
+    pub lookup_cannot_tell: AtomicBool,
 }
 
 pub(super) const PREVOUT_SATS: u64 = 1_000_000;
@@ -166,7 +170,9 @@ impl FakeChain {
             .unwrap()
             .as_secs()
             + 100_000;
-        Arc::new(Self {
+        Arc::new_cyclic(|me| Self {
+            me: me.clone(),
+            lookup_cannot_tell: AtomicBool::new(false),
             blocks: Mutex::new(vec![genesis_block(Network::Regtest).block_hash()]),
             txs: Mutex::new(Txs::default()),
             calls: Mutex::new(Vec::new()),
@@ -291,6 +297,23 @@ impl FakeChain {
         txid
     }
 
+    /// Replaces the blocks from `height` on with as many others, which hold none of the
+    /// transactions the old ones confirmed: those are back in the mempool.
+    pub(super) fn reorg_from(&self, height: u32) {
+        let mut blocks = self.blocks.lock().unwrap();
+        for at in height as usize..blocks.len() {
+            let mut bytes = [0xb2u8; 32];
+            bytes[..4].copy_from_slice(&(at as u32).to_le_bytes());
+            blocks[at] = BlockHash::from_byte_array(bytes);
+        }
+        let mut txs = self.txs.lock().unwrap();
+        for entry in txs.list.iter_mut() {
+            if entry.2.is_some_and(|confirmed| confirmed >= height) {
+                entry.2 = None;
+            }
+        }
+    }
+
     /// Confirms `txid` in a new block.
     pub(super) fn confirm(&self, txid: Txid) -> u32 {
         let height = self.mine();
@@ -310,6 +333,15 @@ impl FakeChain {
         let txid = self.receive(address, sats);
         self.confirm(txid);
         txid
+    }
+
+    /// Sets the time the next sync reports, as a device whose clock was changed does.
+    pub(super) fn set_clock(&self, at: u64) {
+        self.clock.store(at, Ordering::SeqCst);
+    }
+
+    pub(super) fn clock(&self) -> u64 {
+        self.clock.load(Ordering::SeqCst)
     }
 
     pub(super) fn calls(&self) -> Vec<Call> {
@@ -367,11 +399,11 @@ impl FakeChain {
         }
         let mut replaced = Vec::new();
         for input in &tx.input {
-            // An output of a transaction the mempool dropped does not exist.
-            if let Some(parent) = txs.by_txid.get(&input.previous_output.txid) {
-                if txs.dropped.contains(parent) {
-                    return BroadcastReply::Rejected(OnchainBroadcastRejection::MissingInputs);
-                }
+            // An output of a transaction the mempool dropped, or that the server never
+            // got, does not exist.
+            match txs.by_txid.get(&input.previous_output.txid) {
+                Some(parent) if !txs.dropped.contains(parent) => {}
+                _ => return BroadcastReply::Rejected(OnchainBroadcastRejection::MissingInputs),
             }
             if let Some(spender) = txs.spends.get(&input.previous_output).copied() {
                 if txs.list[spender].2.is_some() {
@@ -413,17 +445,9 @@ impl FakeChain {
         }
     }
 
-    fn add_txs_paying(
-        &self,
-        script: &ScriptBuf,
-        update: &mut TxUpdate<ConfirmationBlockTime>,
-        now: u64,
-        listed: &mut HashSet<Txid>,
-    ) -> bool {
-        let blocks = self.blocks.lock().unwrap();
-        let txs = self.txs.lock().unwrap();
+    /// The history of a script: the live transactions that pay it or spend its outputs.
+    fn history(txs: &Txs, script: &Script) -> Vec<usize> {
         let mut positions = txs.by_script.get(script).cloned().unwrap_or_default();
-        // A script's history also has the transactions that spend its outputs.
         for position in positions.clone() {
             let (tx, txid, _) = &txs.list[position];
             for vout in 0..tx.output.len() {
@@ -439,6 +463,19 @@ impl FakeChain {
             }
         }
         positions.retain(|position| !txs.dropped.contains(position));
+        positions
+    }
+
+    fn add_txs_paying(
+        &self,
+        script: &ScriptBuf,
+        update: &mut TxUpdate<ConfirmationBlockTime>,
+        now: u64,
+        listed: &mut HashSet<Txid>,
+    ) -> bool {
+        let blocks = self.blocks.lock().unwrap();
+        let txs = self.txs.lock().unwrap();
+        let positions = Self::history(&txs, script);
         for position in &positions {
             let (tx, txid, confirmed) = &txs.list[*position];
             let txid = *txid;
@@ -474,6 +511,39 @@ impl FakeChain {
             }
         }
         !positions.is_empty()
+    }
+}
+
+/// One broadcast's connection to the fake server.
+struct FakeBroadcaster {
+    chain: Arc<FakeChain>,
+}
+
+impl Broadcaster for FakeBroadcaster {
+    fn broadcast(self: Box<Self>, tx: &Transaction) -> BroadcastReply {
+        let chain = &self.chain;
+        chain.broadcasts.lock().unwrap().push(tx.clone());
+        let pause = chain.broadcast_pause.lock().unwrap().take();
+        if let Some((started, release)) = pause {
+            started.send(()).unwrap();
+            release.recv().unwrap();
+        }
+        let plan = chain
+            .broadcast_plan
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(FakeBroadcast::Accept);
+        match plan {
+            FakeBroadcast::Accept => chain.accept(tx),
+            FakeBroadcast::AcceptAndLoseReply => {
+                chain.accept(tx);
+                BroadcastReply::Unknown
+            }
+            FakeBroadcast::Reject(reason) => BroadcastReply::Rejected(reason),
+            FakeBroadcast::Lose => BroadcastReply::Unknown,
+            FakeBroadcast::Panic => panic!("the connection blew up"),
+        }
     }
 }
 
@@ -540,51 +610,39 @@ impl ChainSource for FakeChain {
         Ok(response)
     }
 
-    fn ping(&self) -> Result<(), OnchainWalletError> {
+    fn open_broadcast(&self) -> Result<Box<dyn Broadcaster>, OnchainWalletError> {
         self.pings.fetch_add(1, Ordering::SeqCst);
         if self.ping_panic.swap(false, Ordering::SeqCst) {
             panic!("the connection blew up in a ping");
         }
         match self.ping_failures.lock().unwrap().pop_front() {
             Some(Some(error)) => Err(error),
-            _ => Ok(()),
+            _ => Ok(Box::new(FakeBroadcaster {
+                chain: self.me.upgrade().unwrap(),
+            })),
         }
     }
 
-    fn broadcast(&self, tx: &Transaction) -> BroadcastReply {
-        self.broadcasts.lock().unwrap().push(tx.clone());
-        let pause = self.broadcast_pause.lock().unwrap().take();
-        if let Some((started, release)) = pause {
-            started.send(()).unwrap();
-            release.recv().unwrap();
-        }
-        let plan = self
-            .broadcast_plan
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or(FakeBroadcast::Accept);
-        match plan {
-            FakeBroadcast::Accept => self.accept(tx),
-            FakeBroadcast::AcceptAndLoseReply => {
-                self.accept(tx);
-                BroadcastReply::Unknown
-            }
-            FakeBroadcast::Reject(reason) => BroadcastReply::Rejected(reason),
-            FakeBroadcast::Lose => BroadcastReply::Unknown,
-            FakeBroadcast::Panic => panic!("the connection blew up"),
-        }
-    }
-
-    fn transaction_known(&self, txid: Txid) -> Result<bool, OnchainWalletError> {
+    fn transaction_listed(
+        &self,
+        txid: Txid,
+        script: &Script,
+    ) -> Result<Option<bool>, OnchainWalletError> {
         self.lookups.lock().unwrap().push(txid);
         if let Some(error) = self.lookup_failure.lock().unwrap().clone() {
             return Err(error);
         }
-        if self.lookup_says_known.load(Ordering::SeqCst) {
-            return Ok(true);
+        if self.lookup_cannot_tell.load(Ordering::SeqCst) {
+            return Ok(None);
         }
-        Ok(self.has_tx(txid))
+        if self.lookup_says_known.load(Ordering::SeqCst) {
+            return Ok(Some(true));
+        }
+        let txs = self.txs.lock().unwrap();
+        let listed = Self::history(&txs, script)
+            .into_iter()
+            .any(|position| txs.list[position].1 == txid);
+        Ok(Some(listed))
     }
 
     fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError> {

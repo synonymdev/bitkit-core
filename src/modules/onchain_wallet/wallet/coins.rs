@@ -1,7 +1,7 @@
 //! How the wallet's unspent outputs count: for the balance and for what a send may spend.
 //! Both read the same classes, so they always agree.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use bdk_chain::ChainPosition;
 use bdk_wallet::LocalOutput;
@@ -68,20 +68,24 @@ impl Totals {
 /// Which transactions the wallets count, read once for a pass over the coins.
 pub(super) struct Counted<'a> {
     aggregate: &'a Aggregate,
-    confirmed: HashSet<Txid>,
+    /// The confirmed transactions with the height of their block.
+    confirmed: HashMap<Txid, u32>,
     pending: HashSet<Txid>,
 }
 
 impl<'a> Counted<'a> {
     pub(super) fn new(aggregate: &'a Aggregate) -> Self {
-        let mut confirmed = HashSet::new();
+        let mut confirmed = HashMap::new();
         let mut pending = HashSet::new();
         for wallet in aggregate.wallets().values() {
             for tx in wallet.transactions() {
-                if tx.chain_position.is_confirmed() {
-                    confirmed.insert(tx.tx_node.txid);
-                } else {
-                    pending.insert(tx.tx_node.txid);
+                match &tx.chain_position {
+                    ChainPosition::Confirmed { anchor, .. } => {
+                        confirmed.insert(tx.tx_node.txid, anchor.block_id.height);
+                    }
+                    ChainPosition::Unconfirmed { .. } => {
+                        pending.insert(tx.tx_node.txid);
+                    }
                 }
             }
         }
@@ -90,6 +94,26 @@ impl<'a> Counted<'a> {
             confirmed,
             pending,
         }
+    }
+
+    pub(super) fn aggregate(&self) -> &'a Aggregate {
+        self.aggregate
+    }
+
+    /// The height of the block `txid` is in, when the wallets count it as confirmed.
+    pub(super) fn confirmed_height(&self, txid: &Txid) -> Option<u32> {
+        self.confirmed.get(txid).copied()
+    }
+
+    /// Pending in every account that has it. An account that is behind can hold as
+    /// pending what another has in a block, which is then confirmed.
+    pub(super) fn is_pending(&self, txid: &Txid) -> bool {
+        self.pending.contains(txid) && !self.confirmed.contains_key(txid)
+    }
+
+    /// Whether the wallets count `txid`, confirmed or pending.
+    pub(super) fn counts(&self, txid: &Txid) -> bool {
+        self.confirmed.contains_key(txid) || self.pending.contains(txid)
     }
 
     /// Whether the unconfirmed transaction `txid` can only have been made by this wallet,
@@ -123,7 +147,7 @@ impl<'a> Counted<'a> {
                     .get_txout(outpoint)
                     .is_some_and(|txout| wallet.is_mine(txout.script_pubkey.clone()))
             });
-            ours && (self.confirmed.contains(&outpoint.txid)
+            ours && (self.confirmed.contains_key(&outpoint.txid)
                 || self.is_trusted(outpoint.txid, seen))
         })
     }
