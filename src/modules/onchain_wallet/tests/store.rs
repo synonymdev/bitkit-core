@@ -564,6 +564,45 @@ fn broadcasts_are_stored_replaced_and_deleted() {
     drop(store);
     let store = open_store(dir.path()).unwrap();
     assert_eq!(store.load_broadcasts().unwrap(), expected);
+
+    // A retired row is tracked no more and keeps its transaction, until it is deleted.
+    // Retiring an unknown txid is nothing.
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    store
+        .write_batch(
+            &[],
+            &[
+                BroadcastWrite::Retire(rows[2].txid),
+                BroadcastWrite::Retire(Txid::from_byte_array([0xee; 32])),
+            ],
+        )
+        .unwrap();
+    drop(store);
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(
+        store.load_broadcasts().unwrap(),
+        vec![expected[0].clone(), rows[3].clone()]
+    );
+    assert_eq!(
+        store.load_retired_broadcasts().unwrap(),
+        vec![Arc::clone(&rows[2].tx)]
+    );
+    store
+        .write_batch(&[], &[BroadcastWrite::Delete(rows[2].txid)])
+        .unwrap();
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    // A row put again under a retired txid is tracked again.
+    store
+        .write_batch(&[], &[BroadcastWrite::Retire(rows[3].txid)])
+        .unwrap();
+    store
+        .write_batch(&[], &[BroadcastWrite::Put(rows[3].clone())])
+        .unwrap();
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    assert_eq!(
+        store.load_broadcasts().unwrap(),
+        vec![expected[0].clone(), rows[3].clone()]
+    );
 }
 
 #[test]

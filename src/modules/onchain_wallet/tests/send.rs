@@ -27,7 +27,7 @@ pub(super) fn rate(sat_per_vb: u64) -> OnchainFeeRate {
     }
 }
 
-fn recipient_script() -> ScriptBuf {
+pub(super) fn recipient_script() -> ScriptBuf {
     ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0xab; 20]))
 }
 
@@ -115,8 +115,17 @@ pub(super) async fn pending(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBr
 pub(super) fn stored_rows(wallet: &OnchainWallet) -> String {
     wallet.store_for_test().query_for_test(
         "SELECT COALESCE(group_concat(state || ':' || kind || ':' || attempts, ','), '')
-         FROM (SELECT * FROM broadcasts ORDER BY rowid)",
+         FROM (SELECT * FROM broadcasts WHERE state <> 'retired' ORDER BY rowid)",
     )
+}
+
+/// How many transactions the store keeps that are tracked no more and can still confirm.
+pub(super) fn retired_rows(wallet: &OnchainWallet) -> u64 {
+    wallet
+        .store_for_test()
+        .query_for_test("SELECT count(*) FROM broadcasts WHERE state = 'retired'")
+        .parse()
+        .unwrap()
 }
 
 /// A confirmed broadcast keeps its row, unlisted, until its block is six deep.
@@ -145,7 +154,7 @@ pub(super) fn outpoint(utxo: &OnchainWalletUtxo) -> OnchainOutPoint {
 }
 
 /// The fee of `tx`, from the transactions the server and the wallet's broadcasts hold.
-fn fee_of(chain: &FakeChain, tx: &Transaction) -> u64 {
+pub(super) fn fee_of(chain: &FakeChain, tx: &Transaction) -> u64 {
     let broadcasts = chain.broadcasts.lock().unwrap().clone();
     let input_total: u64 = tx
         .input
@@ -171,7 +180,7 @@ fn fee_of(chain: &FakeChain, tx: &Transaction) -> u64 {
 }
 
 /// What `tx` pays per 1000 weight units.
-fn rate_paid(chain: &FakeChain, tx: &Transaction) -> u64 {
+pub(super) fn rate_paid(chain: &FakeChain, tx: &Transaction) -> u64 {
     fee_of(chain, tx) * 1000 / tx.weight().to_wu()
 }
 
@@ -1776,7 +1785,7 @@ async fn a_prepared_send_survives_a_failed_connection_and_not_a_spent_coin() {
     assert_eq!(balance(&wallet).await.spendable_sats, 20_000);
 }
 
-fn change_script_at(wallet: &Arc<OnchainWallet>, index: u32) -> ScriptBuf {
+pub(super) fn change_script_at(wallet: &Arc<OnchainWallet>, index: u32) -> ScriptBuf {
     let (script, next) = wallet.next_change_for_test();
     if next == index {
         return script;
@@ -2424,10 +2433,10 @@ async fn a_child_can_speed_up_an_incoming_payment_and_pay_elsewhere() {
             min_sat_per_kwu: 250
         })
     );
-    // A fee the output cannot pay.
+    // A rate at which the output costs more to spend than it holds.
     assert_eq!(
         cpfp(parent.to_string(), Some(rate(2_000)), None).await,
-        Err(OnchainWalletError::InsufficientFunds)
+        Err(OnchainWalletError::UneconomicalOutputs)
     );
     assert_eq!(wallet.held_for_test(), (0, 0));
     assert_eq!(chain.broadcast_count(), 0);
@@ -3030,11 +3039,38 @@ mod properties {
         }
     }
 
-    /// One wallet with random coins: what `calculate_total_fee` quotes is what a send
-    /// built right after pays, the transaction pays the rate asked for, the wallet's
-    /// balance moves by exactly amount and fee, and a send fails only when the coins
-    /// cannot pay.
-    fn check_send(coins: Vec<u64>, amount: u64, sat_per_vb: u64, choose: Option<Vec<bool>>) {
+    const TYPES: [OnchainAddressType; 4] = [NativeSegwit, Taproot, NestedSegwit, Legacy];
+    /// Version, lock time, the two counts and the segwit marker and flag, in weight units.
+    const ENVELOPE_WU: u64 = 42;
+    /// An output to a native segwit address, the recipient's and the change.
+    const OUTPUT_WU: u64 = 124;
+    const CHANGE_DUST: u64 = 294;
+
+    /// What an input of each address type weighs at most once signed.
+    fn input_wu(address_type: OnchainAddressType) -> u64 {
+        match address_type {
+            NativeSegwit => 272,
+            Taproot => 231,
+            NestedSegwit => 364,
+            Legacy => 593,
+        }
+    }
+
+    fn fee_for(sat_per_kwu: u64, weight: u64) -> u64 {
+        (sat_per_kwu * weight).div_ceil(1000)
+    }
+
+    /// One wallet with random coins of every address type. What `calculate_total_fee`
+    /// quotes is what a send built right after pays, the fee is the rate on the planned
+    /// weight to the sat, the wallet's balance moves by exactly amount and fee, and a
+    /// send is refused exactly when the amount is more than the coins can pay. The most
+    /// they can pay is worked out here, from the coins and the weights above.
+    fn check_send(
+        coins: Vec<(usize, u64)>,
+        amount: u64,
+        sat_per_kwu: u64,
+        choose: Option<Vec<bool>>,
+    ) {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3042,8 +3078,15 @@ mod properties {
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let chain = FakeChain::new();
-            let wallet = funded(dir.path(), &chain, &coins).await;
+            let wallet = open_mixed(dir.path(), &chain);
+            for (kind, sats) in &coins {
+                fund_type(&wallet, &chain, TYPES[kind % TYPES.len()], *sats).await;
+            }
+            wallet.clone().sync().await.unwrap();
+            let fee_rate = OnchainFeeRate { sat_per_kwu };
             let all = spendable(&wallet).await;
+            assert_eq!(all.len(), coins.len());
+            let weigh = |coin: &OnchainWalletUtxo| input_wu(coin.account.address_type);
             let chosen: Option<Vec<OnchainOutPoint>> = choose.map(|flags| {
                 all.iter()
                     .zip(flags.iter().cycle())
@@ -3052,38 +3095,53 @@ mod properties {
                     .collect()
             });
             let chosen = chosen.filter(|chosen| !chosen.is_empty());
-            let available: u64 = match &chosen {
+            let total: u64 = coins.iter().map(|(_, sats)| sats).sum();
+            // Chosen coins are all spent. Left to the wallet, a coin that costs its value
+            // to spend stays where it is.
+            let spent: Vec<&OnchainWalletUtxo> = match &chosen {
                 Some(chosen) => all
                     .iter()
                     .filter(|coin| chosen.contains(&outpoint(coin)))
-                    .map(|coin| coin.value_sats)
-                    .sum(),
-                None => coins.iter().sum(),
+                    .collect(),
+                None => all
+                    .iter()
+                    .filter(|coin| coin.value_sats > fee_for(sat_per_kwu, weigh(coin)))
+                    .collect(),
             };
-            let total: u64 = coins.iter().sum();
+            let most = if spent.is_empty() {
+                0
+            } else {
+                let weight =
+                    ENVELOPE_WU + OUTPUT_WU + spent.iter().map(|coin| weigh(coin)).sum::<u64>();
+                spent
+                    .iter()
+                    .map(|coin| coin.value_sats)
+                    .sum::<u64>()
+                    .saturating_sub(fee_for(sat_per_kwu, weight))
+            };
 
             let quote = wallet
                 .clone()
-                .calculate_total_fee(recipient(), amount, rate(sat_per_vb), chosen.clone())
+                .calculate_total_fee(recipient(), amount, fee_rate, chosen.clone())
                 .await;
             assert_eq!(wallet.held_for_test(), (0, 0));
             let sent = wallet
                 .clone()
-                .send_to_address(recipient(), amount, rate(sat_per_vb), chosen.clone())
+                .send_to_address(recipient(), amount, fee_rate, chosen.clone())
                 .await;
             assert_eq!(wallet.held_for_test(), (0, 0));
 
             match sent {
                 Ok(result) => {
                     accepted(&result);
+                    assert!(
+                        amount <= most,
+                        "paid {amount}, more than the {most} there is"
+                    );
                     let tx = chain.last_broadcast();
                     let fee = fee_of(&chain, &tx);
-                    // Selection draws at random among the coins that fit, so only a send
-                    // of named coins is sure to cost what was quoted.
-                    match &chosen {
-                        Some(_) => assert_eq!(quote, Ok(fee)),
-                        None => assert!(quote.is_ok(), "{quote:?}"),
-                    }
+                    // Nothing is drawn at random, so the quote is the fee.
+                    assert_eq!(quote, Ok(fee));
                     let payment = tx
                         .output
                         .iter()
@@ -3092,16 +3150,34 @@ mod properties {
                     assert_eq!(payment.len(), 1);
                     assert_eq!(payment[0].value.to_sat(), amount);
                     assert!(tx.output.len() <= 2);
-                    // At least the rate asked for; above it only by a change too small
-                    // to make.
-                    let weight = tx.weight().to_wu();
-                    assert!(fee * 1000 >= sat_per_vb * 250 * weight * 95 / 100);
-                    let ceiling = sat_per_vb * 250 * (weight + 16 * tx.input.len() as u64 + 16)
-                        / 1000
-                        + 546
-                        + sat_per_vb * 43
-                        + 3;
-                    assert!(fee <= ceiling, "fee {fee} above {ceiling}");
+                    let inputs_wu: u64 = tx
+                        .input
+                        .iter()
+                        .map(|input| {
+                            let coin = all
+                                .iter()
+                                .find(|coin| {
+                                    coin.txid == input.previous_output.txid.to_string()
+                                        && coin.vout == input.previous_output.vout
+                                })
+                                .expect("an input is one of the wallet's coins");
+                            weigh(coin)
+                        })
+                        .sum();
+                    let planned = ENVELOPE_WU + inputs_wu + OUTPUT_WU * tx.output.len() as u64;
+                    assert!(tx.weight().to_wu() <= planned);
+                    assert!(tx.weight().to_wu() + 8 * tx.input.len() as u64 + 2 >= planned);
+                    if tx.output.len() == 2 {
+                        assert_eq!(fee, fee_for(sat_per_kwu, planned));
+                    } else {
+                        // No change: what was left for one is under its dust limit once
+                        // its own output is paid for.
+                        assert!(fee >= fee_for(sat_per_kwu, planned));
+                        assert!(
+                            fee < fee_for(sat_per_kwu, planned + OUTPUT_WU) + CHANGE_DUST,
+                            "fee {fee} leaves change unmade"
+                        );
+                    }
                     if let Some(chosen) = &chosen {
                         assert_eq!(tx.input.len(), chosen.len());
                     }
@@ -3109,27 +3185,12 @@ mod properties {
                 }
                 Err(error) => {
                     assert_eq!(error, OnchainWalletError::InsufficientFunds);
+                    assert!(amount > most, "{amount} refused, {most} can be paid");
                     // A quote can still succeed as a "send everything" when the amount
                     // is within the balance; otherwise it fails the same way.
                     if amount > total || chosen.is_some() {
                         assert_eq!(quote, Err(OnchainWalletError::InsufficientFunds));
                     }
-                    // The coins really cannot pay: not even all of them cover the amount
-                    // and the fee of spending the ones worth spending.
-                    let input_fee = sat_per_vb * 68;
-                    let worth: u64 = match &chosen {
-                        Some(chosen) => available.saturating_sub(input_fee * chosen.len() as u64),
-                        None => coins
-                            .iter()
-                            .filter(|coin| **coin > input_fee)
-                            .map(|coin| coin - input_fee)
-                            .sum(),
-                    };
-                    let base_fee = sat_per_vb * 42;
-                    assert!(
-                        worth < amount + base_fee + 600,
-                        "{worth} could pay {amount} at {sat_per_vb} sat/vB"
-                    );
                     assert_eq!(chain.broadcast_count(), 0);
                     assert_eq!(balance(&wallet).await.total_sats, total);
                 }
@@ -3142,34 +3203,34 @@ mod properties {
 
         #[test]
         fn a_send_pays_what_was_quoted_or_fails_for_lack_of_funds(
-            coins in proptest::collection::vec(600u64..120_000, 1..9),
+            coins in proptest::collection::vec((0usize..4, 600u64..120_000), 1..9),
             amount in 294u64..300_000,
-            sat_per_vb in 1u64..150,
+            sat_per_kwu in 250u64..40_000,
         ) {
-            check_send(coins, amount, sat_per_vb, None);
+            check_send(coins, amount, sat_per_kwu, None);
         }
 
         #[test]
         fn a_send_of_chosen_coins_spends_exactly_those(
-            coins in proptest::collection::vec(600u64..120_000, 1..7),
+            coins in proptest::collection::vec((0usize..4, 600u64..120_000), 1..7),
             amount in 294u64..200_000,
-            sat_per_vb in 1u64..80,
+            sat_per_kwu in 250u64..20_000,
             choose in proptest::collection::vec(any::<bool>(), 1..7),
         ) {
-            check_send(coins, amount, sat_per_vb, Some(choose));
+            check_send(coins, amount, sat_per_kwu, Some(choose));
         }
     }
 }
 
 // ── Coins not worth their fee, change and previews ──────────────────────
 
-fn open_mixed(dir: &Path, chain: &Arc<FakeChain>) -> Arc<OnchainWallet> {
+pub(super) fn open_mixed(dir: &Path, chain: &Arc<FakeChain>) -> Arc<OnchainWallet> {
     let mut config = config(NativeSegwit);
     config.address_types_to_monitor = vec![Taproot, NestedSegwit, Legacy];
     open_with(dir, chain, MNEMONIC, Network::Regtest, config).unwrap()
 }
 
-async fn fund_type(
+pub(super) async fn fund_type(
     wallet: &Arc<OnchainWallet>,
     chain: &FakeChain,
     address_type: OnchainAddressType,
@@ -3183,7 +3244,7 @@ async fn fund_type(
     chain.receive_confirmed(&address, sats);
 }
 
-fn paid_to_recipient(tx: &Transaction) -> u64 {
+pub(super) fn paid_to_recipient(tx: &Transaction) -> u64 {
     tx.output
         .iter()
         .filter(|output| output.script_pubkey == recipient_script())
@@ -4363,14 +4424,15 @@ async fn a_lost_fee_bump_behind_its_original_is_looked_up_and_can_be_sent_again(
     wallet.clone().sync().await.unwrap();
     assert_eq!(chain.lookups.lock().unwrap().len(), lookups);
 
-    // The same bump made again is the same transaction: the entry is what a retry uses.
+    // A node may have kept the bump, so another one has to pay more than it does. The
+    // same bump again is that transaction: the entry is what a retry uses.
     assert_eq!(
         wallet
             .clone()
             .bump_fee_by_rbf(original.to_string(), rate(12))
             .await,
-        Err(OnchainWalletError::TransactionAlreadyBroadcast {
-            txid: lost.to_string()
+        Err(OnchainWalletError::ReplacementFeeTooLow {
+            min_sat_per_kwu: rate_paid(&chain, &lost_tx) + 251
         })
     );
     assert_eq!(wallet.held_for_test(), (0, 0));
