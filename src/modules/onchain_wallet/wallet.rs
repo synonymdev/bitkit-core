@@ -6,8 +6,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
 use bdk_chain::ChainPosition;
 use bdk_wallet::{
-    Balance, KeychainKind, LoadError, LoadMismatch, LoadWithPersistError, PersistedWallet, Update,
-    Wallet,
+    KeychainKind, LoadError, LoadMismatch, LoadWithPersistError, PersistedWallet, Update, Wallet,
 };
 use bdk_wallet_aggregate::AggregateWallet;
 use bitcoin::{Address, Network, Transaction, Txid};
@@ -29,6 +28,8 @@ use super::types::{
 use crate::ffi_guard::{catch_panic, lock_or_recover, run_blocking, run_on_runtime};
 use crate::onchain::Network as CoreNetwork;
 
+mod build;
+mod coins;
 mod send;
 
 /// The pure fee functions, for the tests.
@@ -670,34 +671,18 @@ impl OnchainWallet {
         catch_panic(|| work(state), OnchainWalletError::internal)
     }
 
-    fn account_balance(&self, balance: &Balance) -> OnchainAddressTypeBalance {
-        OnchainAddressTypeBalance {
-            total_sats: balance.total().to_sat(),
-            spendable_sats: self.spendable_sats(balance),
-        }
-    }
-
-    fn spendable_sats(&self, balance: &Balance) -> u64 {
-        let spendable = balance.trusted_spendable().to_sat();
-        if self.include_untrusted_pending_in_spendable {
-            spendable.saturating_add(balance.untrusted_pending.to_sat())
-        } else {
-            spendable
-        }
-    }
-
     // ── Blocking bodies of the exported calls ───────────────────────────
 
     fn balance_blocking(&self) -> Result<OnchainWalletBalance, OnchainWalletError> {
         self.read_state(|state| {
-            let balance = state.aggregate.balance();
+            let totals = coins::totals(&state.aggregate, |_| true);
             Ok(OnchainWalletBalance {
-                total_sats: balance.total().to_sat(),
-                spendable_sats: self.spendable_sats(&balance),
-                confirmed_sats: balance.confirmed.to_sat(),
-                trusted_pending_sats: balance.trusted_pending.to_sat(),
-                untrusted_pending_sats: balance.untrusted_pending.to_sat(),
-                immature_sats: balance.immature.to_sat(),
+                total_sats: totals.total(),
+                spendable_sats: totals.spendable(self.include_untrusted_pending_in_spendable),
+                confirmed_sats: totals.confirmed,
+                trusted_pending_sats: totals.trusted_pending,
+                untrusted_pending_sats: totals.untrusted_pending,
+                immature_sats: totals.immature,
             })
         })
     }
@@ -707,11 +692,14 @@ impl OnchainWallet {
         account: OnchainWalletAccount,
     ) -> Result<OnchainAddressTypeBalance, OnchainWalletError> {
         self.read_state(|state| {
-            let balance = state
-                .aggregate
-                .balance_for(&account)
-                .map_err(|_| OnchainWalletError::AccountNotRegistered)?;
-            Ok(self.account_balance(&balance))
+            if state.aggregate.wallet(&account).is_none() {
+                return Err(OnchainWalletError::AccountNotRegistered);
+            }
+            let totals = coins::totals(&state.aggregate, |other| *other == account);
+            Ok(OnchainAddressTypeBalance {
+                total_sats: totals.total(),
+                spendable_sats: totals.spendable(self.include_untrusted_pending_in_spendable),
+            })
         })
     }
 

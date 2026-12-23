@@ -105,8 +105,8 @@ pub use modules::onchain_wallet::{
     onchain_wallet_delete_store, OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType,
     OnchainAddressTypeBalance, OnchainBroadcastKind, OnchainBroadcastRejection,
     OnchainBroadcastState, OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate,
-    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainSendResult,
-    OnchainSyncKind, OnchainSyncResult, OnchainWallet, OnchainWalletAccount,
+    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainSendAllQuote,
+    OnchainSendResult, OnchainSyncKind, OnchainSyncResult, OnchainWallet, OnchainWalletAccount,
     OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletError,
     OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo, PreparedOnchainSend,
 };

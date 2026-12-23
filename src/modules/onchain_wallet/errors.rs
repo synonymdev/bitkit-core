@@ -92,15 +92,29 @@ pub enum OnchainWalletError {
     /// Some input of the transaction is not this wallet's, so it cannot sign a replacement.
     #[error("The transaction was not sent by this wallet")]
     TransactionNotOwned,
-    /// The transaction does not signal replace-by-fee, or another pending transaction of
-    /// this wallet spends one of its outputs and would be cancelled with it.
+    /// The transaction does not signal replace-by-fee.
     #[error("The transaction cannot be replaced")]
     TransactionNotReplaceable,
+    /// A pending transaction of this wallet spends an output of the one to replace and
+    /// would be cancelled with it. `descendant_txid` is the last transaction of that chain:
+    /// raise its fee instead, by replacing it or with a child, and miners take the chain.
+    #[error("Another pending transaction of this wallet spends the transaction's outputs")]
+    TransactionHasDescendant { descendant_txid: String },
+    /// The wallet does not know every input of the transaction, so it cannot tell what fee
+    /// it pays. Give a fee rate for the child instead of asking for one.
+    #[error("The transaction's fee is not known to this wallet")]
+    TransactionFeeUnknown,
+    /// No coin of a send of everything holds more than its own fee at the rate asked for,
+    /// or what the ones that do would deliver is below the dust limit. A lower fee rate
+    /// may make the coins worth sending.
+    #[error("The coins are worth less than the fee of sending them")]
+    UneconomicalOutputs,
     /// A replacement must pay at least `min_sat_per_kwu`.
     #[error("The replacement needs a fee rate of at least {min_sat_per_kwu} sat/kwu")]
     ReplacementFeeTooLow { min_sat_per_kwu: u64 },
     /// The transaction has no change output to take the higher fee from and the wallet has
-    /// no other confirmed coin to add. Child-pays-for-parent is the other way to speed it up.
+    /// no other confirmed coin worth adding at that rate. Child-pays-for-parent is the
+    /// other way to speed it up.
     #[error("The transaction has no change output to pay a higher fee from")]
     NoChangeOutput,
     /// The transaction would spend more coins than one transaction may. Send less, or choose

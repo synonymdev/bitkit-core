@@ -811,7 +811,7 @@ async fn fund_confirmed(wallet: &Arc<OnchainWallet>, coins: &[(OnchainAddressTyp
 
 fn sent_txid(result: &OnchainSendResult) -> String {
     match result {
-        OnchainSendResult::Accepted { txid } => txid.clone(),
+        OnchainSendResult::Accepted { txid, .. } => txid.clone(),
         other => panic!("not accepted: {other:?}"),
     }
 }
@@ -903,12 +903,12 @@ async fn regtest_send_to_address_and_send_all() {
     let everything = node_address().await;
     let quoted = wallet
         .clone()
-        .calculate_send_all_fee(everything.clone(), rate(5))
+        .calculate_send_all_fee(everything.clone(), rate(5), None)
         .await
         .unwrap();
     let result = wallet
         .clone()
-        .send_all_to_address(everything.clone(), rate(5))
+        .send_all_to_address(everything.clone(), rate(5), None)
         .await
         .unwrap();
     let txid = sent_txid(&result);
@@ -1008,7 +1008,7 @@ async fn regtest_chosen_outputs_and_spends_across_address_types() {
     assert_eq!(before.total_sats, 650_000 - 60_000 - quoted);
     let result = wallet
         .clone()
-        .send_all_to_address(everything.clone(), rate(4))
+        .send_all_to_address(everything.clone(), rate(4), None)
         .await
         .unwrap();
     let txid = sent_txid(&result);
@@ -1181,7 +1181,7 @@ async fn regtest_a_child_pays_for_its_parent() {
     // A child that brings the two to 20 sat/vB together.
     let child_rate = wallet
         .clone()
-        .calculate_cpfp_fee_rate_for_target(parent.clone(), rate(20))
+        .calculate_cpfp_fee_rate_for_target(parent.clone(), rate(20), None)
         .await
         .unwrap();
     assert!(child_rate.sat_per_kwu > rate(20).sat_per_kwu);
@@ -1218,11 +1218,13 @@ async fn regtest_a_child_pays_for_its_parent() {
         package_fee > 20 * (package_vsize - 2) && package_fee <= 21 * package_vsize,
         "{package_fee} for {package_vsize}"
     );
-    // The child pays the wallet itself, so the money is now its own change.
+    // The child pays the wallet itself, and falls with the incoming payment it spends: its
+    // sender can still replace that.
     let child_fee = sats(&entry["fees"]["base"]);
     let balance = wallet.clone().balance().await.unwrap();
     assert_eq!(balance.total_sats, 300_000 - child_fee);
-    assert_eq!(balance.trusted_pending_sats, 300_000 - child_fee);
+    assert_eq!(balance.untrusted_pending_sats, 300_000 - child_fee);
+    assert_eq!(balance.trusted_pending_sats, 0);
 
     mine(1).await;
     sync_until(&wallet, "parent and child to confirm", |b| {
@@ -1429,7 +1431,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .await
         .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
-    let OnchainSendResult::Unknown { txid: arrived } = &result else {
+    let OnchainSendResult::Unknown { txid: arrived, .. } = &result else {
         panic!("not unknown: {result:?}");
     };
     assert!(mempool_entry(arrived).await.is_some());
@@ -1462,7 +1464,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .await
         .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
-    let OnchainSendResult::Unknown { txid: lost } = &result else {
+    let OnchainSendResult::Unknown { txid: lost, .. } = &result else {
         panic!("not unknown: {result:?}");
     };
     assert!(mempool_entry(lost).await.is_none());
@@ -1498,7 +1500,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .await
         .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
-    let OnchainSendResult::Unknown { txid: retried } = &result else {
+    let OnchainSendResult::Unknown { txid: retried, .. } = &result else {
         panic!("not unknown: {result:?}");
     };
     assert!(mempool_entry(retried).await.is_none());

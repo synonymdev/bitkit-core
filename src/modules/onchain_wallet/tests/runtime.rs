@@ -125,11 +125,11 @@ fn the_wallets_calls_need_no_tokio_runtime() {
         Err(OnchainWalletError::InsufficientFunds)
     );
     assert_eq!(
-        poll_without_a_runtime(
-            wallet
-                .clone()
-                .prepare_send_all_to_address(recipient.clone(), rate)
-        )
+        poll_without_a_runtime(wallet.clone().prepare_send_all_to_address(
+            recipient.clone(),
+            rate,
+            None
+        ))
         .err(),
         Some(OnchainWalletError::NoSpendableOutputs)
     );
