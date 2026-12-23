@@ -17,6 +17,7 @@ use async_trait::async_trait;
 use jade_client_rs::{JadeError, JadeTransport, JadeTransportErrorCode, MAX_CHUNK_BYTES};
 
 use super::types::JadeTransportKind;
+use crate::ffi_guard::{catch_panic, run_blocking};
 
 /// A device the native layer discovered.
 #[derive(Debug, Clone, uniffi::Record)]
@@ -143,6 +144,32 @@ pub(crate) fn transport_callback() -> Option<Arc<dyn JadeTransportCallback>> {
         .clone()
 }
 
+/// The error for a native callback that panicked, which is what UniFFI's
+/// generated code does when UniFFI reports a failure of the call, such as a
+/// Kotlin exception. These Swift protocols cannot throw.
+pub(crate) fn callback_failure(error_details: String) -> JadeError {
+    JadeError::IoError { error_details }
+}
+
+/// Close the native device at `path`, returning the failure the app reports.
+pub(super) async fn close_device(
+    callback: Arc<dyn JadeTransportCallback>,
+    path: String,
+) -> Result<(), JadeError> {
+    run_blocking(
+        "Jade close",
+        move || {
+            let result = callback.close_device(path);
+            if !result.success {
+                return Err(to_error(result.error_code, result.error));
+            }
+            Ok(())
+        },
+        callback_failure,
+    )
+    .await
+}
+
 fn to_error(code: Option<JadeTransportErrorCode>, message: String) -> JadeError {
     match code {
         Some(code) => JadeError::from(code),
@@ -167,18 +194,27 @@ pub(crate) struct CallbackTransport {
 }
 
 impl CallbackTransport {
-    pub(crate) fn new(callback: Arc<dyn JadeTransportCallback>, path: String) -> Self {
+    /// Fails when `get_chunk_size` panics. No size is guessed: a wrong one
+    /// would have the link layer reject or drop writes mid-message. The caller
+    /// still owns the opened native device and has to close it.
+    pub(crate) fn new(
+        callback: Arc<dyn JadeTransportCallback>,
+        path: String,
+    ) -> Result<Self, JadeError> {
         // Clamp whatever the native layer reports. A zero would make the write
         // loop fail to advance, and anything above the Bluetooth cap would be
         // rejected by the link layer.
-        let reported = callback.get_chunk_size(path.clone());
+        let reported = catch_panic(
+            || Ok(callback.get_chunk_size(path.clone())),
+            |message| callback_failure(format!("get_chunk_size callback {message}")),
+        )?;
         let chunk_size = reported.clamp(1, MAX_CHUNK_BYTES) as usize;
-        Self {
+        Ok(Self {
             callback,
             path,
             chunk_size,
             closed: Arc::new(AtomicBool::new(false)),
-        }
+        })
     }
 
     fn ensure_open(&self) -> Result<(), JadeError> {
@@ -201,22 +237,23 @@ impl JadeTransport for CallbackTransport {
         // Foreign callbacks are synchronous and can block. Running them on a
         // worker thread would park it for the duration; the blocking pool is
         // sized for exactly this.
-        tokio::task::spawn_blocking(move || {
-            for chunk in data.chunks(chunk_size) {
-                if closed.load(Ordering::SeqCst) {
-                    return Err(JadeError::from(JadeTransportErrorCode::Disconnected));
+        run_blocking(
+            "Jade write",
+            move || {
+                for chunk in data.chunks(chunk_size) {
+                    if closed.load(Ordering::SeqCst) {
+                        return Err(JadeError::from(JadeTransportErrorCode::Disconnected));
+                    }
+                    let result = callback.write_chunk(path.clone(), chunk.to_vec());
+                    if !result.success {
+                        return Err(to_error(result.error_code, result.error));
+                    }
                 }
-                let result = callback.write_chunk(path.clone(), chunk.to_vec());
-                if !result.success {
-                    return Err(to_error(result.error_code, result.error));
-                }
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+            callback_failure,
+        )
         .await
-        .map_err(|error| JadeError::IoError {
-            error_details: format!("write task failed: {error}"),
-        })?
     }
 
     async fn read_some(&self, timeout: Duration) -> Result<Vec<u8>, JadeError> {
@@ -226,39 +263,28 @@ impl JadeTransport for CallbackTransport {
         let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX)) as u32;
         let closed = Arc::clone(&self.closed);
 
-        tokio::task::spawn_blocking(move || {
-            let result = callback.read_chunk(path, timeout_ms);
-            // `close` cannot interrupt a `read_chunk` that has already entered
-            // the native layer, so re-check afterwards. Bytes that arrive for a
-            // released path are dropped rather than fed back to the parser.
-            if closed.load(Ordering::SeqCst) {
-                return Err(JadeError::from(JadeTransportErrorCode::Disconnected));
-            }
-            if !result.success {
-                return Err(to_error(result.error_code, result.error));
-            }
-            Ok(result.data)
-        })
+        run_blocking(
+            "Jade read",
+            move || {
+                let result = callback.read_chunk(path, timeout_ms);
+                // `close` cannot interrupt a `read_chunk` that has already entered
+                // the native layer, so re-check afterwards. Bytes that arrive for a
+                // released path are dropped rather than fed back to the parser.
+                if closed.load(Ordering::SeqCst) {
+                    return Err(JadeError::from(JadeTransportErrorCode::Disconnected));
+                }
+                if !result.success {
+                    return Err(to_error(result.error_code, result.error));
+                }
+                Ok(result.data)
+            },
+            callback_failure,
+        )
         .await
-        .map_err(|error| JadeError::IoError {
-            error_details: format!("read task failed: {error}"),
-        })?
     }
 
     async fn close(&self) -> Result<(), JadeError> {
         self.closed.store(true, Ordering::SeqCst);
-        let callback = Arc::clone(&self.callback);
-        let path = self.path.clone();
-        tokio::task::spawn_blocking(move || {
-            let result = callback.close_device(path);
-            if !result.success {
-                return Err(to_error(result.error_code, result.error));
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|error| JadeError::IoError {
-            error_details: format!("close task failed: {error}"),
-        })?
+        close_device(Arc::clone(&self.callback), self.path.clone()).await
     }
 }

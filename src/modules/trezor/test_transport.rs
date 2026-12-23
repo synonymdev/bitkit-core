@@ -39,15 +39,26 @@ pub(super) struct TestTransport {
 
 impl TestTransport {
     pub fn manager(exchanges: Vec<Exchange>) -> (TrezorManager, Self) {
+        Self::manager_with_ui(exchanges, None)
+    }
+
+    /// Like `manager`, with a UI callback wired to the device as `connect` does.
+    pub fn manager_with_ui(
+        exchanges: Vec<Exchange>,
+        ui_callback: Option<Arc<dyn trezor_connect_rs::TrezorUiCallback>>,
+    ) -> (TrezorManager, Self) {
         let transport = Self {
             exchanges: Arc::new(Mutex::new(exchanges.into())),
             ..Self::default()
         };
-        let device = ConnectedDevice::new(
+        let mut device = ConnectedDevice::new(
             DeviceInfo::new_usb("test".into(), 0x1209, 0x53c1),
             Box::new(transport.clone()),
             "test-session".into(),
         );
+        if let Some(ui_callback) = ui_callback {
+            device.set_ui_callback(ui_callback);
+        }
         (TrezorManager::with_test_device(device), transport)
     }
 

@@ -4,6 +4,8 @@
 //! On Android/iOS, this uses a callback-based transport implemented natively.
 
 use base64::{engine::general_purpose, Engine as _};
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -14,7 +16,7 @@ use crate::modules::trezor::{
     TrezorTransportType, TrezorVerifyMessageParams, WalletSelection,
 };
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 use crate::modules::trezor::encode_callback_transport_error;
 
 // Desktop: use full trezor-connect-rs
@@ -27,9 +29,15 @@ use trezor_connect_rs::{
 // Mobile: use callback transport from trezor-connect-rs
 #[cfg(any(target_os = "android", target_os = "ios"))]
 use trezor_connect_rs::{
-    CallbackDeviceInfo, CallbackMessageResult, CallbackReadResult, CallbackResult,
     CallbackTransport, ConnectedDevice, GetAddressParams, GetPublicKeyParams, SignMessageParams,
-    SignTxParams, Transport, TransportCallback, VerifyMessageParams,
+    SignTxParams, Transport, VerifyMessageParams,
+};
+
+// The callback adapter is also built for host tests.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+use trezor_connect_rs::{
+    CallbackDeviceInfo, CallbackMessageResult, CallbackReadResult, CallbackResult,
+    TransportCallback,
 };
 
 #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -213,17 +221,95 @@ pub(crate) struct CachedNativeDevice {
     pub(crate) name: Option<String>,
 }
 
-/// Adapter that implements trezor_connect_rs::TransportCallback using the UniFFI callback.
-/// This bridges the trezor-connect-rs library with the native Kotlin/Swift callback.
-#[cfg(any(target_os = "android", target_os = "ios"))]
-struct CallbackAdapter {
-    callback: Arc<dyn crate::TrezorTransportCallback>,
+/// Calls one method of a native (Kotlin/Swift) callback and contains a panic
+/// in it.
+///
+/// When the foreign implementation throws, UniFFI's generated code panics on
+/// the calling thread, because these callback methods have no error type to
+/// carry the exception. That thread can be one trezor-connect-rs owns, or the
+/// panic can unwind through the library's connection state. `on_panic` builds
+/// the value the caller reads as a failure of this one call.
+fn guard_callback<T>(
+    method: &str,
+    call: impl FnOnce() -> T,
+    on_panic: impl FnOnce(String) -> T,
+) -> T {
+    // `catch_unwind` directly rather than `catch_panic`, so each panic is
+    // logged once, with the method named: the library retries some calls tens
+    // of times per operation.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(call)) {
+        Ok(value) => value,
+        Err(payload) => {
+            let message = format!(
+                "Trezor {method} callback panicked: {}",
+                crate::ffi_guard::panic_message(payload.as_ref())
+            );
+            log::error!("{message}");
+            on_panic(message)
+        }
+    }
 }
 
-#[cfg(any(target_os = "android", target_os = "ios"))]
+/// Chunk size reported to trezor-connect-rs when `get_chunk_size` panics.
+///
+/// The library has no error channel for this call and uses the value in
+/// unchecked arithmetic (`chunk_size - 3`, `chunk_size - header`), so `0` would
+/// underflow there. 64 is the smallest size a supported transport uses (USB).
+/// It is never used to frame data: see `CallbackAdapter::chunk_size_unknown`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+const FALLBACK_CHUNK_SIZE: u32 = 64;
+
+/// Adapter that implements trezor_connect_rs::TransportCallback using the UniFFI callback.
+/// This bridges the trezor-connect-rs library with the native Kotlin/Swift callback.
+///
+/// Every native call goes through `guard_callback`, so an exception thrown by
+/// the app's implementation becomes the failure value of that call.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) struct CallbackAdapter {
+    callback: Arc<dyn crate::TrezorTransportCallback>,
+    /// Set while the last `get_chunk_size` call panicked. The library got
+    /// `FALLBACK_CHUNK_SIZE` instead of the real size, so chunk reads and
+    /// writes are refused until a later `get_chunk_size` succeeds: nothing is
+    /// sent to or parsed from the device with a guessed framing. The library
+    /// asks for the chunk size at the start of each chunked exchange, so one
+    /// good answer clears it.
+    chunk_size_unknown: AtomicBool,
+    /// The connection attempt this adapter was made for.
+    attempt: PendingConnect,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl CallbackAdapter {
+    pub(super) fn new(
+        callback: Arc<dyn crate::TrezorTransportCallback>,
+        attempt: PendingConnect,
+    ) -> Self {
+        Self {
+            callback,
+            chunk_size_unknown: AtomicBool::new(false),
+            attempt,
+        }
+    }
+
+    /// The error for a chunk read or write refused because the chunk size is
+    /// unknown, or `None` when chunk I/O may proceed.
+    fn chunk_io_refusal(&self, method: &str) -> Option<String> {
+        self.chunk_size_unknown.load(Ordering::SeqCst).then(|| {
+            format!("Trezor {method} refused: the get_chunk_size callback failed, so the chunk size is unknown")
+        })
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
 impl TransportCallback for CallbackAdapter {
     fn enumerate_devices(&self) -> Vec<CallbackDeviceInfo> {
-        let devices = self.callback.enumerate_devices();
+        // A panic reads as "no devices": the library then reports the device
+        // as not found.
+        let devices = guard_callback(
+            "enumerate_devices",
+            || self.callback.enumerate_devices(),
+            |_| Vec::new(),
+        );
         devices
             .into_iter()
             .map(|d| CallbackDeviceInfo {
@@ -237,40 +323,135 @@ impl TransportCallback for CallbackAdapter {
     }
 
     fn open_device(&self, path: &str) -> CallbackResult {
-        let result = self.callback.open_device(path.to_string());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
-        }
+        self.attempt
+            .call_device(|| {
+                guard_callback(
+                    "open_device",
+                    || {
+                        let result = self.callback.open_device(path.to_string());
+                        CallbackResult {
+                            success: result.success,
+                            error: encode_callback_transport_error(result.error, result.error_code),
+                        }
+                    },
+                    |error| CallbackResult {
+                        success: false,
+                        error,
+                    },
+                )
+            })
+            .unwrap_or_else(|| CallbackResult {
+                success: false,
+                error: CONNECT_CANCELLED.to_string(),
+            })
     }
 
     fn close_device(&self, path: &str) -> CallbackResult {
-        let result = self.callback.close_device(path.to_string());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
-        }
+        self.attempt
+            .call_device(|| {
+                guard_callback(
+                    "close_device",
+                    || {
+                        let result = self.callback.close_device(path.to_string());
+                        // `CallbackTransport::release` drops this result, so log a
+                        // refused close here or the reason the handle stayed open is lost.
+                        if !result.success {
+                            log::warn!("[trezor] close_device({path}) failed: {}", result.error);
+                        }
+                        CallbackResult {
+                            success: result.success,
+                            error: encode_callback_transport_error(result.error, result.error_code),
+                        }
+                    },
+                    |error| CallbackResult {
+                        success: false,
+                        error,
+                    },
+                )
+            })
+            .unwrap_or_else(|| CallbackResult {
+                success: false,
+                error: CONNECT_CANCELLED.to_string(),
+            })
     }
 
     fn read_chunk(&self, path: &str) -> CallbackReadResult {
-        let result = self.callback.read_chunk(path.to_string());
-        CallbackReadResult {
-            success: result.success,
-            data: result.data,
-            error: encode_callback_transport_error(result.error, result.error_code),
+        if let Some(error) = self.chunk_io_refusal("read_chunk") {
+            return CallbackReadResult {
+                success: false,
+                data: Vec::new(),
+                error,
+            };
         }
+        self.attempt
+            .call_device(|| {
+                guard_callback(
+                    "read_chunk",
+                    || {
+                        let result = self.callback.read_chunk(path.to_string());
+                        CallbackReadResult {
+                            success: result.success,
+                            data: result.data,
+                            error: encode_callback_transport_error(result.error, result.error_code),
+                        }
+                    },
+                    |error| CallbackReadResult {
+                        success: false,
+                        data: Vec::new(),
+                        error,
+                    },
+                )
+            })
+            .unwrap_or_else(|| CallbackReadResult {
+                success: false,
+                data: Vec::new(),
+                error: CONNECT_CANCELLED.to_string(),
+            })
     }
 
     fn write_chunk(&self, path: &str, data: &[u8]) -> CallbackResult {
-        let result = self.callback.write_chunk(path.to_string(), data.to_vec());
-        CallbackResult {
-            success: result.success,
-            error: encode_callback_transport_error(result.error, result.error_code),
+        if let Some(error) = self.chunk_io_refusal("write_chunk") {
+            return CallbackResult {
+                success: false,
+                error,
+            };
         }
+        self.attempt
+            .call_device(|| {
+                guard_callback(
+                    "write_chunk",
+                    || {
+                        let result = self.callback.write_chunk(path.to_string(), data.to_vec());
+                        CallbackResult {
+                            success: result.success,
+                            error: encode_callback_transport_error(result.error, result.error_code),
+                        }
+                    },
+                    |error| CallbackResult {
+                        success: false,
+                        error,
+                    },
+                )
+            })
+            .unwrap_or_else(|| CallbackResult {
+                success: false,
+                error: CONNECT_CANCELLED.to_string(),
+            })
     }
 
     fn get_chunk_size(&self, path: &str) -> u32 {
-        self.callback.get_chunk_size(path.to_string())
+        // No error can be returned here. A panic yields `FALLBACK_CHUNK_SIZE`
+        // (safe for the library's arithmetic) and makes the chunk reads and
+        // writes that follow fail, so the operation ends with a transport
+        // error instead of exchanging data framed with a guessed size.
+        let size = guard_callback(
+            "get_chunk_size",
+            || Some(self.callback.get_chunk_size(path.to_string())),
+            |_| None,
+        );
+        self.chunk_size_unknown
+            .store(size.is_none(), Ordering::SeqCst);
+        size.unwrap_or(FALLBACK_CHUNK_SIZE)
     }
 
     fn call_message(
@@ -279,38 +460,404 @@ impl TransportCallback for CallbackAdapter {
         message_type: u16,
         data: &[u8],
     ) -> Option<CallbackMessageResult> {
-        // Call the native layer's call_message implementation
-        let result = self
-            .callback
-            .call_message(path.to_string(), message_type, data.to_vec());
+        // A panic must not read as `None`: that means "not supported" and makes
+        // the library fall back to Protocol V1 chunks. Report a failed call.
+        self.attempt
+            .call_device(|| {
+                guard_callback(
+                    "call_message",
+                    || {
+                        // Call the native layer's call_message implementation
+                        let result = self.callback.call_message(
+                            path.to_string(),
+                            message_type,
+                            data.to_vec(),
+                        );
 
-        // Convert from TrezorCallMessageResult to CallbackMessageResult
-        result.map(|r| CallbackMessageResult {
-            success: r.success,
-            message_type: r.message_type,
-            data: r.data,
-            error: encode_callback_transport_error(r.error, r.error_code),
-        })
+                        // Convert from TrezorCallMessageResult to CallbackMessageResult
+                        result.map(|r| CallbackMessageResult {
+                            success: r.success,
+                            message_type: r.message_type,
+                            data: r.data,
+                            error: encode_callback_transport_error(r.error, r.error_code),
+                        })
+                    },
+                    |error| {
+                        Some(CallbackMessageResult {
+                            success: false,
+                            message_type: 0,
+                            data: Vec::new(),
+                            error,
+                        })
+                    },
+                )
+            })
+            .unwrap_or_else(|| {
+                Some(CallbackMessageResult {
+                    success: false,
+                    message_type: 0,
+                    data: Vec::new(),
+                    error: CONNECT_CANCELLED.to_string(),
+                })
+            })
     }
 
     fn get_pairing_code(&self) -> String {
-        // Call the native layer to get the pairing code from the user
-        self.callback.get_pairing_code()
+        // Call the native layer to get the pairing code from the user.
+        // A panic yields the empty string, which the library reads as "pairing
+        // cancelled by user" and aborts the pairing. No code is ever made up.
+        if self.attempt.is_cancelled() {
+            return String::new();
+        }
+        guard_callback(
+            "get_pairing_code",
+            || self.callback.get_pairing_code(),
+            |_| String::new(),
+        )
     }
 
     fn save_thp_credential(&self, device_id: &str, credential_json: &str) -> bool {
-        self.callback
-            .save_thp_credential(device_id.to_string(), credential_json.to_string())
+        // Held while the app stores it, so the next connect to the path starts
+        // after this and what it saves stays.
+        let _running = self.attempt.device_call.try_lock();
+        // The library clears a credential by saving an empty one after its
+        // retries failed, which for a cancelled attempt says nothing about it.
+        // A completed pairing is kept, unless a newer connect to the path has
+        // started and may save its own.
+        let cancelled = self.attempt.is_cancelled();
+        if (credential_json.is_empty() && cancelled) || self.attempt.is_superseded() {
+            return false;
+        }
+        // A panic reads as "not saved".
+        guard_callback(
+            "save_thp_credential",
+            || {
+                self.callback
+                    .save_thp_credential(device_id.to_string(), credential_json.to_string())
+            },
+            |_| false,
+        )
     }
 
     fn load_thp_credential(&self, device_id: &str) -> Option<String> {
-        self.callback.load_thp_credential(device_id.to_string())
+        // A panic reads as "no stored credential": the library then runs a
+        // fresh pairing, which the user confirms on the device.
+        guard_callback(
+            "load_thp_credential",
+            || self.callback.load_thp_credential(device_id.to_string()),
+            |_| None,
+        )
     }
 
     fn log_debug(&self, tag: &str, message: &str) {
-        self.callback
-            .log_debug(tag.to_string(), message.to_string());
+        guard_callback(
+            "log_debug",
+            || {
+                self.callback
+                    .log_debug(tag.to_string(), message.to_string())
+            },
+            |_| (),
+        );
     }
+}
+
+/// `enumerate_devices` for `scan`: a panicking callback is a transport error,
+/// not an empty scan.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn enumerate_native_devices(
+    callback: &dyn crate::TrezorTransportCallback,
+) -> Result<Vec<crate::NativeDeviceInfo>, TrezorError> {
+    guard_callback(
+        "enumerate_devices",
+        || Ok(callback.enumerate_devices()),
+        |error_details| Err(TrezorError::TransportError { error_details }),
+    )
+}
+
+/// Orders the connections and closes of native Trezor devices. The app keys its
+/// handles by path, so a close for a path closes whichever session uses it by
+/// then.
+///
+/// `pending` is locked while a native device is being closed, and a new attempt
+/// waits for that before it opens anything. It is not locked while connecting:
+/// pairing and silent devices can take minutes, and the apps call `disconnect`
+/// during that time to end the attempt.
+///
+/// Lock order: `connected_device`, `pending`, `connected_path`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[derive(Default)]
+pub(super) struct NativeSessions {
+    /// The attempts still connecting. `disconnect` cancels one by removing it.
+    pending: Mutex<Vec<PendingConnect>>,
+    /// Cancelled attempts that may still be in a native call or save a pairing.
+    cancelled: std::sync::Mutex<Vec<PendingConnect>>,
+}
+
+/// The error of every native call a cancelled attempt still makes. The attempt
+/// itself ends with `TrezorError::UserCancelled`: the apps connect again after a
+/// connection error, not after a cancel.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+const CONNECT_CANCELLED: &str = "Connection cancelled";
+
+/// One `connect` call, from before it opens the device.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+#[derive(Clone)]
+pub(super) struct PendingConnect {
+    path: String,
+    /// Set by `disconnect`. The library may still be in a handshake then, with
+    /// retries that close and reopen the path, so `CallbackAdapter` refuses its
+    /// native calls from there on: the path may belong to a newer attempt. Also
+    /// tells two attempts for a path apart.
+    cancelled: Arc<AtomicBool>,
+    /// Locked while a native call that uses the device or saves its credential
+    /// runs.
+    device_call: Arc<Mutex<()>>,
+    /// Set on a cancelled attempt when a new connect to its path begins.
+    superseded: Arc<AtomicBool>,
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl PendingConnect {
+    pub(super) fn new(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            cancelled: Arc::default(),
+            device_call: Arc::default(),
+            superseded: Arc::default(),
+        }
+    }
+
+    fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::SeqCst)
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Runs a native call that uses the device, or returns `None` when the
+    /// attempt was cancelled. The library makes one call at a time, so only a
+    /// `settle` waiting for a cancelled attempt can hold the lock already.
+    fn call_device<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
+        let _running = self.device_call.try_lock();
+        (!self.is_cancelled()).then(call)
+    }
+}
+
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+impl NativeSessions {
+    /// `register` followed by `settle`, as `connect` does once its checks pass.
+    #[cfg(test)]
+    pub(super) async fn begin(&self, attempt: &PendingConnect) {
+        // Registered before the second wait, so `disconnect` can cancel it.
+        self.register(attempt).await;
+        self.settle(attempt).await;
+    }
+
+    /// From here on `disconnect` cancels `attempt`.
+    pub(super) async fn register(&self, attempt: &PendingConnect) {
+        self.pending.lock().await.push(attempt.clone());
+    }
+
+    /// Supersedes the cancelled attempts for the same path and waits for the
+    /// native call they are still in, before `attempt` opens its device.
+    /// Closing the device does not end every call, so this can take as long as
+    /// the app's own timeout for it, for example for a USB permission or a
+    /// Bluetooth bond.
+    pub(super) async fn settle(&self, attempt: &PendingConnect) {
+        let ending: Vec<PendingConnect> = {
+            let mut cancelled = self.lock_cancelled();
+            // `disconnect` may have cancelled `attempt` itself already.
+            let others = cancelled.iter().filter(|other| {
+                other.path == attempt.path && !Arc::ptr_eq(&other.cancelled, &attempt.cancelled)
+            });
+            for other in others {
+                other.superseded.store(true, Ordering::SeqCst);
+            }
+            // Kept while its adapter may still save a pairing that is not
+            // superseded, or is in a native call.
+            cancelled.retain(|other| {
+                let alive = Arc::strong_count(&other.device_call) > 1;
+                alive && (!other.is_superseded() || other.device_call.try_lock().is_err())
+            });
+            let same_path = cancelled.iter().filter(|other| other.path == attempt.path);
+            same_path.cloned().collect()
+        };
+        for other in ending {
+            drop(other.device_call.lock().await);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn cancelled_count(&self) -> usize {
+        self.lock_cancelled().len()
+    }
+
+    fn lock_cancelled(&self) -> std::sync::MutexGuard<'_, Vec<PendingConnect>> {
+        crate::ffi_guard::lock_or_recover(&self.cancelled, "cancelled Trezor connects")
+    }
+
+    /// Stores the session of an attempt that succeeded, or closes the device and
+    /// returns an error when `disconnect` was called in the meantime.
+    pub(super) async fn publish(
+        &self,
+        attempt: PendingConnect,
+        device: ConnectedDevice,
+        connected_device: &Mutex<Option<ConnectedDevice>>,
+        connected_path: &Mutex<Option<String>>,
+        callback: &dyn crate::TrezorTransportCallback,
+    ) -> Result<(), TrezorError> {
+        let mut connected_device = connected_device.lock().await;
+        let mut pending = self.pending.lock().await;
+        let mut connected_path = connected_path.lock().await;
+        if !remove_attempt(&mut pending, &attempt) {
+            close_if_unused(&pending, connected_path.as_deref(), attempt.path, callback);
+            return Err(TrezorError::UserCancelled);
+        }
+        *connected_device = Some(device);
+        *connected_path = Some(attempt.path);
+        Ok(())
+    }
+
+    /// Removes an attempt that failed with no transport callback to close its
+    /// device with. Returns `error`, or the cancellation when `disconnect`
+    /// ended the attempt.
+    pub(super) async fn withdraw(
+        &self,
+        attempt: PendingConnect,
+        error: TrezorError,
+    ) -> TrezorError {
+        let mut pending = self.pending.lock().await;
+        if remove_attempt(&mut pending, &attempt) {
+            error
+        } else {
+            TrezorError::UserCancelled
+        }
+    }
+
+    /// Closes the native device of an attempt that failed, so the next connect
+    /// does not find it held. Returns the error for the caller: `error`, or the
+    /// cancellation when `disconnect` ended the attempt.
+    pub(super) async fn abandon(
+        &self,
+        attempt: PendingConnect,
+        error: TrezorError,
+        connected_path: &Mutex<Option<String>>,
+        callback: &dyn crate::TrezorTransportCallback,
+    ) -> TrezorError {
+        let mut pending = self.pending.lock().await;
+        let was_pending = remove_attempt(&mut pending, &attempt);
+        let connected_path = connected_path.lock().await;
+        close_if_unused(&pending, connected_path.as_deref(), attempt.path, callback);
+        if was_pending {
+            error
+        } else {
+            TrezorError::UserCancelled
+        }
+    }
+
+    /// Cancels the pending attempts, closes their devices and the stored one, and
+    /// releases the stored session.
+    ///
+    /// The close comes before the release: `CallbackTransport::release` also
+    /// closes the device but drops the result, and a close after a failed one
+    /// finds no open handle and reports success, so closing first is the only
+    /// way the caller learns that the close failed.
+    pub(super) async fn disconnect(
+        &self,
+        connected_device: &Mutex<Option<ConnectedDevice>>,
+        connected_path: &Mutex<Option<String>>,
+        callback: Option<&dyn crate::TrezorTransportCallback>,
+    ) -> Result<(), TrezorError> {
+        let mut connected_device = connected_device.lock().await;
+        let mut pending = self.pending.lock().await;
+        let mut paths: Vec<String> = connected_path.lock().await.take().into_iter().collect();
+        for attempt in pending.drain(..) {
+            attempt.cancelled.store(true, Ordering::SeqCst);
+            if !paths.contains(&attempt.path) {
+                paths.push(attempt.path.clone());
+            }
+            self.lock_cancelled().push(attempt);
+        }
+
+        let mut result = Ok(());
+        if let Some(callback) = callback {
+            for path in paths {
+                result = result.and(close_native_device(callback, path));
+            }
+        }
+        if let Some(mut device) = connected_device.take() {
+            result = result.and(device.disconnect().await.map_err(TrezorError::from));
+        }
+        result
+    }
+}
+
+/// Removes `attempt` and returns whether it was still pending.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn remove_attempt(pending: &mut Vec<PendingConnect>, attempt: &PendingConnect) -> bool {
+    let before = pending.len();
+    pending.retain(|other| !Arc::ptr_eq(&other.cancelled, &attempt.cancelled));
+    pending.len() != before
+}
+
+/// Closes `path` for an attempt that ended without a session, unless the stored
+/// session or another attempt uses the handle.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+fn close_if_unused(
+    pending: &[PendingConnect],
+    connected_path: Option<&str>,
+    path: String,
+    callback: &dyn crate::TrezorTransportCallback,
+) {
+    if connected_path == Some(path.as_str()) || pending.iter().any(|other| other.path == path) {
+        return;
+    }
+    if let Err(error) = close_native_device(callback, path) {
+        log::warn!("[trezor] closing after a failed connect: {error}");
+    }
+}
+
+/// `close_device` for `disconnect`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn close_native_device(
+    callback: &dyn crate::TrezorTransportCallback,
+    path: String,
+) -> Result<(), TrezorError> {
+    guard_callback(
+        "close_device",
+        || {
+            let result = callback.close_device(path);
+            if !result.success {
+                return Err(TrezorError::ConnectionError {
+                    error_details: result.error,
+                });
+            }
+            Ok(())
+        },
+        |error_details| Err(TrezorError::ConnectionError { error_details }),
+    )
+}
+
+/// Clears a device's stored THP credential for `clear_credentials`.
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+pub(super) fn clear_native_credential(
+    callback: &dyn crate::TrezorTransportCallback,
+    device_id: &str,
+) -> Result<(), TrezorError> {
+    guard_callback(
+        "save_thp_credential",
+        || {
+            let success = callback.save_thp_credential(device_id.to_string(), "".to_string());
+            if !success {
+                return Err(TrezorError::IoError {
+                    error_details: format!("Failed to clear credentials for device: {}", device_id),
+                });
+            }
+            Ok(())
+        },
+        |error_details| Err(TrezorError::IoError { error_details }),
+    )
 }
 
 /// Adapter bridging bitkit-core's UniFFI-exported `TrezorUiCallback` to
@@ -322,13 +869,22 @@ impl TransportCallback for CallbackAdapter {
 /// Passphrase: a pure pass-through. Both traits return the same upstream
 /// `PassphraseResponse` type — bitkit-core attaches UniFFI scaffolding to it
 /// via `#[uniffi::remote(Enum)]` (see `callbacks.rs`).
+///
+/// A panicking callback (the app's implementation threw) is a cancel for both:
+/// the operation ends with `PinCancelled` / `PassphraseCancelled`. It is never
+/// an answer sent to the device. `PassphraseResponse::Standard` in particular
+/// would open the standard wallet in place of the one the user meant.
 pub(super) struct UiCallbackAdapter {
     pub(super) callback: Arc<dyn crate::TrezorUiCallback>,
 }
 
 impl trezor_connect_rs::TrezorUiCallback for UiCallbackAdapter {
     fn on_pin_request(&self) -> Option<String> {
-        let result = self.callback.on_pin_request();
+        let result = guard_callback(
+            "on_pin_request",
+            || Some(self.callback.on_pin_request()),
+            |_| None,
+        )?;
         if result.is_empty() {
             None
         } else {
@@ -337,7 +893,11 @@ impl trezor_connect_rs::TrezorUiCallback for UiCallbackAdapter {
     }
 
     fn on_passphrase_request(&self, on_device: bool) -> trezor_connect_rs::PassphraseResponse {
-        self.callback.on_passphrase_request(on_device)
+        guard_callback(
+            "on_passphrase_request",
+            || self.callback.on_passphrase_request(on_device),
+            |_| trezor_connect_rs::PassphraseResponse::Cancel,
+        )
     }
 }
 
@@ -370,6 +930,10 @@ pub struct TrezorManager {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     connected_device: Mutex<Option<ConnectedDevice>>,
 
+    /// Orders native closes and connection attempts (mobile only)
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    native_sessions: NativeSessions,
+
     /// Initialization state
     initialized: Mutex<bool>,
 }
@@ -390,6 +954,8 @@ impl TrezorManager {
             connected_path: Mutex::new(None),
             #[cfg(any(target_os = "android", target_os = "ios"))]
             connected_device: Mutex::new(None),
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            native_sessions: NativeSessions::default(),
             initialized: Mutex::new(false),
         }
     }
@@ -460,7 +1026,7 @@ impl TrezorManager {
 
             let callback = get_transport_callback().ok_or(TrezorError::NotInitialized)?;
 
-            let native_devices = callback.enumerate_devices();
+            let native_devices = enumerate_native_devices(callback.as_ref())?;
 
             // Cache the device list
             let mut device_list = self.native_device_list.lock().await;
@@ -561,31 +1127,51 @@ impl TrezorManager {
         device_id: &str,
         selection: WalletSelection,
     ) -> Result<TrezorFeatures, TrezorError> {
-        if !*self.initialized.lock().await {
-            return Err(TrezorError::NotInitialized);
-        }
-
         // Mobile: Use callback-based connection
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             use crate::get_transport_callback;
 
-            let callback = get_transport_callback().ok_or(TrezorError::NotInitialized)?;
+            // Registered before anything else, so a `disconnect` from now on
+            // cancels this connect. The cached device's path is `device_id`.
+            let attempt = PendingConnect::new(device_id);
+            let callback = get_transport_callback();
+            self.native_sessions.register(&attempt).await;
 
-            // Find the device in cached list
-            let device = {
+            let target = async {
+                if !*self.initialized.lock().await {
+                    return Err(TrezorError::NotInitialized);
+                }
+                let callback = callback.ok_or(TrezorError::NotInitialized)?;
+
+                // Find the device in cached list
                 let device_list = self.native_device_list.lock().await;
-                device_list
+                let device = device_list
                     .iter()
                     .find(|d| d.path == device_id)
                     .cloned()
-                    .ok_or(TrezorError::DeviceNotFound)?
+                    .ok_or(TrezorError::DeviceNotFound)?;
+                Ok((callback, device))
+            }
+            .await;
+            let (callback, device) = match (target, callback) {
+                (Ok(target), _) => target,
+                // Closes the path if no one else uses it: another attempt's
+                // `abandon` skips the close while this one is pending.
+                (Err(error), Some(callback)) => {
+                    return Err(self
+                        .native_sessions
+                        .abandon(attempt, error, &self.connected_path, callback.as_ref())
+                        .await);
+                }
+                (Err(error), None) => {
+                    return Err(self.native_sessions.withdraw(attempt, error).await);
+                }
             };
+            self.native_sessions.settle(&attempt).await;
 
             // Create transport and connect - this will be reused for all operations
-            let adapter = Arc::new(CallbackAdapter {
-                callback: callback.clone(),
-            });
+            let adapter = Arc::new(CallbackAdapter::new(callback.clone(), attempt.clone()));
             // Bind the selected wallet's passphrase to the THP session that
             // acquire() creates. On THP devices the passphrase is set at session
             // creation, not via a mid-operation prompt. We hold our copy in
@@ -595,19 +1181,33 @@ impl TrezorManager {
             let mut transport = CallbackTransport::new(adapter)
                 .with_app_identity("Bitkit", "Bitkit")
                 .with_session_passphrase(session_passphrase.to_string(), session_on_device);
-            transport.init().await.map_err(TrezorError::from)?;
+            if let Err(error) = transport.init().await {
+                return Err(self
+                    .native_sessions
+                    .abandon(
+                        attempt,
+                        TrezorError::from(error),
+                        &self.connected_path,
+                        callback.as_ref(),
+                    )
+                    .await);
+            }
 
             // Acquire a session (this triggers THP handshake for BLE)
-            let session = transport
-                .acquire(&device.path, None)
-                .await
-                .map_err(TrezorError::from)?;
-
-            // Store connected path
-            {
-                let mut connected_path = self.connected_path.lock().await;
-                *connected_path = Some(device.path.clone());
-            }
+            let session = match transport.acquire(&device.path, None).await {
+                Ok(session) => session,
+                Err(error) => {
+                    return Err(self
+                        .native_sessions
+                        .abandon(
+                            attempt,
+                            TrezorError::from(error),
+                            &self.connected_path,
+                            callback.as_ref(),
+                        )
+                        .await);
+                }
+            };
 
             // Determine transport type from cached device info
             let transport_type = match device.transport_type {
@@ -648,13 +1248,33 @@ impl TrezorManager {
                 connected.set_ui_callback(adapter);
             }
 
-            let features = connected.initialize().await.map_err(TrezorError::from)?;
+            let features = match connected.initialize().await {
+                Ok(features) => features,
+                Err(error) => {
+                    // Nothing was stored yet, so a device connected before this
+                    // attempt stays the reported and the used one.
+                    return Err(self
+                        .native_sessions
+                        .abandon(
+                            attempt,
+                            TrezorError::from(error),
+                            &self.connected_path,
+                            callback.as_ref(),
+                        )
+                        .await);
+                }
+            };
 
-            // Store the connected device for reuse
-            {
-                let mut stored_device = self.connected_device.lock().await;
-                *stored_device = Some(connected);
-            }
+            // Store the connected device and its path only once it is usable.
+            self.native_sessions
+                .publish(
+                    attempt,
+                    connected,
+                    &self.connected_device,
+                    &self.connected_path,
+                    callback.as_ref(),
+                )
+                .await?;
 
             Ok(TrezorFeatures::from(features))
         }
@@ -662,6 +1282,10 @@ impl TrezorManager {
         // Desktop: Use trezor-connect-rs
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            if !*self.initialized.lock().await {
+                return Err(TrezorError::NotInitialized);
+            }
+
             // Desktop binds the passphrase through the UI callback
             // (on_passphrase_request), not at connect time, so the selection is
             // not consumed on this path.
@@ -845,33 +1469,22 @@ impl TrezorManager {
 
     /// Disconnect from the currently connected device.
     pub async fn disconnect(&self) -> Result<(), TrezorError> {
-        // Clear stored connected device (both mobile and desktop)
-        {
-            let mut connected_device = self.connected_device.lock().await;
-            if let Some(mut device) = connected_device.take() {
-                device.disconnect().await.map_err(TrezorError::from)?;
-            }
-        }
-
-        // Mobile: Also clear connected path and close native device
+        // Mobile: close the native device as well.
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
-            use crate::get_transport_callback;
-
-            let mut connected_path = self.connected_path.lock().await;
-            if let Some(path) = connected_path.take() {
-                if let Some(callback) = get_transport_callback() {
-                    let result = callback.close_device(path);
-                    if !result.success {
-                        return Err(TrezorError::ConnectionError {
-                            error_details: result.error,
-                        });
-                    }
-                }
-            }
+            let callback = crate::get_transport_callback().map(|callback| callback.as_ref());
+            self.native_sessions
+                .disconnect(&self.connected_device, &self.connected_path, callback)
+                .await
         }
 
-        Ok(())
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        {
+            if let Some(mut device) = self.connected_device.lock().await.take() {
+                device.disconnect().await.map_err(TrezorError::from)?;
+            }
+            Ok(())
+        }
     }
 
     /// Get the currently connected device info.
@@ -976,13 +1589,7 @@ impl TrezorManager {
             // to clear, or we can define a new method. For now, we'll save empty
             // credentials which the native layer should interpret as deletion.
             // Alternatively, the native layer can implement a dedicated delete method.
-            let success = callback.save_thp_credential(device_id.to_string(), "".to_string());
-            if !success {
-                return Err(TrezorError::IoError {
-                    error_details: format!("Failed to clear credentials for device: {}", device_id),
-                });
-            }
-            Ok(())
+            clear_native_credential(callback.as_ref(), device_id)
         }
 
         // Desktop: Clear credentials from the credential store
