@@ -718,6 +718,43 @@ mod tests {
         assert!(started.elapsed() < ELECTRUM_TIMEOUT * 4);
     }
 
+    /// What a send waits for before it fails with nothing handed over, against a server
+    /// that takes connections and never answers. The numbers are in the comment on
+    /// `live_source`.
+    #[test]
+    #[ignore = "takes 20 s: measures the timeouts of a server that never answers"]
+    fn a_server_that_never_answers_fails_a_send_in_one_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("tcp://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for stream in listener.incoming() {
+                held.push(stream);
+            }
+        });
+        // No kept connection: the wallet connects first.
+        let started = std::time::Instant::now();
+        let error = connect_electrum(&url, Network::Regtest).err().unwrap();
+        let cold = started.elapsed();
+        assert!(needs_reconnect(&error), "{error:?}");
+        assert!(cold < ELECTRUM_TIMEOUT + Duration::from_secs(2), "{cold:?}");
+
+        // A kept connection: the one opened for the broadcast gets no answer, and a
+        // timeout is not tried again.
+        let started = std::time::Instant::now();
+        let error = connect_without_retries(&url)
+            .map_err(|error| map_connect_error(&error))
+            .and_then(|client| client.ping().map_err(|error| map_electrum_error(&error)))
+            .unwrap_err();
+        let kept = started.elapsed();
+        assert_eq!(error, OnchainWalletError::Timeout);
+        assert!(kept < ELECTRUM_TIMEOUT + Duration::from_secs(2), "{kept:?}");
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!("cold {cold:?}, kept {kept:?}\n"),
+        );
+    }
+
     /// A server that speaks enough Electrum to connect to, on a local port. It counts the
     /// broadcast requests it reads and what it does with each is up to `on_broadcast`:
     /// `None` closes the connection without an answer.
