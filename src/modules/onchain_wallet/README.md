@@ -41,6 +41,11 @@ when (val sent = prepared.broadcast()) {
     is OnchainSendResult.Unknown -> showPending(sent.txid) // counted as sent; a sync settles it
 }
 
+// After a sync: offer a retry for what a server lost. Never retry with a new send.
+wallet.listPendingBroadcasts()
+    .filter { it.state == OnchainBroadcastState.DROPPED }
+    .forEach { offerRetry(it.txid) } // rebroadcastTransaction, bumpFeeByRbf or dismissDroppedBroadcast
+
 wallet.stop()
 ```
 
@@ -154,8 +159,9 @@ All amounts are satoshis. A fee rate is `OnchainFeeRate(sat_per_kwu)`: 250 is 1 
 | `accelerate_by_cpfp(txid, fee_rate, destination_address)`, `prepare_accelerate_by_cpfp` | spends the wallet's outputs of a pending transaction, incoming ones included, in a child, or prepares that child |
 | `calculate_cpfp_fee_rate(parent_txid, urgent, destination_address)`, `calculate_cpfp_fee_rate_for_target` | the child's rate that brings the package to the server's estimate (2 blocks when urgent, else 6) or to a given rate |
 | `estimate_fee_rates(target_blocks)` | the server's estimates, asked for now; `fee_rate` is `None` where the server has none |
-| `rebroadcast_transaction(txid)` | hands a pending transaction to the server again, unchanged |
-| `list_pending_broadcasts()` | the wallet's own transactions that are not confirmed yet |
+| `rebroadcast_transaction(txid)` | hands a pending or dropped transaction to the server again, unchanged; returns `OnchainRebroadcastResult` |
+| `list_pending_broadcasts()` | the wallet's own transactions that are not confirmed yet, with the ones a server lost (`Dropped`) |
+| `dismiss_dropped_broadcast(txid)` | forgets a `Dropped` entry |
 
 **What is spendable.** Confirmed outputs (coinbase after 100 blocks) and unconfirmed outputs
 of transactions only this wallet could have made: every input is the wallet's, back to
@@ -218,24 +224,69 @@ store with a row in `broadcasts`, in one write. A crash at any later point finds
 next open. The connection is checked first, so a server that cannot be reached fails the call
 (`Connection`, `Timeout`) with nothing stored and a prepared send still usable.
 
+One call hands the transaction over once. Broadcasts go through their own connection, which
+never sends a request again after a failure, and a reply that does not arrive is `Unknown`.
+Nothing in the wallet sends a transaction on its own: not `open`, not a sync. Only
+`rebroadcast_transaction` sends one again.
+
 | Result | When | The wallet afterwards |
 |---|---|---|
-| `Accepted { txid, fee_sats }` | the server took it, or says it already has it | transaction listed, inputs spent, change spendable |
-| `Rejected { txid, reason }` | the server answered with a refusal it names (`FeeTooLow`, `Conflict`, `MissingInputs`, `TooLongMempoolChain`, `Policy`, `Invalid`) | as before the send: not listed, inputs free, row deleted |
+| `Accepted { txid, fee_sats }` | the server took it, or says it already has it, or a sync found it at the server while the call waited | transaction listed, inputs spent, change spendable |
+| `Rejected { txid, reason }` | the server answered the only copy ever sent with a refusal it names (`FeeTooLow`, `Conflict`, `MissingInputs`, `TooLongMempoolChain`, `Policy`, `Invalid`) | as before the send: not listed, inputs free, row deleted |
 | `Unknown { txid, fee_sats }` | no answer, a broken connection, an answer the wallet does not recognise | as `Accepted`, row kept as `Unknown` |
+
+`Rejected` frees the coins, so it is only returned for a first attempt that no sync saw at
+the server. A refusal after that can be about an earlier copy ("inputs spent", by itself)
+and frees nothing: `rebroadcast_transaction` returns its own `OnchainRebroadcastResult`
+(`Accepted`, `Refused { reason }`, `Unknown`), none of which changes what the wallet holds
+true about the coins, and building the very transaction of a listed row again fails with
+`TransactionAlreadyBroadcast` before anything is sent.
 
 An unknown transaction may be in the network, so it and its inputs stay. Then:
 
 - A sync that sees it in the mempool marks it `Accepted`; one that sees it confirmed, or
   displaced by a confirmed transaction, deletes the row.
-- A sync whose server lists no such transaction drops it and frees its inputs only when the
-  server also answers that it does not have the transaction, the last broadcast attempt is 30
-  seconds old, and none started during the sync. Until then it stays.
-- `rebroadcast_transaction` sends the same signed transaction again. A refusal there changes
-  nothing: the first copy may have arrived.
+- A sync whose server lists no such transaction marks it `Dropped` and frees its inputs only
+  when the server also answers that it does not have the transaction, the last broadcast
+  attempt ended 30 seconds ago or more, and none started during the sync. Until then it
+  stays. The server is asked the same about a tracked transaction that another pending
+  transaction of the wallet is in front of, such as a fee bump whose answer was lost.
+- `rebroadcast_transaction` sends the same signed transaction again.
 
 The same holds for a transaction the server accepted and later dropped from its mempool.
 A fee bump that is rejected, or dropped this way, puts the original payment back.
+
+### Dropped broadcasts
+
+A server that does not have a transaction does not make it gone: another node may hold it and
+a miner may still confirm it. So a dropped transaction keeps its row, with the signed
+transaction, in state `Dropped`:
+
+- It is not in `list_transactions` and its coins are spendable again.
+- It stays in `list_pending_broadcasts`, also after a restart, so the app can offer a retry.
+- **Retry the payment with `rebroadcast_transaction` or `bump_fee_by_rbf` (or
+  `prepare_bump_fee_by_rbf`) on its txid.** The first sends the same transaction; the second
+  replaces it with one that spends the same coins. Either way the payment cannot arrive
+  twice. From the rebroadcast on the transaction counts as pending again, whatever the server
+  answers; a later sync drops it again if the server still does not have it.
+- A new `send_to_address` for the same payment is a second payment. It cannot arrive twice
+  only when it happens to spend one of the dropped transaction's coins: the two then conflict
+  and only one can confirm, which is safe. The wallet does not make a new send spend those
+  coins, so do not use one as the retry. A new send for another purpose may spend them; the
+  dropped entry then cannot be sent again or replaced (`InputsAlreadySpent`).
+
+A `Dropped` entry ends in one of four ways:
+
+| What happens | The entry |
+|---|---|
+| a sync sees the transaction at the server again | `Accepted` |
+| the transaction confirms | deleted; the transaction is in `list_transactions` |
+| a transaction spending one of its coins confirms | deleted |
+| `dismiss_dropped_broadcast(txid)` | deleted; the wallet keeps nothing to send again |
+
+`dismiss_dropped_broadcast` only takes a dropped entry (`InvalidInput` otherwise): an
+unknown or accepted one still spends its coins. A dismissed transaction that confirms later
+is found by a sync like any payment from this wallet's coins.
 
 ### Fee bumps
 
@@ -304,11 +355,15 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 | `wallet_meta` | one row: `network`, `seed_id`, `created_at` |
 | `accounts` | `address_type`, `account_index`, `last_full_scan_at`, `last_sync_at` |
 | `changesets` | `account_id`, `data` (JSON), appended in order and merged on load |
-| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts` |
+| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts` |
 
 `PRAGMA user_version` is the schema version (1). A sync result and its sync time commit in one
 transaction, as do a sent transaction and its `broadcasts` row, and no transaction is open
-during network work. A `broadcasts` row is deleted when its transaction confirms or is given up.
+during network work. A send's write also carries whatever an earlier failed write left
+behind: the staged change sets of every account and the sync times queued with them. A
+`broadcasts` row is deleted when its transaction confirms, when a transaction that spends
+one of its coins confirms, when a refused first attempt is taken back, or by
+`dismiss_dropped_broadcast`.
 
 The file uses a rollback journal with `synchronous=FULL` and `fullfsync=ON`, not WAL. An open wallet holds no
 lock on the file between two calls, so iOS does not end a suspended app for a lock on a file
@@ -337,7 +392,8 @@ of one leaves the state before it.
 | `NoSpendableOutputs` | nothing to send, or the transaction has no output of the wallet to spend | nothing to do |
 | `UtxoNotSpendable` | a named output is unknown, spent, immature, untrusted or held by another send | list the spendable outputs again |
 | `TransactionTooLarge` | the transaction would be over 400,000 weight units | send in parts, or name fewer outputs |
-| `TransactionNotFound` | the wallet has no such transaction, or it was replaced or dropped | sync |
+| `TransactionNotFound` | the wallet has no such transaction, or it was replaced or dismissed | sync |
+| `TransactionAlreadyBroadcast { txid }` | the transaction just built is one `list_pending_broadcasts` lists | `rebroadcast_transaction(txid)`, or `bump_fee_by_rbf` |
 | `TransactionAlreadyConfirmed` | a fee bump or rebroadcast of a confirmed transaction | nothing to do |
 | `TransactionNotOwned` | a fee bump by RBF of a transaction with inputs of someone else | use `accelerate_by_cpfp` |
 | `TransactionNotReplaceable` | it does not signal replace-by-fee | use `accelerate_by_cpfp` |
@@ -346,7 +402,7 @@ of one leaves the state before it.
 | `ReplacementFeeTooLow { min_sat_per_kwu }` | the new rate is not 1 sat/vB above the current one | use at least `min_sat_per_kwu` |
 | `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output worth adding | use `accelerate_by_cpfp` |
 | `FeeEstimateUnavailable` | the server has no estimate for the target | pass a fee rate |
-| `InputsAlreadySpent` | an input of a prepared or stored transaction was spent meanwhile | build the send again |
+| `InputsAlreadySpent` | an input of a prepared, stored or dropped transaction was spent meanwhile | build the send again |
 | `PreparedSendCancelled`, `PreparedSendExpired`, `PreparedSendAlreadyBroadcast` | the prepared send was cancelled, is over 10 minutes old, or was sent | prepare again |
 | `SigningFailed`, `TransactionVerificationFailed { reason }` | the transaction could not be signed, or differs from the request | report it; nothing was sent |
 | `WalletStopped` | `stop` was called | open a new wallet |
