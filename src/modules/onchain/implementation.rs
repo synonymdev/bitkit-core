@@ -15,7 +15,7 @@ use bdk::bitcoin::{
 };
 use bdk::blockchain::ElectrumBlockchain;
 use bdk::database::MemoryDatabase;
-use bdk::electrum_client::{self, ConfigBuilder, ElectrumApi};
+use bdk::electrum_client::{self, ClientType, ElectrumApi};
 use bdk::keys::bip39::Mnemonic as BdkMnemonic;
 use bdk::template::{Bip44, Bip49, Bip86, P2Wpkh};
 use bdk::wallet::signer::SignOptions;
@@ -1077,9 +1077,9 @@ pub(crate) fn decode_and_compute_txid(
 /// network failure completes cleanly. Genuine connectivity failures and unrelated
 /// broadcast rejections are preserved as typed errors.
 ///
-/// The transaction is sent once per call. An error that starts with
-/// `Broadcast failed: Electrum server error:` answers that one attempt, so it can't
-/// hide an earlier one that got through. After any other `Broadcast failed:` error the
+/// The transaction is sent at most once per call. An `ElectrumError` whose details start
+/// with `Broadcast failed: Electrum server error:` answers that one attempt, so it can't
+/// hide an earlier one that got through. After any other `Broadcast failed:` the
 /// transaction may be out.
 pub async fn broadcast_raw_tx(
     serialized_tx: String,
@@ -1091,32 +1091,29 @@ pub async fn broadcast_raw_tx(
     run_blocking(
         "Broadcast",
         move || {
-            // No automatic resend: if the first reply is lost, a server that refuses the second
-            // attempt would make a transaction that is already out look refused.
-            let config = ConfigBuilder::new().retry(0).build();
-            let client = electrum_client::Client::from_config(&electrum_url_owned, config)
-                .map_err(|e| BroadcastError::ElectrumError {
+            // `Client` sends again by itself: if the first reply is lost, a server that refuses
+            // the second attempt would make a transaction that is already out look refused.
+            let client =
+                ClientType::from_config(&electrum_url_owned, &electrum_client::Config::default())
+                    .map_err(|e| BroadcastError::ElectrumError {
                     error_details: format!("Failed to connect to Electrum: {}", e),
                 })?;
+            let sent = match client {
+                ClientType::TCP(client) => client.transaction_broadcast_raw(&tx_bytes),
+                ClientType::SSL(client) => client.transaction_broadcast_raw(&tx_bytes),
+                ClientType::Socks5(client) => client.transaction_broadcast_raw(&tx_bytes),
+            };
 
-            match client.transaction_broadcast_raw(&tx_bytes) {
+            match sent {
                 Ok(_) => Ok(()),
-                Err(e) => {
-                    let message = match e {
-                        // The client drops the cause when it doesn't retry.
-                        electrum_client::Error::AllAttemptsErrored(errors) if errors.is_empty() => {
-                            "no answer from the Electrum server".to_string()
-                        }
-                        e => e.to_string(),
-                    };
-                    if is_already_known_broadcast_error(&message) {
-                        Ok(())
-                    } else {
-                        Err(BroadcastError::ElectrumError {
-                            error_details: format!("Broadcast failed: {}", message),
-                        })
-                    }
+                Err(e @ electrum_client::Error::Protocol(_))
+                    if is_already_known_broadcast_error(&e.to_string()) =>
+                {
+                    Ok(())
                 }
+                Err(e) => Err(BroadcastError::ElectrumError {
+                    error_details: format!("Broadcast failed: {}", e),
+                }),
             }
         },
         |error_details| BroadcastError::TaskError { error_details },

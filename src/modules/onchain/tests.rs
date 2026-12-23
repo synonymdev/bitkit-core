@@ -17,7 +17,7 @@ mod tests {
     use bitcoin::bip32::Xpub;
     use bitcoin::{Network, NetworkKind};
     use serde_json::{json, Value};
-    use std::io::{BufRead, BufReader, Write};
+    use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{Shutdown, TcpListener, TcpStream};
     use std::str::FromStr;
     use std::sync::{Arc, Mutex};
@@ -1064,7 +1064,8 @@ mod tests {
 
     enum BroadcastAnswer {
         HangUp,
-        Refuse,
+        Garbage,
+        Refuse(&'static str),
     }
 
     /// Answers one broadcast per connection and counts them. The last answer repeats.
@@ -1083,15 +1084,18 @@ mod tests {
                     continue;
                 };
                 methods.lock().unwrap().push(method);
-                match answers[index.min(answers.len() - 1)] {
+                match answers.get(index).or(answers.last()).unwrap() {
                     BroadcastAnswer::HangUp => stream.shutdown(Shutdown::Both).unwrap(),
-                    BroadcastAnswer::Refuse => writeln!(
+                    BroadcastAnswer::Garbage => {
+                        writeln!(stream, "<html>already in mempool</html>").unwrap()
+                    }
+                    BroadcastAnswer::Refuse(reason) => writeln!(
                         stream,
                         "{}",
                         json!({
                             "jsonrpc": "2.0",
                             "id": id,
-                            "error": { "code": -26, "message": "min relay fee not met" },
+                            "error": { "code": -26, "message": reason },
                         })
                     )
                     .unwrap(),
@@ -1123,35 +1127,87 @@ mod tests {
     #[tokio::test]
     async fn test_broadcast_with_a_lost_reply_is_not_sent_again() {
         // A resend would reach the refusal, and a transaction that may be out would look refused.
-        let (url, received) =
-            start_fake_broadcast_electrum(vec![BroadcastAnswer::HangUp, BroadcastAnswer::Refuse]);
+        for (lost, cause) in [
+            (BroadcastAnswer::HangUp, "EOF"),
+            (BroadcastAnswer::Garbage, "expected value"),
+        ] {
+            let (url, received) = start_fake_broadcast_electrum(vec![
+                lost,
+                BroadcastAnswer::Refuse("min relay fee not met"),
+            ]);
 
-        let error = broadcast_raw_tx(raw_test_transaction(), &url)
+            let error = broadcast_raw_tx(raw_test_transaction(), &url)
+                .await
+                .expect_err("no usable reply");
+
+            assert_eq!(
+                *received.lock().unwrap(),
+                ["blockchain.transaction.broadcast"]
+            );
+            let BroadcastError::ElectrumError { error_details } = error else {
+                panic!("unexpected error: {error:?}");
+            };
+            assert!(
+                error_details.starts_with("Broadcast failed: ")
+                    && !error_details.contains("Electrum server error"),
+                "{error_details}"
+            );
+            assert!(error_details.contains(cause), "{error_details}");
+        }
+    }
+
+    #[tokio::test]
+    async fn test_broadcast_names_a_failed_tls_handshake() {
+        // The certificate is only checked when the transaction is sent.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(stream.read(&mut [0; 1024]).unwrap() > 0);
+            stream.write_all(b"this is not TLS\n").unwrap();
+            let _ = stream.read_to_end(&mut Vec::new());
+        });
+
+        let error = broadcast_raw_tx(raw_test_transaction(), &format!("ssl://localhost:{port}"))
             .await
-            .expect_err("the reply was lost");
+            .expect_err("not a TLS server");
 
-        assert_eq!(
-            *received.lock().unwrap(),
-            ["blockchain.transaction.broadcast"]
-        );
         let BroadcastError::ElectrumError { error_details } = error else {
             panic!("unexpected error: {error:?}");
         };
-        assert_eq!(
-            error_details,
-            "Broadcast failed: no answer from the Electrum server"
+        assert!(
+            error_details.starts_with("Broadcast failed: ")
+                && error_details.contains("corrupt message"),
+            "{error_details}"
         );
     }
 
     #[tokio::test]
+    async fn test_broadcast_of_a_known_transaction_succeeds() {
+        let (url, _) =
+            start_fake_broadcast_electrum(vec![BroadcastAnswer::Refuse("txn-already-known")]);
+        let (_, txid) =
+            crate::onchain::implementation::decode_and_compute_txid(&raw_test_transaction())
+                .unwrap();
+
+        let sent = broadcast_raw_tx(raw_test_transaction(), &url).await;
+
+        assert_eq!(sent.unwrap(), txid.to_string());
+    }
+
+    #[tokio::test]
     async fn test_refused_broadcast_keeps_the_servers_reason() {
-        let (url, received) = start_fake_broadcast_electrum(vec![BroadcastAnswer::Refuse]);
+        let (url, received) =
+            start_fake_broadcast_electrum(vec![BroadcastAnswer::Refuse("min relay fee not met")]);
 
         let error = broadcast_raw_tx(raw_test_transaction(), &url)
             .await
             .expect_err("the server refused");
 
-        assert_eq!(received.lock().unwrap().len(), 1);
+        assert_eq!(
+            *received.lock().unwrap(),
+            ["blockchain.transaction.broadcast"]
+        );
         let BroadcastError::ElectrumError { error_details } = error else {
             panic!("unexpected error: {error:?}");
         };
