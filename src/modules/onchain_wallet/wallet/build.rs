@@ -32,6 +32,12 @@ impl Coin {
     pub(super) fn is_economical(&self, rate: FeeRate) -> bool {
         self.value() > fee_at(rate, self.weight())
     }
+
+    /// What the coin brings at `rate` after the fee of spending it. Coins are compared by
+    /// this: of two that hold about the same, the one with the lighter signature pays more.
+    pub(super) fn effective_value(&self, rate: FeeRate) -> u64 {
+        self.value().saturating_sub(fee_at(rate, self.weight()))
+    }
 }
 
 /// The fee of `weight` units at `rate`, rounded up.

@@ -62,7 +62,8 @@ const SCHEMA_V1: &str = "
         fee_sats INTEGER NOT NULL,
         created_at INTEGER NOT NULL,
         last_attempt_at INTEGER NOT NULL,
-        attempts INTEGER NOT NULL
+        attempts INTEGER NOT NULL,
+        payments TEXT NOT NULL
     );
 ";
 
@@ -137,6 +138,25 @@ pub(super) struct BroadcastRow {
     /// The transaction is in a block. The row stays for a few more blocks, so that a
     /// reorg that unconfirms the transaction finds it tracked. Stored as its own state.
     pub confirmed: bool,
+    /// A transaction in a block spends one of its coins, or a coin of a transaction it
+    /// descends from. The row stays, unlisted, until that block is a few deep: a reorg
+    /// can make the transaction valid again. Stored as its own state.
+    pub conflicted: bool,
+    /// The payments the transaction is a version of, each named by the txid of its first
+    /// transaction. A send starts a payment of its own, a fee bump belongs to the payments
+    /// of what it replaces, and a send that was made to spend a coin of an unsettled
+    /// payment to the same address belongs to that payment. Never empty.
+    pub payments: Vec<Txid>,
+}
+
+/// A broadcast the wallet stopped tracking whose transaction may still confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RetiredRow {
+    /// The row as it was when it was retired.
+    pub row: BroadcastRow,
+    /// The app dismissed it, so it no longer stands in the way of a new payment to the
+    /// address it pays. Its change address stays taken all the same.
+    pub dismissed: bool,
 }
 
 /// A change to the stored broadcasts.
@@ -147,6 +167,8 @@ pub(super) enum BroadcastWrite {
     /// Stops tracking the row's transaction and keeps the transaction: it may still
     /// confirm, and until it cannot, the change address it pays is not given out again.
     Retire(Txid),
+    /// As [`Self::Retire`], on the app's word that it gave the transaction up.
+    Dismiss(Txid),
     Delete(Txid),
 }
 
@@ -154,11 +176,19 @@ fn state_name(row: &BroadcastRow) -> &'static str {
     if row.confirmed {
         return "confirmed";
     }
+    if row.conflicted {
+        return "conflicted";
+    }
     match row.state {
         OnchainBroadcastState::Unknown => "unknown",
         OnchainBroadcastState::Accepted => "accepted",
         OnchainBroadcastState::Dropped => "dropped",
     }
+}
+
+fn payments_text(payments: &[Txid]) -> String {
+    let payments: Vec<String> = payments.iter().map(Txid::to_string).collect();
+    payments.join(",")
 }
 
 fn kind_name(kind: OnchainBroadcastKind) -> &'static str {
@@ -542,8 +572,9 @@ impl Store {
                 BroadcastWrite::Put(row) => {
                     tx.execute(
                         "INSERT OR REPLACE INTO broadcasts (txid, raw_tx, state, kind,
-                             replaces_txid, fee_sats, created_at, last_attempt_at, attempts)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                             replaces_txid, fee_sats, created_at, last_attempt_at, attempts,
+                             payments)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                         params![
                             row.txid.to_string(),
                             bitcoin::consensus::serialize(row.tx.as_ref()),
@@ -554,6 +585,7 @@ impl Store {
                             stored_secs(row.created_at),
                             stored_secs(row.last_attempt_at),
                             row.attempts,
+                            payments_text(&row.payments),
                         ],
                     )
                     .map_err(sql_error)?;
@@ -561,6 +593,13 @@ impl Store {
                 BroadcastWrite::Retire(txid) => {
                     tx.execute(
                         "UPDATE broadcasts SET state = 'retired' WHERE txid = ?1",
+                        params![txid.to_string()],
+                    )
+                    .map_err(sql_error)?;
+                }
+                BroadcastWrite::Dismiss(txid) => {
+                    tx.execute(
+                        "UPDATE broadcasts SET state = 'dismissed' WHERE txid = ?1",
                         params![txid.to_string()],
                     )
                     .map_err(sql_error)?;
@@ -582,37 +621,34 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
-    /// The transactions of retired broadcasts.
-    pub(super) fn load_retired_broadcasts(
-        &self,
-    ) -> Result<Vec<Arc<Transaction>>, OnchainWalletError> {
-        let connection = self.connection();
-        let mut statement = connection
-            .prepare("SELECT txid, raw_tx FROM broadcasts WHERE state = 'retired' ORDER BY txid")
-            .map_err(sql_error)?;
-        let mut query = statement.query([]).map_err(sql_error)?;
-        let mut retired = Vec::new();
-        while let Some(row) = query.next().map_err(sql_error)? {
-            let txid: String = row.get(0).map_err(sql_error)?;
-            let raw_tx: Vec<u8> = row.get(1).map_err(sql_error)?;
-            let bad = || OnchainWalletError::corrupt("unreadable stored broadcast");
-            let tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|_| bad())?;
-            if txid.parse::<Txid>().ok() != Some(tx.compute_txid()) {
-                return Err(bad());
-            }
-            retired.push(Arc::new(tx));
-        }
+    /// The stored broadcasts that are tracked, oldest first.
+    pub(super) fn load_broadcasts(&self) -> Result<Vec<BroadcastRow>, OnchainWalletError> {
+        Ok(self
+            .load_all_broadcasts()?
+            .into_iter()
+            .filter_map(|(row, retired)| retired.is_none().then_some(row))
+            .collect())
+    }
+
+    /// The stored broadcasts that are tracked no more, by txid.
+    pub(super) fn load_retired_broadcasts(&self) -> Result<Vec<RetiredRow>, OnchainWalletError> {
+        let mut retired: Vec<RetiredRow> = self
+            .load_all_broadcasts()?
+            .into_iter()
+            .filter_map(|(row, retired)| retired.map(|dismissed| RetiredRow { row, dismissed }))
+            .collect();
+        retired.sort_by_key(|retired| retired.row.txid);
         Ok(retired)
     }
 
-    /// The stored broadcasts that are tracked, oldest first.
-    pub(super) fn load_broadcasts(&self) -> Result<Vec<BroadcastRow>, OnchainWalletError> {
+    /// Every stored broadcast, oldest first. With `Some(dismissed)` for a retired one.
+    fn load_all_broadcasts(&self) -> Result<Vec<(BroadcastRow, Option<bool>)>, OnchainWalletError> {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
                 "SELECT txid, raw_tx, state, kind, replaces_txid, fee_sats, created_at,
-                     last_attempt_at, attempts
-                 FROM broadcasts WHERE state <> 'retired' ORDER BY created_at, txid",
+                     last_attempt_at, attempts, payments
+                 FROM broadcasts ORDER BY created_at, txid",
             )
             .map_err(sql_error)?;
         let mut query = statement.query([]).map_err(sql_error)?;
@@ -627,6 +663,7 @@ impl Store {
             let created_at: i64 = row.get(6).map_err(sql_error)?;
             let last_attempt_at: i64 = row.get(7).map_err(sql_error)?;
             let attempts: u32 = row.get(8).map_err(sql_error)?;
+            let payments: String = row.get(9).map_err(sql_error)?;
 
             let bad = || OnchainWalletError::corrupt("unreadable stored broadcast");
             let txid: Txid = txid.parse().map_err(|_| bad())?;
@@ -636,11 +673,16 @@ impl Store {
             if tx.compute_txid() != txid {
                 return Err(bad());
             }
-            let (state, confirmed) = match state.as_str() {
-                "unknown" => (OnchainBroadcastState::Unknown, false),
-                "accepted" => (OnchainBroadcastState::Accepted, false),
-                "dropped" => (OnchainBroadcastState::Dropped, false),
-                "confirmed" => (OnchainBroadcastState::Accepted, true),
+            // A retired row is tracked again as accepted when a server lists it.
+            let accepted = OnchainBroadcastState::Accepted;
+            let (state, confirmed, conflicted, retired) = match state.as_str() {
+                "unknown" => (OnchainBroadcastState::Unknown, false, false, None),
+                "accepted" => (accepted, false, false, None),
+                "dropped" => (OnchainBroadcastState::Dropped, false, false, None),
+                "confirmed" => (accepted, true, false, None),
+                "conflicted" => (OnchainBroadcastState::Dropped, false, true, None),
+                "retired" => (accepted, false, false, Some(false)),
+                "dismissed" => (accepted, false, false, Some(true)),
                 _ => return Err(bad()),
             };
             let kind = match kind.as_str() {
@@ -654,7 +696,11 @@ impl Store {
                 Some(replaces) => Some(replaces.parse::<Txid>().map_err(|_| bad())?),
                 None => None,
             };
-            rows.push(BroadcastRow {
+            let payments = payments
+                .split(',')
+                .map(|payment| payment.parse::<Txid>().map_err(|_| bad()))
+                .collect::<Result<Vec<Txid>, _>>()?;
+            let row = BroadcastRow {
                 txid,
                 tx: Arc::new(tx),
                 state,
@@ -665,7 +711,10 @@ impl Store {
                 last_attempt_at: u64::try_from(last_attempt_at).map_err(|_| bad())?,
                 attempts,
                 confirmed,
-            });
+                conflicted,
+                payments,
+            };
+            rows.push((row, retired));
         }
         Ok(rows)
     }

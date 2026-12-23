@@ -100,13 +100,30 @@ pub enum OnchainWalletError {
     /// it with `bump_fee_by_rbf`.
     #[error("The transaction was broadcast before")]
     TransactionAlreadyBroadcast { txid: String },
-    /// The send pays an address that the broadcast `txid`, listed as `Dropped`, also pays,
-    /// and cannot spend one of that transaction's coins. Both could then confirm and pay
-    /// the recipient twice. Answer the dropped broadcast first: send it again with
-    /// `rebroadcast_transaction`, replace it with `bump_fee_by_rbf`, or give it up with
-    /// `dismiss_dropped_broadcast`, after which sends to the address are free again.
+    /// The send pays an address that the broadcast `txid` also pays, which no server has
+    /// any more, and cannot spend a coin of every transaction of that payment. One of them
+    /// and the new send could then both confirm and pay the recipient twice. Answer the
+    /// dropped broadcast first: send it again with `rebroadcast_transaction`, replace it
+    /// with `bump_fee_by_rbf`, or give it up with `dismiss_dropped_broadcast`, after which
+    /// sends to the address are free again. `txid` is an entry of
+    /// `list_pending_broadcasts` when the payment has one there.
     #[error("A dropped broadcast pays the same address")]
     DroppedBroadcastPaysAddress { txid: String },
+    /// The send pays an address that the broadcast `txid` also pays, and no server has
+    /// said yet whether it has that one: its answer is still awaited, or was lost. Until it
+    /// is settled, a second payment could confirm beside it. Sync, which settles it, and
+    /// send again; or raise its fee with `bump_fee_by_rbf`, which is the same payment.
+    #[error("A broadcast with no settled outcome pays the same address")]
+    UnsettledBroadcastPaysAddress { txid: String },
+    /// The transaction has no stored broadcast of this wallet and pays a script-hash
+    /// output, so it may fund a Lightning channel, whose transaction id must not change.
+    /// It is not replaced. `accelerate_by_cpfp` raises its fee without changing it.
+    #[error("The transaction may fund a channel and is not replaced")]
+    TransactionMayFundChannel,
+    /// The send would spend unconfirmed coins whose chain of unconfirmed transactions is
+    /// as long as nodes relay. Wait for a confirmation, or name confirmed outputs.
+    #[error("Too many unconfirmed transactions come before the coins")]
+    TooManyUnconfirmedAncestors,
     /// The transaction spends an output of `parent_txid`, which a sync dropped. Sending
     /// the child alone would be refused. Send the parent again first.
     #[error("The transaction spends an output of a dropped transaction")]
