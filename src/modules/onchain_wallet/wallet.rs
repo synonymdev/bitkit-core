@@ -26,7 +26,7 @@ use super::types::{
     OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletStatus,
     OnchainWalletTransaction, OnchainWalletUtxo, MAX_ONCHAIN_WALLET_ACCOUNT_INDEX,
 };
-use crate::ffi_guard::{catch_panic, lock_or_recover, run_blocking};
+use crate::ffi_guard::{catch_panic, lock_or_recover, run_blocking, run_on_runtime};
 use crate::onchain::Network as CoreNetwork;
 
 type Aggregate = AggregateWallet<OnchainWalletAccount, AccountPersister>;
@@ -35,6 +35,23 @@ type AccountWallet = PersistedWallet<AccountPersister>;
 /// Scripts past the last revealed one that an account at index 1 or above keeps watching.
 /// ldk-node uses its full-scan stop gap for this.
 const DERIVED_ACCOUNT_LOOKAHEAD: u32 = DEFAULT_STOP_GAP;
+
+/// Runs `task` on the blocking pool of the crate's own Tokio runtime. A panic in it, or a
+/// runtime that cannot start, is an `Internal` error.
+///
+/// The future needs no Tokio runtime where it is polled. Kotlin and Swift poll an exported
+/// future on their own threads, where a bare `spawn_blocking` panics unless the export names
+/// Tokio as its runtime; this does not depend on that attribute.
+async fn blocking<T: Send + 'static>(
+    name: &'static str,
+    task: impl FnOnce() -> Result<T, OnchainWalletError> + Send + 'static,
+) -> Result<T, OnchainWalletError> {
+    run_on_runtime(
+        run_blocking(name, task, OnchainWalletError::internal),
+        OnchainWalletError::internal,
+    )
+    .await
+}
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -1072,28 +1089,24 @@ impl OnchainWallet {
         let gate = Arc::clone(&self.sync_gate).lock_owned().await;
 
         let can_join = matches!(mode, SyncMode::Auto);
-        run_blocking(
-            "onchain wallet sync",
-            move || {
-                let _gate = gate;
-                if can_join {
-                    let last = lock_or_recover(&self.last_sync, "onchain wallet last sync");
-                    if let Some(finished) = last.as_ref() {
-                        if finished.sequence > finished_before && self.joinable(finished) {
-                            let mut result = finished.result.clone();
-                            result.joined = true;
-                            return Ok(result);
-                        }
+        blocking("onchain wallet sync", move || {
+            let _gate = gate;
+            if can_join {
+                let last = lock_or_recover(&self.last_sync, "onchain wallet last sync");
+                if let Some(finished) = last.as_ref() {
+                    if finished.sequence > finished_before && self.joinable(finished) {
+                        let mut result = finished.result.clone();
+                        result.joined = true;
+                        return Ok(result);
                     }
                 }
-                let mut finished = self.sync_blocking(mode)?;
-                finished.sequence = self.finished_syncs.fetch_add(1, Ordering::AcqRel) + 1;
-                let result = finished.result.clone();
-                *lock_or_recover(&self.last_sync, "onchain wallet last sync") = Some(finished);
-                Ok(result)
-            },
-            OnchainWalletError::internal,
-        )
+            }
+            let mut finished = self.sync_blocking(mode)?;
+            finished.sequence = self.finished_syncs.fetch_add(1, Ordering::AcqRel) + 1;
+            let result = finished.result.clone();
+            *lock_or_recover(&self.last_sync, "onchain wallet last sync") = Some(finished);
+            Ok(result)
+        })
         .await
     }
 
@@ -1102,7 +1115,7 @@ impl OnchainWallet {
         name: &'static str,
         work: impl FnOnce(&Self) -> Result<T, OnchainWalletError> + Send + 'static,
     ) -> Result<T, OnchainWalletError> {
-        run_blocking(name, move || work(&self), OnchainWalletError::internal).await
+        blocking(name, move || work(&self)).await
     }
 
     /// A call whose work panics with the state locked, as a bug in a mutation would.
@@ -1163,22 +1176,18 @@ impl OnchainWallet {
     ) -> Result<Arc<Self>, OnchainWalletError> {
         let mnemonic = zeroize::Zeroizing::new(mnemonic);
         let passphrase = passphrase.map(zeroize::Zeroizing::new);
-        run_blocking(
-            "onchain wallet open",
-            move || {
-                let seed = Seed::from_mnemonic(&mnemonic, passphrase.as_ref().map(|p| p.as_str()))?;
-                Self::open_with_seed(
-                    seed,
-                    network.into(),
-                    config,
-                    electrum_url,
-                    storage_path,
-                    Arc::new(connect_electrum),
-                )
-                .map(Arc::new)
-            },
-            OnchainWalletError::internal,
-        )
+        blocking("onchain wallet open", move || {
+            let seed = Seed::from_mnemonic(&mnemonic, passphrase.as_ref().map(|p| p.as_str()))?;
+            Self::open_with_seed(
+                seed,
+                network.into(),
+                config,
+                electrum_url,
+                storage_path,
+                Arc::new(connect_electrum),
+            )
+            .map(Arc::new)
+        })
         .await
     }
 
@@ -1515,12 +1524,10 @@ impl OnchainWallet {
 /// Deletes the wallet store in the directory `storage_path`. The answer to `StoreCorrupt`:
 /// delete, open a new wallet and run `full_scan`. Fails with `StoreInUse` while a wallet has
 /// the store open, so `stop` that wallet first. Deleting a store that is not there succeeds.
-#[uniffi::export]
+#[uniffi::export(async_runtime = "tokio")]
 pub async fn onchain_wallet_delete_store(storage_path: String) -> Result<(), OnchainWalletError> {
-    run_blocking(
-        "onchain wallet delete store",
-        move || super::store::delete_store(&storage_path),
-        OnchainWalletError::internal,
-    )
+    blocking("onchain wallet delete store", move || {
+        super::store::delete_store(&storage_path)
+    })
     .await
 }
