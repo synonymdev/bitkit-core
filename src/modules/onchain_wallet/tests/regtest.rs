@@ -659,3 +659,68 @@ async fn regtest_dead_servers_fail_in_bounded_time_and_the_wallet_recovers() {
         .unwrap();
     wallet.clone().sync().await.unwrap();
 }
+
+/// The README's "Moving a wallet from ldk-node", step by step, against a real server.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_the_readme_migration_steps_find_every_payment() {
+    fund_bitcoind().await;
+    let mnemonic = new_mnemonic();
+
+    // The old wallet handed out addresses 0 to 30 and was paid at 0 and at 28, which is
+    // more than a stop gap past 0.
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = open(
+        &mnemonic,
+        config(Vec::new()),
+        electrum_url(),
+        old_dir.path(),
+    )
+    .await;
+    old.clone().sync().await.unwrap();
+    let mut shown = Vec::new();
+    for _ in 0..=30 {
+        shown.push(old.clone().new_address().await.unwrap());
+    }
+    send(&shown[0], 100_000).await;
+    send(&shown[28], 200_000).await;
+    mine(1).await;
+    sync_until(&old, "the old wallet's payments", |b| {
+        b.confirmed_sats == 300_000
+    })
+    .await;
+    old.stop().await.unwrap();
+
+    // A new store: open, reveal to the old wallet's last index, sync.
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 30)
+        .await
+        .unwrap();
+    let first = wallet.clone().sync().await.unwrap();
+    assert_eq!(first.synced_accounts[0].kind, OnchainSyncKind::FullScan);
+    let balance = wallet.clone().balance().await.unwrap();
+    assert_eq!(
+        (balance.total_sats, balance.confirmed_sats),
+        (300_000, 300_000)
+    );
+    assert_eq!(wallet.clone().list_transactions().await.unwrap().len(), 2);
+    // No address the old wallet showed is handed out again.
+    let next = wallet.clone().new_address_info().await.unwrap();
+    assert_eq!(next.index, 31);
+    assert!(!shown.contains(&next.address));
+    wallet.stop().await.unwrap();
+
+    // The same with a full scan asked for by name.
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 30)
+        .await
+        .unwrap();
+    wallet.clone().full_scan(None).await.unwrap();
+    assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 300_000);
+}

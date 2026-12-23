@@ -37,9 +37,10 @@ type AccountWallet = PersistedWallet<AccountPersister>;
 const DERIVED_ACCOUNT_LOOKAHEAD: u32 = DEFAULT_STOP_GAP;
 /// The highest non-hardened BIP 32 child index.
 const MAX_DERIVATION_INDEX: u32 = (1 << 31) - 1;
-/// Scripts per keychain a full scan asks the server about before it gives up. A scan ends
-/// after `stop_gap` unused scripts in a row, so only a wallet with this many used addresses
-/// of one type, or a server that reports a payment at every script, gets here.
+/// Scripts per keychain, past the last revealed one, that a full scan asks the server about
+/// before it gives up. A scan ends after `stop_gap` unused scripts in a row, so only a wallet
+/// with this many used addresses it never revealed, or a server that reports a payment at
+/// every script, gets here.
 const MAX_FULL_SCAN_SCRIPTS: u32 = 100_000;
 /// How far past the last revealed index one `reveal_receive_addresses_to*` call may go. Each
 /// revealed address is derived here, on every later open, and asked about in every sync.
@@ -219,7 +220,7 @@ pub struct OnchainWallet {
     finished_syncs: AtomicU64,
     last_sync: Mutex<Option<FinishedSync>>,
     signals: Arc<SyncSignals>,
-    /// Scripts per keychain a full scan may ask the server about.
+    /// Scripts per keychain, past the last revealed one, a full scan may ask the server about.
     full_scan_script_limit: AtomicU32,
 }
 
@@ -1131,12 +1132,23 @@ impl OnchainWallet {
                     let mut request =
                         FullScanRequest::builder().chain_tip(wallet.latest_checkpoint());
                     for (keychain, scripts) in wallet.all_unbounded_spk_iters() {
+                        // As BDK's own `start_full_scan`: the server code asks about every
+                        // revealed script and counts unused ones towards the stop gap only
+                        // past the last revealed one. Without it a scan would stop at a gap
+                        // between two addresses the wallet handed out.
+                        let last_revealed = wallet.derivation_index(keychain);
+                        if let Some(last_revealed) = last_revealed {
+                            request = request.last_revealed_for_keychain(keychain, last_revealed);
+                        }
+                        let revealed = last_revealed.map_or(0, |last| last.saturating_add(1));
                         request = request.spks_for_keychain(
                             keychain,
                             ScanScripts {
                                 scripts,
                                 handed_out: 0,
-                                limit: script_limit,
+                                // The revealed scripts are known to exist, so the limit
+                                // counts from the first one after them.
+                                limit: revealed.saturating_add(script_limit),
                                 limit_hit: Arc::clone(&scan_limit_hit),
                                 wanted: wanted.clone(),
                             },

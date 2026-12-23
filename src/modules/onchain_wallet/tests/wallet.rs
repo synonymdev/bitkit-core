@@ -1777,3 +1777,63 @@ async fn an_idle_wallet_holds_no_lock_on_its_store() {
     // The wallet works on after the other connection is gone.
     assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 1);
 }
+
+// ── Review round 2 ──────────────────────────────────────────────────────
+
+/// The README's steps for a wallet that comes from ldk-node: reveal to the old wallet's
+/// index, then sync. The old wallet was paid at an address more than a stop gap past the
+/// one before.
+#[tokio::test]
+async fn a_full_scan_covers_every_revealed_address_before_its_stop_gap_counts() {
+    let chain = FakeChain::new();
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = open(old_dir.path(), &chain);
+    let mut shown = Vec::new();
+    for _ in 0..=60 {
+        shown.push(old.clone().new_address().await.unwrap());
+    }
+    chain.receive_confirmed(&shown[0], 1_000);
+    chain.receive_confirmed(&shown[50], 70_000);
+    old.stop().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(dir.path(), &chain);
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 60)
+        .await
+        .unwrap();
+    let first = wallet.clone().sync().await.unwrap();
+    assert_eq!(kinds(&first), vec![OnchainSyncKind::FullScan]);
+    assert_eq!(balance(&wallet).await.total_sats, 71_000);
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 61);
+
+    // The same for a full scan asked for by name, with a small stop gap.
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(dir.path(), &chain);
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 60)
+        .await
+        .unwrap();
+    wallet.clone().full_scan(Some(1)).await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 71_000);
+
+    // The script limit of a scan counts from the last revealed address on.
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(dir.path(), &chain);
+    wallet.set_full_scan_script_limit_for_test(25);
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 60)
+        .await
+        .unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 71_000);
+
+    // Without the reveal the scan stops 20 unused addresses after index 0, as it should.
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 1_000);
+}
