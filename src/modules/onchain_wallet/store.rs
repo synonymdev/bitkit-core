@@ -176,10 +176,22 @@ impl Store {
         connection
             .busy_timeout(Duration::from_secs(5))
             .map_err(sql_error)?;
+        // A rollback journal, not WAL: a WAL connection keeps a lock on the file for as long
+        // as it is open, and iOS ends a suspended app that holds a lock on a file in a shared
+        // container. With a rollback journal the file is locked only during a statement or
+        // transaction. One connection writes here, so WAL's concurrent readers gain nothing.
+        // With synchronous=FULL a commit is on disk before it returns, and a crash at any
+        // point leaves the last committed state: the journal rolls a half-written one back.
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(OnchainWalletError::persistence(
+                "the store's journal mode could not be set",
+            ));
+        }
         connection
-            .execute_batch(
-                "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;",
-            )
+            .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
             .map_err(sql_error)?;
         Self::migrate(&mut connection)?;
         Self::check_identity(&mut connection, network, seed_id)?;
@@ -449,6 +461,21 @@ impl Store {
                 |row| row.get::<_, i64>(0),
             )
             .unwrap() as usize
+    }
+
+    /// The first column of a query's first row, as text.
+    #[cfg(test)]
+    pub(super) fn query_for_test(&self, sql: &str) -> String {
+        self.connection()
+            .query_row(sql, [], |row| {
+                row.get::<_, rusqlite::types::Value>(0)
+                    .map(|value| match value {
+                        rusqlite::types::Value::Text(text) => text,
+                        rusqlite::types::Value::Integer(number) => number.to_string(),
+                        other => format!("{other:?}"),
+                    })
+            })
+            .unwrap()
     }
 
     #[cfg(test)]

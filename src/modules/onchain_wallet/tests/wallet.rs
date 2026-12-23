@@ -1315,3 +1315,39 @@ async fn a_payment_between_two_accounts_has_the_whole_wallets_amount_and_fee() {
     assert!(spend_entry.is_confirmed);
     assert_eq!(balance(&wallet).await.total_sats, 60_000);
 }
+
+#[tokio::test]
+async fn an_idle_wallet_holds_no_lock_on_its_store() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    chain.receive_confirmed(&address, 1_000);
+    wallet.clone().sync().await.unwrap();
+    balance(&wallet).await;
+    wallet.clone().list_transactions().await.unwrap();
+
+    let file = dir.path().join(STORE_FILE_NAME);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let side_file = dir.path().join(format!("{STORE_FILE_NAME}{suffix}"));
+        assert!(!side_file.exists(), "{side_file:?}");
+    }
+    // Another connection gets the file's exclusive lock at once, which SQLite gives only
+    // when no connection holds any lock on it.
+    {
+        let other = rusqlite::Connection::open(&file).unwrap();
+        other.busy_timeout(Duration::ZERO).unwrap();
+        let mode: String = other
+            .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "delete");
+        other
+            .execute_batch(
+                "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;
+                 UPDATE wallet_meta SET created_at = created_at; COMMIT;",
+            )
+            .unwrap();
+    }
+    // The wallet works on after the other connection is gone.
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 1);
+}
