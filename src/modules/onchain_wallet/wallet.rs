@@ -1,0 +1,1526 @@
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
+use bdk_chain::ChainPosition;
+use bdk_wallet::{
+    Balance, KeychainKind, LoadError, LoadMismatch, LoadWithPersistError, PersistedWallet, Update,
+    Wallet,
+};
+use bdk_wallet_aggregate::AggregateWallet;
+use bitcoin::{Address, Network, Transaction};
+
+use super::descriptors::{account_descriptors, derive_account_xpub_string, Seed};
+use super::electrum::{
+    connect_electrum, needs_reconnect, validate_server_url, ChainSource, Connector,
+    DEFAULT_STOP_GAP, MAX_STOP_GAP,
+};
+use super::errors::OnchainWalletError;
+use super::persister::AccountPersister;
+use super::store::{AccountRow, SideWrite, Store};
+use super::types::{
+    OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType, OnchainAddressTypeBalance,
+    OnchainKeychainKind, OnchainSyncKind, OnchainSyncResult, OnchainWalletAccount,
+    OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletStatus,
+    OnchainWalletTransaction, OnchainWalletUtxo, MAX_ONCHAIN_WALLET_ACCOUNT_INDEX,
+};
+use crate::ffi_guard::{catch_panic, lock_or_recover, run_blocking};
+use crate::onchain::Network as CoreNetwork;
+
+type Aggregate = AggregateWallet<OnchainWalletAccount, AccountPersister>;
+type AccountWallet = PersistedWallet<AccountPersister>;
+
+/// Scripts past the last revealed one that an account at index 1 or above keeps watching.
+/// ldk-node uses its full-scan stop gap for this.
+const DERIVED_ACCOUNT_LOOKAHEAD: u32 = DEFAULT_STOP_GAP;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+/// What the wallet tracks per loaded account besides its BDK wallet.
+#[derive(Debug, Clone, Copy)]
+struct AccountMeta {
+    /// Changes when the account is unloaded and loaded again, so a sync that started on the
+    /// old wallet is not applied to the new one.
+    instance: u64,
+    /// False until a full scan of the account was stored. Such an account is full scanned by
+    /// the next sync.
+    full_scanned: bool,
+    last_sync_at: Option<u64>,
+}
+
+struct WalletState {
+    aggregate: Aggregate,
+    primary: OnchainAddressType,
+    monitored: Vec<OnchainAddressType>,
+    derived_accounts: Vec<OnchainWalletAccount>,
+    meta: HashMap<OnchainWalletAccount, AccountMeta>,
+    next_instance: u64,
+    store: Arc<Store>,
+}
+
+struct ServerState {
+    url: String,
+    /// Changes with the URL, so a sync that started on the old server is not applied.
+    generation: u64,
+    source: Option<Arc<dyn ChainSource>>,
+}
+
+enum SyncMode {
+    /// Incremental, except for accounts that were never full scanned.
+    Auto,
+    FullScan {
+        stop_gap: u32,
+    },
+}
+
+enum AccountRequest {
+    FullScan(FullScanRequest<KeychainKind>),
+    Incremental(SyncRequest<(KeychainKind, u32)>),
+}
+
+struct PlannedSync {
+    account: OnchainWalletAccount,
+    instance: u64,
+    request: AccountRequest,
+}
+
+/// The last finished sync, for calls that waited for it.
+struct FinishedSync {
+    sequence: u64,
+    server_generation: u64,
+    accounts: Vec<(OnchainWalletAccount, u64)>,
+    result: OnchainSyncResult,
+}
+
+/// An on-chain wallet on `bdk_wallet`, stored in one SQLite file.
+///
+/// Locks: `state` guards the wallets and is only held for in-memory work and short store
+/// writes, never across a network call. A sync plans under it, talks to the server without
+/// it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+/// Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
+/// `last_sync` is only taken by the sync that holds `sync_gate`.
+#[derive(uniffi::Object)]
+pub struct OnchainWallet {
+    network: Network,
+    seed: Seed,
+    include_untrusted_pending_in_spendable: bool,
+    /// `None` once the wallet is stopped.
+    state: Mutex<Option<WalletState>>,
+    server: Mutex<ServerState>,
+    connector: Connector,
+    sync_gate: Arc<tokio::sync::Mutex<()>>,
+    finished_syncs: AtomicU64,
+    last_sync: Mutex<Option<FinishedSync>>,
+}
+
+fn map_load_error(error: LoadWithPersistError<OnchainWalletError>) -> OnchainWalletError {
+    // These errors can print descriptors, so only their kind is kept.
+    match error {
+        LoadWithPersistError::Persist(error) => error,
+        LoadWithPersistError::InvalidChangeSet(LoadError::Mismatch(mismatch)) => match mismatch {
+            LoadMismatch::Network { .. } | LoadMismatch::Genesis { .. } => {
+                OnchainWalletError::NetworkMismatch
+            }
+            LoadMismatch::Descriptor { .. } => OnchainWalletError::SeedMismatch,
+        },
+        LoadWithPersistError::InvalidChangeSet(LoadError::Descriptor(_)) => {
+            OnchainWalletError::internal("descriptor was refused on load")
+        }
+        LoadWithPersistError::InvalidChangeSet(LoadError::MissingNetwork) => {
+            OnchainWalletError::corrupt("stored wallet has no network")
+        }
+        LoadWithPersistError::InvalidChangeSet(LoadError::MissingGenesis) => {
+            OnchainWalletError::corrupt("stored wallet has no genesis block")
+        }
+        LoadWithPersistError::InvalidChangeSet(LoadError::MissingDescriptor(_)) => {
+            OnchainWalletError::corrupt("stored wallet has no descriptor")
+        }
+    }
+}
+
+/// Loads the account's wallet from the store, or creates it. No network call.
+fn open_account(
+    store: &Arc<Store>,
+    seed: &Seed,
+    network: Network,
+    account: OnchainWalletAccount,
+) -> Result<(AccountWallet, AccountPersister, AccountRow, bool), OnchainWalletError> {
+    let row = store.ensure_account(account)?;
+    let mut persister = AccountPersister::new(Arc::clone(store), row.id);
+    let (external, internal) = account_descriptors(seed, network, account)?;
+    let lookahead = (account.account_index != 0).then_some(DERIVED_ACCOUNT_LOOKAHEAD);
+
+    let mut load = Wallet::load()
+        .descriptor(KeychainKind::External, Some(external.clone()))
+        .descriptor(KeychainKind::Internal, Some(internal.clone()))
+        .extract_keys()
+        .check_network(network);
+    if let Some(lookahead) = lookahead {
+        load = load.lookahead(lookahead);
+    }
+    // BDK builds the wallet from stored data, so a panic there means the data is bad.
+    let loaded = catch_panic(
+        || load.load_wallet(&mut persister).map_err(map_load_error),
+        |_| OnchainWalletError::corrupt("stored wallet could not be rebuilt"),
+    )?;
+    if let Some(wallet) = loaded {
+        return Ok((wallet, persister, row, false));
+    }
+
+    let mut create = Wallet::create(external, internal).network(network);
+    if let Some(lookahead) = lookahead {
+        create = create.lookahead(lookahead);
+    }
+    let wallet = create.create_wallet(&mut persister).map_err(|error| {
+        use bdk_wallet::CreateWithPersistError;
+        match error {
+            CreateWithPersistError::Persist(error) => error,
+            CreateWithPersistError::DataAlreadyExists(_) => {
+                OnchainWalletError::corrupt("stored wallet changed while it was created")
+            }
+            CreateWithPersistError::Descriptor(_) => {
+                OnchainWalletError::internal("descriptor was refused on create")
+            }
+        }
+    })?;
+    // A new account has no full scan yet, whatever an older row said.
+    Ok((wallet, persister, row, true))
+}
+
+fn address_info(info: bdk_wallet::AddressInfo) -> OnchainAddressInfo {
+    OnchainAddressInfo {
+        index: info.index,
+        address: info.address.to_string(),
+        keychain: info.keychain.into(),
+    }
+}
+
+/// Refuses an update with an amount no real transaction can carry. A server can put any
+/// transaction in an update, and BDK adds amounts with arithmetic that panics on overflow.
+fn validate_update(update: &Update) -> Result<(), OnchainWalletError> {
+    let max = bitcoin::Amount::MAX_MONEY.to_sat();
+    let invalid = || OnchainWalletError::SyncFailed {
+        reason: "the server sent a transaction with an impossible amount".into(),
+    };
+    for tx in &update.tx_update.txs {
+        let mut total = 0u64;
+        for output in &tx.output {
+            total = total
+                .checked_add(output.value.to_sat())
+                .filter(|total| *total <= max)
+                .ok_or_else(invalid)?;
+        }
+    }
+    if update
+        .tx_update
+        .txouts
+        .values()
+        .any(|output| output.value.to_sat() > max)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn validate_account_index(account_index: u32) -> Result<(), OnchainWalletError> {
+    if account_index == 0 || account_index > MAX_ONCHAIN_WALLET_ACCOUNT_INDEX {
+        return Err(OnchainWalletError::InvalidIndex);
+    }
+    Ok(())
+}
+
+impl WalletState {
+    fn register(&mut self, account: OnchainWalletAccount, row: AccountRow, created: bool) {
+        let instance = self.next_instance;
+        self.next_instance += 1;
+        self.meta.insert(
+            account,
+            AccountMeta {
+                instance,
+                full_scanned: !created && row.last_full_scan_at.is_some(),
+                last_sync_at: if created { None } else { row.last_sync_at },
+            },
+        );
+    }
+
+    fn loaded_accounts(&self) -> Vec<OnchainWalletAccount> {
+        let mut accounts = self.aggregate.loaded_keys();
+        accounts.sort();
+        accounts
+    }
+
+    fn primary_account(&self) -> OnchainWalletAccount {
+        OnchainWalletAccount::account_zero(self.primary)
+    }
+
+    /// The failure of an aggregate call on `account`, with the store's own error when the
+    /// write failed.
+    fn aggregate_error(
+        &mut self,
+        account: OnchainWalletAccount,
+        error: bdk_wallet_aggregate::Error,
+    ) -> OnchainWalletError {
+        use bdk_wallet_aggregate::Error;
+        match error {
+            Error::WalletNotFound | Error::PersisterNotFound => {
+                OnchainWalletError::AccountNotRegistered
+            }
+            Error::InvalidQuantity => OnchainWalletError::InvalidIndex,
+            Error::PersistenceFailed => self
+                .aggregate
+                .persisters_mut()
+                .get_mut(&account)
+                .and_then(AccountPersister::take_error)
+                .unwrap_or_else(|| OnchainWalletError::persistence("the store write failed")),
+            other => OnchainWalletError::internal(other.to_string()),
+        }
+    }
+}
+
+impl OnchainWallet {
+    pub(super) fn open_with_seed(
+        seed: Seed,
+        network: Network,
+        config: OnchainWalletConfig,
+        electrum_url: String,
+        storage_path: String,
+        connector: Connector,
+    ) -> Result<Self, OnchainWalletError> {
+        let url = validate_server_url(&electrum_url)?;
+
+        let mut monitored = Vec::new();
+        for address_type in &config.address_types_to_monitor {
+            if *address_type != config.address_type && !monitored.contains(address_type) {
+                monitored.push(*address_type);
+            }
+        }
+        let mut derived_accounts = Vec::new();
+        for account in &config.onchain_wallet_accounts {
+            let account = Self::verified_account(&seed, network, account)?;
+            if !derived_accounts.contains(&account) {
+                derived_accounts.push(account);
+            }
+        }
+
+        let store = Store::open(&storage_path, network, &seed.seed_id()?)?;
+
+        let primary_account = OnchainWalletAccount::account_zero(config.address_type);
+        let (primary_wallet, primary_persister, primary_row, primary_created) =
+            open_account(&store, &seed, network, primary_account)?;
+
+        let mut additional = Vec::new();
+        let mut rows = vec![(primary_account, primary_row, primary_created)];
+        let others = monitored
+            .iter()
+            .map(|address_type| OnchainWalletAccount::account_zero(*address_type))
+            .chain(derived_accounts.iter().copied());
+        for account in others {
+            // Any account that fails to load fails the whole open: a wallet that silently
+            // lacks one would show a lower balance as if it were true.
+            let (wallet, persister, row, created) = open_account(&store, &seed, network, account)?;
+            rows.push((account, row, created));
+            additional.push((account, wallet, persister));
+        }
+
+        let aggregate = AggregateWallet::new(
+            primary_wallet,
+            primary_persister,
+            primary_account,
+            additional,
+        );
+        let mut state = WalletState {
+            aggregate,
+            primary: config.address_type,
+            monitored,
+            derived_accounts,
+            meta: HashMap::new(),
+            next_instance: 0,
+            store,
+        };
+        for (account, row, created) in rows {
+            state.register(account, row, created);
+        }
+        log::info!(
+            "onchain wallet: opened with {} accounts from the store",
+            state.meta.len()
+        );
+
+        Ok(Self {
+            network,
+            seed,
+            include_untrusted_pending_in_spendable: config.include_untrusted_pending_in_spendable,
+            state: Mutex::new(Some(state)),
+            server: Mutex::new(ServerState {
+                url,
+                generation: 0,
+                source: None,
+            }),
+            connector,
+            sync_gate: Arc::new(tokio::sync::Mutex::new(())),
+            finished_syncs: AtomicU64::new(0),
+            last_sync: Mutex::new(None),
+        })
+    }
+
+    fn verified_account(
+        seed: &Seed,
+        network: Network,
+        config: &OnchainWalletAccountConfig,
+    ) -> Result<OnchainWalletAccount, OnchainWalletError> {
+        validate_account_index(config.account_index)?;
+        let expected =
+            derive_account_xpub_string(seed, network, config.address_type, config.account_index)?;
+        if config.xpub.trim() != expected {
+            return Err(OnchainWalletError::AccountXpubMismatch);
+        }
+        Ok(OnchainWalletAccount {
+            address_type: config.address_type,
+            account_index: config.account_index,
+        })
+    }
+
+    /// The wallet state. A panic while it was locked may have left the wallets half changed,
+    /// so the wallet then refuses every call until it is stopped and opened again.
+    fn lock_state(&self) -> Result<MutexGuard<'_, Option<WalletState>>, OnchainWalletError> {
+        self.state.lock().map_err(|_| {
+            OnchainWalletError::internal(
+                "an earlier panic left the wallet unusable; stop it and open it again",
+            )
+        })
+    }
+
+    fn with_state<T>(
+        &self,
+        work: impl FnOnce(&mut WalletState) -> Result<T, OnchainWalletError>,
+    ) -> Result<T, OnchainWalletError> {
+        let mut guard = self.lock_state()?;
+        let state = guard.as_mut().ok_or(OnchainWalletError::WalletStopped)?;
+        work(state)
+    }
+
+    /// Like [`Self::with_state`] for work that only reads. A panic in it is returned as an
+    /// error and leaves the wallet usable, since nothing was changed halfway.
+    fn read_state<T>(
+        &self,
+        work: impl FnOnce(&WalletState) -> Result<T, OnchainWalletError>,
+    ) -> Result<T, OnchainWalletError> {
+        let guard = self.lock_state()?;
+        let state = guard.as_ref().ok_or(OnchainWalletError::WalletStopped)?;
+        catch_panic(|| work(state), OnchainWalletError::internal)
+    }
+
+    fn account_balance(&self, balance: &Balance) -> OnchainAddressTypeBalance {
+        OnchainAddressTypeBalance {
+            total_sats: balance.total().to_sat(),
+            spendable_sats: self.spendable_sats(balance),
+        }
+    }
+
+    fn spendable_sats(&self, balance: &Balance) -> u64 {
+        let spendable = balance.trusted_spendable().to_sat();
+        if self.include_untrusted_pending_in_spendable {
+            spendable.saturating_add(balance.untrusted_pending.to_sat())
+        } else {
+            spendable
+        }
+    }
+
+    // ── Blocking bodies of the exported calls ───────────────────────────
+
+    fn balance_blocking(&self) -> Result<OnchainWalletBalance, OnchainWalletError> {
+        self.read_state(|state| {
+            let balance = state.aggregate.balance();
+            Ok(OnchainWalletBalance {
+                total_sats: balance.total().to_sat(),
+                spendable_sats: self.spendable_sats(&balance),
+                confirmed_sats: balance.confirmed.to_sat(),
+                trusted_pending_sats: balance.trusted_pending.to_sat(),
+                untrusted_pending_sats: balance.untrusted_pending.to_sat(),
+                immature_sats: balance.immature.to_sat(),
+            })
+        })
+    }
+
+    fn account_balance_blocking(
+        &self,
+        account: OnchainWalletAccount,
+    ) -> Result<OnchainAddressTypeBalance, OnchainWalletError> {
+        self.read_state(|state| {
+            let balance = state
+                .aggregate
+                .balance_for(&account)
+                .map_err(|_| OnchainWalletError::AccountNotRegistered)?;
+            Ok(self.account_balance(&balance))
+        })
+    }
+
+    fn new_address_blocking(
+        &self,
+        account: Option<OnchainWalletAccount>,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.with_state(|state| {
+            let account = account.unwrap_or_else(|| state.primary_account());
+            // The aggregate stores the new index before it returns. When the write fails the
+            // address is not handed out; its index stays staged and goes out with the next
+            // write, so it is skipped and never given to two payers.
+            match state.aggregate.new_address_info_for(&account) {
+                Ok(info) => Ok(address_info(info)),
+                Err(error) => Err(state.aggregate_error(account, error)),
+            }
+        })
+    }
+
+    fn address_infos_blocking(
+        &self,
+        account: OnchainWalletAccount,
+        keychain: OnchainKeychainKind,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<OnchainAddressInfo>, OnchainWalletError> {
+        self.read_state(|state| {
+            use bdk_wallet_aggregate::Error;
+            state
+                .aggregate
+                .address_infos_for(&account, keychain.into(), start_index, count)
+                .map(|infos| infos.into_iter().map(address_info).collect())
+                .map_err(|error| match error {
+                    Error::WalletNotFound => OnchainWalletError::AccountNotRegistered,
+                    Error::InvalidQuantity => OnchainWalletError::InvalidIndex,
+                    other => OnchainWalletError::internal(other.to_string()),
+                })
+        })
+    }
+
+    fn reveal_blocking(
+        &self,
+        account: OnchainWalletAccount,
+        index: u32,
+    ) -> Result<(), OnchainWalletError> {
+        self.with_state(|state| {
+            state
+                .aggregate
+                .reveal_addresses_to(&account, index)
+                .map_err(|error| state.aggregate_error(account, error))
+        })
+    }
+
+    fn add_address_type_blocking(
+        &self,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.with_state(|state| {
+            if state.primary == address_type {
+                return Err(OnchainWalletError::AddressTypeIsPrimary);
+            }
+            if state.monitored.contains(&address_type) {
+                return Err(OnchainWalletError::AddressTypeAlreadyMonitored);
+            }
+            let account = OnchainWalletAccount::account_zero(address_type);
+            self.load_into(state, account)?;
+            state.monitored.push(address_type);
+            Ok(())
+        })
+    }
+
+    /// Loads `account` into the aggregate unless it is there already.
+    fn load_into(
+        &self,
+        state: &mut WalletState,
+        account: OnchainWalletAccount,
+    ) -> Result<(), OnchainWalletError> {
+        if state.aggregate.wallet(&account).is_some() {
+            return Ok(());
+        }
+        let (wallet, persister, row, created) =
+            open_account(&state.store, &self.seed, self.network, account)?;
+        state
+            .aggregate
+            .add_wallet(account, wallet, persister)
+            .map_err(|error| OnchainWalletError::internal(error.to_string()))?;
+        state.register(account, row, created);
+        Ok(())
+    }
+
+    /// Writes what `account`'s wallet has staged, with `side_write` in the same transaction.
+    /// A side write still goes out when nothing is staged. On failure both stay for the next
+    /// write.
+    fn persist_account(
+        state: &mut WalletState,
+        account: OnchainWalletAccount,
+        side_write: Option<SideWrite>,
+    ) -> Result<(), OnchainWalletError> {
+        // The persister is taken out so the wallet and it can be borrowed together.
+        let mut persister = state
+            .aggregate
+            .persisters_mut()
+            .remove(&account)
+            .ok_or(OnchainWalletError::AccountNotRegistered)?;
+        if let Some(side_write) = side_write {
+            persister.queue(side_write);
+        }
+        let written = match state.aggregate.wallets_mut().get_mut(&account) {
+            Some(wallet) => wallet
+                .persist(&mut persister)
+                .and_then(|_| persister.flush()),
+            None => Err(OnchainWalletError::AccountNotRegistered),
+        };
+        state.aggregate.persisters_mut().insert(account, persister);
+        written
+    }
+
+    /// Unloads `account`. Its stored data stays, so loading it again needs no full scan.
+    fn unload_from(
+        state: &mut WalletState,
+        account: OnchainWalletAccount,
+    ) -> Result<(), OnchainWalletError> {
+        if state.aggregate.wallet(&account).is_some() {
+            // A change an earlier failed write left staged would be lost with the wallet.
+            Self::persist_account(state, account, None)?;
+        }
+        use bdk_wallet_aggregate::Error;
+        match state.aggregate.remove_wallet(account) {
+            Ok(()) | Err(Error::WalletNotFound) => {}
+            Err(Error::CannotRemovePrimary) => {
+                return Err(OnchainWalletError::AddressTypeIsPrimary)
+            }
+            Err(error) => return Err(OnchainWalletError::internal(error.to_string())),
+        }
+        state.meta.remove(&account);
+        Ok(())
+    }
+
+    fn remove_address_type_blocking(
+        &self,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.with_state(|state| {
+            if state.primary == address_type {
+                return Err(OnchainWalletError::AddressTypeIsPrimary);
+            }
+            if !state.monitored.contains(&address_type) {
+                return Err(OnchainWalletError::AddressTypeNotMonitored);
+            }
+            Self::unload_from(state, OnchainWalletAccount::account_zero(address_type))?;
+            state
+                .monitored
+                .retain(|monitored| *monitored != address_type);
+            Ok(())
+        })
+    }
+
+    fn set_primary_blocking(
+        &self,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.with_state(|state| {
+            let old_primary = state.primary;
+            if address_type == old_primary {
+                return Ok(());
+            }
+            let account = OnchainWalletAccount::account_zero(address_type);
+            self.load_into(state, account)?;
+            state
+                .aggregate
+                .set_primary(account)
+                .map_err(|error| OnchainWalletError::internal(error.to_string()))?;
+            state.primary = address_type;
+            state
+                .monitored
+                .retain(|monitored| *monitored != address_type);
+            if !state.monitored.contains(&old_primary) {
+                state.monitored.push(old_primary);
+            }
+            Ok(())
+        })
+    }
+
+    fn add_account_blocking(
+        &self,
+        config: OnchainWalletAccountConfig,
+    ) -> Result<(), OnchainWalletError> {
+        let account = Self::verified_account(&self.seed, self.network, &config)?;
+        self.with_state(|state| {
+            self.load_into(state, account)?;
+            if !state.derived_accounts.contains(&account) {
+                state.derived_accounts.push(account);
+            }
+            Ok(())
+        })
+    }
+
+    fn remove_account_blocking(
+        &self,
+        account: OnchainWalletAccount,
+    ) -> Result<(), OnchainWalletError> {
+        validate_account_index(account.account_index)?;
+        self.with_state(|state| {
+            if !state.derived_accounts.contains(&account) {
+                return Err(OnchainWalletError::AccountNotRegistered);
+            }
+            Self::unload_from(state, account)?;
+            state.derived_accounts.retain(|derived| *derived != account);
+            Ok(())
+        })
+    }
+
+    fn list_utxos_blocking(&self) -> Result<Vec<OnchainWalletUtxo>, OnchainWalletError> {
+        self.read_state(|state| {
+            let mut utxos = Vec::new();
+            for account in state.loaded_accounts() {
+                let Some(wallet) = state.aggregate.wallet(&account) else {
+                    continue;
+                };
+                for output in wallet.list_unspent() {
+                    let confirmation_height = match &output.chain_position {
+                        ChainPosition::Confirmed { anchor, .. } => Some(anchor.block_id.height),
+                        ChainPosition::Unconfirmed { .. } => None,
+                    };
+                    utxos.push(OnchainWalletUtxo {
+                        txid: output.outpoint.txid.to_string(),
+                        vout: output.outpoint.vout,
+                        value_sats: output.txout.value.to_sat(),
+                        address: Address::from_script(&output.txout.script_pubkey, self.network)
+                            .ok()
+                            .map(|address| address.to_string()),
+                        account,
+                        keychain: output.keychain.into(),
+                        derivation_index: output.derivation_index,
+                        is_confirmed: confirmation_height.is_some(),
+                        confirmation_height,
+                    });
+                }
+            }
+            Ok(utxos)
+        })
+    }
+
+    fn list_transactions_blocking(
+        &self,
+    ) -> Result<Vec<OnchainWalletTransaction>, OnchainWalletError> {
+        self.read_state(|state| {
+            // A transaction between two accounts is in both wallets; it is listed once, as
+            // confirmed only when every wallet that has it agrees on the block.
+            let mut by_txid: HashMap<bitcoin::Txid, (Arc<Transaction>, OnchainWalletTransaction)> =
+                HashMap::new();
+            for wallet in state.aggregate.wallets().values() {
+                for wallet_tx in wallet.transactions() {
+                    let txid = wallet_tx.tx_node.txid;
+                    let (confirmation, first_seen, last_seen) = match wallet_tx.chain_position {
+                        ChainPosition::Confirmed { anchor, .. } => (Some(anchor), None, None),
+                        ChainPosition::Unconfirmed {
+                            first_seen,
+                            last_seen,
+                        } => (None, first_seen, last_seen),
+                    };
+                    let entry = OnchainWalletTransaction {
+                        txid: txid.to_string(),
+                        amount_sats: 0,
+                        fee_sats: None,
+                        is_confirmed: confirmation.is_some(),
+                        confirmation_height: confirmation.map(|anchor| anchor.block_id.height),
+                        confirmation_block_hash: confirmation
+                            .map(|anchor| anchor.block_id.hash.to_string()),
+                        confirmation_time: confirmation.map(|anchor| anchor.confirmation_time),
+                        first_seen,
+                        last_seen,
+                    };
+                    match by_txid.get_mut(&txid) {
+                        None => {
+                            by_txid.insert(txid, (Arc::clone(&wallet_tx.tx_node.tx), entry));
+                        }
+                        Some((_, known)) => {
+                            if known.confirmation_block_hash != entry.confirmation_block_hash {
+                                known.is_confirmed = false;
+                                known.confirmation_height = None;
+                                known.confirmation_block_hash = None;
+                                known.confirmation_time = None;
+                            }
+                            known.first_seen = match (known.first_seen, entry.first_seen) {
+                                (Some(a), Some(b)) => Some(a.min(b)),
+                                (a, b) => a.or(b),
+                            };
+                            known.last_seen = known.last_seen.max(entry.last_seen);
+                        }
+                    }
+                }
+            }
+            let mut transactions: Vec<OnchainWalletTransaction> = by_txid
+                .into_iter()
+                .map(|(txid, (tx, mut entry))| {
+                    if let Some((sent, received)) = state.aggregate.sent_and_received(txid) {
+                        let net = i128::from(received) - i128::from(sent);
+                        entry.amount_sats =
+                            i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX });
+                    }
+                    entry.fee_sats = state
+                        .aggregate
+                        .calculate_tx_fee(&tx)
+                        .ok()
+                        .map(|fee| fee.to_sat());
+                    entry
+                })
+                .collect();
+            // Unconfirmed first, then newest block first; the txid makes the order stable.
+            transactions.sort_by(|a, b| {
+                let key = |tx: &OnchainWalletTransaction| {
+                    (
+                        tx.is_confirmed,
+                        std::cmp::Reverse(tx.confirmation_height),
+                        std::cmp::Reverse(tx.last_seen),
+                    )
+                };
+                key(a).cmp(&key(b)).then_with(|| a.txid.cmp(&b.txid))
+            });
+            Ok(transactions)
+        })
+    }
+
+    fn status_blocking(&self) -> Result<OnchainWalletStatus, OnchainWalletError> {
+        let (tip_hash, tip_height, latest_sync_timestamp) = self.read_state(|state| {
+            let (hash, height) = state.aggregate.current_best_block();
+            let mut oldest = Some(u64::MAX);
+            for account in state.aggregate.loaded_keys() {
+                let synced = state.meta.get(&account).and_then(|meta| meta.last_sync_at);
+                oldest = match (oldest, synced) {
+                    (Some(oldest), Some(synced)) => Some(oldest.min(synced)),
+                    _ => None,
+                };
+            }
+            Ok((hash, height, oldest.filter(|at| *at != u64::MAX)))
+        })?;
+        let electrum_url = lock_or_recover(&self.server, "onchain wallet server")
+            .url
+            .clone();
+        Ok(OnchainWalletStatus {
+            tip_height,
+            tip_hash: tip_hash.to_string(),
+            latest_sync_timestamp,
+            electrum_url,
+        })
+    }
+
+    fn set_server_blocking(&self, electrum_url: String) -> Result<(), OnchainWalletError> {
+        let url = validate_server_url(&electrum_url)?;
+        // Under the state lock, so a sync that is applying its result sees the old or the new
+        // server and nothing in between.
+        self.with_state(|_| {
+            let mut server = lock_or_recover(&self.server, "onchain wallet server");
+            if server.url != url {
+                server.url = url;
+                server.generation += 1;
+                server.source = None;
+            }
+            Ok(())
+        })
+    }
+
+    fn stop_blocking(&self) {
+        // Recovering a poisoned lock is safe here: the state is only dropped.
+        let state = lock_or_recover(&self.state, "onchain wallet state").take();
+        if let Some(mut state) = state {
+            // Last chance for a change that an earlier failed write left staged.
+            if let Err(error) = state.aggregate.persist_all() {
+                log::warn!("onchain wallet: stopping with an unwritten change: {error}");
+            }
+        }
+        lock_or_recover(&self.server, "onchain wallet server").source = None;
+    }
+
+    // ── Sync ────────────────────────────────────────────────────────────
+
+    /// The connection to the current server, opened when there is none. Connecting happens
+    /// with no lock held.
+    fn chain_source(&self) -> Result<(Arc<dyn ChainSource>, u64), OnchainWalletError> {
+        let (url, generation) = {
+            let server = lock_or_recover(&self.server, "onchain wallet server");
+            if let Some(source) = &server.source {
+                return Ok((Arc::clone(source), server.generation));
+            }
+            (server.url.clone(), server.generation)
+        };
+        let source = (self.connector)(&url, self.network)?;
+        let mut server = lock_or_recover(&self.server, "onchain wallet server");
+        if server.generation != generation {
+            return Err(OnchainWalletError::SyncSuperseded);
+        }
+        server.source = Some(Arc::clone(&source));
+        Ok((source, generation))
+    }
+
+    fn drop_chain_source(&self, generation: u64) {
+        let mut server = lock_or_recover(&self.server, "onchain wallet server");
+        if server.generation == generation {
+            server.source = None;
+        }
+    }
+
+    fn plan_sync(
+        &self,
+        mode: &SyncMode,
+    ) -> Result<(Vec<PlannedSync>, Vec<Arc<Transaction>>), OnchainWalletError> {
+        self.with_state(|state| {
+            let mut planned = Vec::new();
+            for account in state.loaded_accounts() {
+                let Some(meta) = state.meta.get(&account).copied() else {
+                    continue;
+                };
+                let full_scan = matches!(mode, SyncMode::FullScan { .. }) || !meta.full_scanned;
+                let request = if full_scan {
+                    state
+                        .aggregate
+                        .wallet_full_scan_request(&account)
+                        .map(AccountRequest::FullScan)
+                } else if account.account_index == 0 {
+                    state
+                        .aggregate
+                        .wallet_incremental_sync_request(&account)
+                        .map(AccountRequest::Incremental)
+                } else {
+                    state
+                        .aggregate
+                        .wallet_incremental_sync_request_with_lookahead(&account)
+                        .map(AccountRequest::Incremental)
+                }
+                .map_err(|error| OnchainWalletError::internal(error.to_string()))?;
+                planned.push(PlannedSync {
+                    account,
+                    instance: meta.instance,
+                    request,
+                });
+            }
+            Ok((planned, state.aggregate.cached_txs()))
+        })
+    }
+
+    /// Applies one account's update and stores it with its sync time in one transaction.
+    fn apply_account_update(
+        state: &mut WalletState,
+        account: OnchainWalletAccount,
+        update: Update,
+        kind: OnchainSyncKind,
+    ) -> Result<(), OnchainWalletError> {
+        let at = now_secs();
+        let wallet = state
+            .aggregate
+            .wallets_mut()
+            .get_mut(&account)
+            .ok_or(OnchainWalletError::AccountNotRegistered)?;
+        // The events are dropped until the wallet stores them; they will be queued on the
+        // persister here, so they commit with the change set that caused them.
+        wallet
+            .apply_update_events(update)
+            .map_err(|error| OnchainWalletError::SyncFailed {
+                reason: error.to_string(),
+            })?;
+        // On a failed write the update stays applied in memory and staged, and the next write
+        // stores it. The account is not marked synced, so nothing is skipped after a restart.
+        Self::persist_account(
+            state,
+            account,
+            Some(SideWrite::Synced {
+                full_scan: kind == OnchainSyncKind::FullScan,
+                at,
+            }),
+        )?;
+        if let Some(meta) = state.meta.get_mut(&account) {
+            meta.last_sync_at = Some(at);
+            if kind == OnchainSyncKind::FullScan {
+                meta.full_scanned = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_blocking(&self, mode: SyncMode) -> Result<FinishedSync, OnchainWalletError> {
+        let started = Instant::now();
+        let (planned, cached_txs) = self.plan_sync(&mode)?;
+        let stop_gap = match mode {
+            SyncMode::Auto => DEFAULT_STOP_GAP,
+            SyncMode::FullScan { stop_gap } => stop_gap,
+        } as usize;
+
+        // No lock is held from here until the results are applied.
+        let (source, server_generation) = self.chain_source()?;
+        source.populate_tx_cache(cached_txs);
+        let mut fetched = Vec::new();
+        let mut failure = None;
+        for PlannedSync {
+            account,
+            instance,
+            request,
+        } in planned
+        {
+            let (update, kind) = match request {
+                AccountRequest::FullScan(request) => (
+                    source.full_scan(request, stop_gap).map(Update::from),
+                    OnchainSyncKind::FullScan,
+                ),
+                AccountRequest::Incremental(request) => (
+                    source.sync(request).map(Update::from),
+                    OnchainSyncKind::Incremental,
+                ),
+            };
+            match update.and_then(|update| validate_update(&update).map(|()| update)) {
+                Ok(update) => fetched.push((account, instance, update, kind)),
+                Err(error) => {
+                    // The server's own words stay at debug level: they can name a transaction.
+                    log::warn!("onchain wallet: sync of an account failed");
+                    log::debug!("onchain wallet: sync failure: {error}");
+                    if needs_reconnect(&error) {
+                        self.drop_chain_source(server_generation);
+                    }
+                    // The accounts share one connection, so the others would fail too.
+                    failure = Some(error);
+                    break;
+                }
+            }
+        }
+
+        let (result, accounts) = {
+            let mut guard = self.lock_state()?;
+            let state = guard.as_mut().ok_or(OnchainWalletError::WalletStopped)?;
+            // The server only changes under the state lock, so it cannot change after this check.
+            if lock_or_recover(&self.server, "onchain wallet server").generation
+                != server_generation
+            {
+                return Err(OnchainWalletError::SyncSuperseded);
+            }
+            let mut synced_accounts = Vec::new();
+            let mut superseded = false;
+            for (account, instance, update, kind) in fetched {
+                // An account unloaded, or unloaded and loaded again, since the plan.
+                if state.meta.get(&account).map(|meta| meta.instance) != Some(instance) {
+                    superseded = true;
+                    continue;
+                }
+                match Self::apply_account_update(state, account, update, kind) {
+                    Ok(()) => synced_accounts.push(OnchainAccountSyncResult { account, kind }),
+                    Err(error) => {
+                        log::warn!("onchain wallet: sync result of an account not stored");
+                        log::debug!("onchain wallet: apply failure: {error}");
+                        failure.get_or_insert(error);
+                    }
+                }
+            }
+            if let Some(error) = failure {
+                return Err(error);
+            }
+            if superseded {
+                return Err(OnchainWalletError::SyncSuperseded);
+            }
+            let (_, tip_height) = state.aggregate.current_best_block();
+            let accounts = state
+                .meta
+                .iter()
+                .map(|(account, meta)| (*account, meta.instance))
+                .collect();
+            (
+                OnchainSyncResult {
+                    synced_accounts,
+                    tip_height,
+                    joined: false,
+                },
+                accounts,
+            )
+        };
+        log::info!(
+            "onchain wallet: synced {} accounts in {} ms",
+            result.synced_accounts.len(),
+            started.elapsed().as_millis()
+        );
+        Ok(FinishedSync {
+            sequence: 0,
+            server_generation,
+            accounts,
+            result,
+        })
+    }
+
+    /// Whether a sync that finished while this call waited answers it: it must have covered
+    /// the server and the accounts the wallet has now.
+    fn joinable(&self, finished: &FinishedSync) -> bool {
+        let same_server = lock_or_recover(&self.server, "onchain wallet server").generation
+            == finished.server_generation;
+        let same_accounts = self
+            .with_state(|state| {
+                let now: HashSet<(OnchainWalletAccount, u64)> = state
+                    .meta
+                    .iter()
+                    .map(|(account, meta)| (*account, meta.instance))
+                    .collect();
+                Ok(now == finished.accounts.iter().copied().collect())
+            })
+            .unwrap_or(false);
+        same_server && same_accounts
+    }
+
+    async fn run_sync(
+        self: Arc<Self>,
+        mode: SyncMode,
+    ) -> Result<OnchainSyncResult, OnchainWalletError> {
+        let finished_before = self.finished_syncs.load(Ordering::Acquire);
+        // One sync at a time; a later call waits here, in arrival order. The guard moves into
+        // the blocking work, so a caller that stops waiting does not let a second sync start
+        // beside the one still running.
+        let gate = Arc::clone(&self.sync_gate).lock_owned().await;
+
+        let can_join = matches!(mode, SyncMode::Auto);
+        run_blocking(
+            "onchain wallet sync",
+            move || {
+                let _gate = gate;
+                if can_join {
+                    let last = lock_or_recover(&self.last_sync, "onchain wallet last sync");
+                    if let Some(finished) = last.as_ref() {
+                        if finished.sequence > finished_before && self.joinable(finished) {
+                            let mut result = finished.result.clone();
+                            result.joined = true;
+                            return Ok(result);
+                        }
+                    }
+                }
+                let mut finished = self.sync_blocking(mode)?;
+                finished.sequence = self.finished_syncs.fetch_add(1, Ordering::AcqRel) + 1;
+                let result = finished.result.clone();
+                *lock_or_recover(&self.last_sync, "onchain wallet last sync") = Some(finished);
+                Ok(result)
+            },
+            OnchainWalletError::internal,
+        )
+        .await
+    }
+
+    async fn call<T: Send + 'static>(
+        self: Arc<Self>,
+        name: &'static str,
+        work: impl FnOnce(&Self) -> Result<T, OnchainWalletError> + Send + 'static,
+    ) -> Result<T, OnchainWalletError> {
+        run_blocking(name, move || work(&self), OnchainWalletError::internal).await
+    }
+
+    /// A call whose work panics with the state locked, as a bug in a mutation would.
+    #[cfg(test)]
+    pub(super) async fn panic_under_lock_for_test(
+        self: Arc<Self>,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet test", |wallet| {
+            wallet.with_state(|_| panic!("mutation blew up"))
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn store_for_test(&self) -> Arc<Store> {
+        Arc::clone(&self.lock_state().unwrap().as_ref().unwrap().store)
+    }
+}
+
+fn account(address_type: OnchainAddressType, account_index: u32) -> OnchainWalletAccount {
+    OnchainWalletAccount {
+        address_type,
+        account_index,
+    }
+}
+
+fn single(mut infos: Vec<OnchainAddressInfo>) -> Result<OnchainAddressInfo, OnchainWalletError> {
+    infos
+        .pop()
+        .ok_or_else(|| OnchainWalletError::internal("no address was derived"))
+}
+
+/// Every call runs its work on a blocking thread and returns a typed error for a panic there.
+/// Method names follow ldk-node's `Node` and `OnchainPayment`.
+#[uniffi::export(async_runtime = "tokio")]
+impl OnchainWallet {
+    /// Opens the wallet from the store in the directory `storage_path`, creating the store
+    /// when there is none. Makes no network call: balance, transactions and addresses are
+    /// those of the last sync, and `sync` brings them up to date.
+    ///
+    /// A named constructor because it is async: Kotlin has no suspending primary constructor,
+    /// so it is `OnchainWallet.open(...)` there and in Swift.
+    ///
+    /// Fails with `SeedMismatch` or `NetworkMismatch` when the store belongs to another
+    /// wallet, `StoreCorrupt` when it cannot be read (see `onchain_wallet_delete_store`), and
+    /// `StoreInUse` when another wallet of this process has it open.
+    ///
+    /// The mnemonic and passphrase are zeroed here once the seed is derived. The seed and the
+    /// keys derived from it stay in memory until the wallet is dropped.
+    #[uniffi::constructor(name = "open")]
+    pub async fn open(
+        mnemonic: String,
+        passphrase: Option<String>,
+        network: CoreNetwork,
+        config: OnchainWalletConfig,
+        electrum_url: String,
+        storage_path: String,
+    ) -> Result<Arc<Self>, OnchainWalletError> {
+        let mnemonic = zeroize::Zeroizing::new(mnemonic);
+        let passphrase = passphrase.map(zeroize::Zeroizing::new);
+        run_blocking(
+            "onchain wallet open",
+            move || {
+                let seed = Seed::from_mnemonic(&mnemonic, passphrase.as_ref().map(|p| p.as_str()))?;
+                Self::open_with_seed(
+                    seed,
+                    network.into(),
+                    config,
+                    electrum_url,
+                    storage_path,
+                    Arc::new(connect_electrum),
+                )
+                .map(Arc::new)
+            },
+            OnchainWalletError::internal,
+        )
+        .await
+    }
+
+    /// Brings the wallet up to date with the Electrum server. An account that was never full
+    /// scanned gets a full scan with the default stop gap of 20, the others an incremental
+    /// sync. A call made while a sync runs waits for it and returns its result with
+    /// `joined = true`, unless the server or the accounts changed since.
+    ///
+    /// On an error the accounts synced before it are applied and stored.
+    pub async fn sync(self: Arc<Self>) -> Result<OnchainSyncResult, OnchainWalletError> {
+        self.run_sync(SyncMode::Auto).await
+    }
+
+    /// Full scans every loaded account until `stop_gap` unused addresses in a row (20 when
+    /// `None`, at most 1000). Waits for a running sync, then runs its own.
+    pub async fn full_scan(
+        self: Arc<Self>,
+        stop_gap: Option<u32>,
+    ) -> Result<OnchainSyncResult, OnchainWalletError> {
+        let stop_gap = stop_gap.unwrap_or(DEFAULT_STOP_GAP);
+        if stop_gap == 0 || stop_gap > MAX_STOP_GAP {
+            return Err(OnchainWalletError::invalid_input(format!(
+                "stop gap must be between 1 and {MAX_STOP_GAP}"
+            )));
+        }
+        self.run_sync(SyncMode::FullScan { stop_gap }).await
+    }
+
+    /// Switches the Electrum server without reopening the wallet. No network call; the next
+    /// sync connects. A sync running on the old server fails with `SyncSuperseded`.
+    pub async fn set_electrum_server(
+        self: Arc<Self>,
+        electrum_url: String,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet set server", move |wallet| {
+            wallet.set_server_blocking(electrum_url)
+        })
+        .await
+    }
+
+    /// Chain tip and sync times, from memory.
+    pub async fn status(self: Arc<Self>) -> Result<OnchainWalletStatus, OnchainWalletError> {
+        self.call("onchain wallet status", Self::status_blocking)
+            .await
+    }
+
+    /// Releases the store and the server connection. Later calls return `WalletStopped`. Call
+    /// it before opening another wallet on the same store or deleting the store, since the
+    /// foreign object may be freed late. Stopping twice succeeds.
+    pub async fn stop(self: Arc<Self>) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet stop", |wallet| {
+            wallet.stop_blocking();
+            Ok(())
+        })
+        .await
+    }
+
+    /// Balance over all loaded accounts.
+    pub async fn balance(self: Arc<Self>) -> Result<OnchainWalletBalance, OnchainWalletError> {
+        self.call("onchain wallet balance", Self::balance_blocking)
+            .await
+    }
+
+    pub async fn get_balance_for_address_type(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<OnchainAddressTypeBalance, OnchainWalletError> {
+        self.get_balance_for_onchain_wallet_account(address_type, 0)
+            .await
+    }
+
+    pub async fn get_balance_for_onchain_wallet_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+    ) -> Result<OnchainAddressTypeBalance, OnchainWalletError> {
+        self.call("onchain wallet account balance", move |wallet| {
+            wallet.account_balance_blocking(account(address_type, account_index))
+        })
+        .await
+    }
+
+    /// A new receive address of the primary address type. Its index is stored before the
+    /// address is returned.
+    pub async fn new_address(self: Arc<Self>) -> Result<String, OnchainWalletError> {
+        self.new_address_info().await.map(|info| info.address)
+    }
+
+    pub async fn new_address_info(
+        self: Arc<Self>,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.call("onchain wallet new address", |wallet| {
+            wallet.new_address_blocking(None)
+        })
+        .await
+    }
+
+    pub async fn new_address_for_type(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<String, OnchainWalletError> {
+        self.new_address_info_for_account(address_type, 0)
+            .await
+            .map(|info| info.address)
+    }
+
+    pub async fn new_address_info_for_type(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.new_address_info_for_account(address_type, 0).await
+    }
+
+    pub async fn new_address_for_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+    ) -> Result<String, OnchainWalletError> {
+        self.new_address_info_for_account(address_type, account_index)
+            .await
+            .map(|info| info.address)
+    }
+
+    pub async fn new_address_info_for_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.call("onchain wallet new address", move |wallet| {
+            wallet.new_address_blocking(Some(account(address_type, account_index)))
+        })
+        .await
+    }
+
+    /// The address at `index` of a loaded address type, without revealing it.
+    pub async fn address_info_for_type_at_index(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        keychain: OnchainKeychainKind,
+        index: u32,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.address_info_for_account_at_index(address_type, 0, keychain, index)
+            .await
+    }
+
+    pub async fn address_info_for_account_at_index(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+        keychain: OnchainKeychainKind,
+        index: u32,
+    ) -> Result<OnchainAddressInfo, OnchainWalletError> {
+        self.call("onchain wallet address info", move |wallet| {
+            wallet
+                .address_infos_blocking(account(address_type, account_index), keychain, index, 1)
+                .and_then(single)
+        })
+        .await
+    }
+
+    /// Up to 10,000 addresses from `start_index`, without revealing them.
+    pub async fn address_infos_for_type(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        keychain: OnchainKeychainKind,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<OnchainAddressInfo>, OnchainWalletError> {
+        self.address_infos_for_account(address_type, 0, keychain, start_index, count)
+            .await
+    }
+
+    pub async fn address_infos_for_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+        keychain: OnchainKeychainKind,
+        start_index: u32,
+        count: u32,
+    ) -> Result<Vec<OnchainAddressInfo>, OnchainWalletError> {
+        self.call("onchain wallet address infos", move |wallet| {
+            wallet.address_infos_blocking(
+                account(address_type, account_index),
+                keychain,
+                start_index,
+                count,
+            )
+        })
+        .await
+    }
+
+    /// Reveals receive addresses up to `index` and stores the index, so syncs watch them.
+    pub async fn reveal_receive_addresses_to(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        index: u32,
+    ) -> Result<(), OnchainWalletError> {
+        self.reveal_receive_addresses_to_account(address_type, 0, index)
+            .await
+    }
+
+    pub async fn reveal_receive_addresses_to_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+        index: u32,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet reveal addresses", move |wallet| {
+            wallet.reveal_blocking(account(address_type, account_index), index)
+        })
+        .await
+    }
+
+    /// The primary address type first, then the monitored ones.
+    pub async fn list_monitored_address_types(
+        self: Arc<Self>,
+    ) -> Result<Vec<OnchainAddressType>, OnchainWalletError> {
+        self.call("onchain wallet list address types", |wallet| {
+            wallet.with_state(|state| {
+                let mut types = vec![state.primary];
+                types.extend(state.monitored.iter().copied());
+                Ok(types)
+            })
+        })
+        .await
+    }
+
+    /// Loads another address type of account 0 from the store, or creates it. The next sync
+    /// full scans a new one.
+    pub async fn add_address_type_to_monitor(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet add address type", move |wallet| {
+            wallet.add_address_type_blocking(address_type)
+        })
+        .await
+    }
+
+    /// Unloads an address type. Its stored data is kept.
+    pub async fn remove_address_type_from_monitor(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet remove address type", move |wallet| {
+            wallet.remove_address_type_blocking(address_type)
+        })
+        .await
+    }
+
+    /// Makes `address_type` the one new addresses and change come from, loading it when
+    /// needed. The previous primary stays monitored.
+    pub async fn set_primary_address_type(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet set primary address type", move |wallet| {
+            wallet.set_primary_blocking(address_type)
+        })
+        .await
+    }
+
+    /// The xpub at `m/purpose'/coin_type'/account_index'`, for any account, loaded or not.
+    pub async fn export_onchain_wallet_account_xpub(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+    ) -> Result<String, OnchainWalletError> {
+        self.call("onchain wallet export xpub", move |wallet| {
+            wallet.with_state(|_| Ok(()))?;
+            derive_account_xpub_string(&wallet.seed, wallet.network, address_type, account_index)
+        })
+        .await
+    }
+
+    /// Loads an account at index 1 or above. `xpub` must be the one this wallet exports for
+    /// it. Loading an account that is loaded already succeeds.
+    pub async fn add_onchain_wallet_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+        xpub: String,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet add account", move |wallet| {
+            wallet.add_account_blocking(OnchainWalletAccountConfig {
+                address_type,
+                account_index,
+                xpub,
+            })
+        })
+        .await
+    }
+
+    /// Unloads an account at index 1 or above. Its stored data is kept.
+    pub async fn remove_onchain_wallet_account(
+        self: Arc<Self>,
+        address_type: OnchainAddressType,
+        account_index: u32,
+    ) -> Result<(), OnchainWalletError> {
+        self.call("onchain wallet remove account", move |wallet| {
+            wallet.remove_account_blocking(account(address_type, account_index))
+        })
+        .await
+    }
+
+    /// The loaded accounts at index 1 and above.
+    pub async fn list_onchain_wallet_accounts(
+        self: Arc<Self>,
+    ) -> Result<Vec<OnchainWalletAccount>, OnchainWalletError> {
+        self.call("onchain wallet list accounts", |wallet| {
+            wallet.with_state(|state| Ok(state.derived_accounts.clone()))
+        })
+        .await
+    }
+
+    /// Unspent outputs of all loaded accounts, unconfirmed ones included.
+    pub async fn list_utxos(self: Arc<Self>) -> Result<Vec<OnchainWalletUtxo>, OnchainWalletError> {
+        self.call("onchain wallet list utxos", Self::list_utxos_blocking)
+            .await
+    }
+
+    /// Transactions of all loaded accounts: unconfirmed first, then newest block first.
+    pub async fn list_transactions(
+        self: Arc<Self>,
+    ) -> Result<Vec<OnchainWalletTransaction>, OnchainWalletError> {
+        self.call(
+            "onchain wallet list transactions",
+            Self::list_transactions_blocking,
+        )
+        .await
+    }
+}
+
+/// Deletes the wallet store in the directory `storage_path`. The answer to `StoreCorrupt`:
+/// delete, open a new wallet and run `full_scan`. Fails with `StoreInUse` while a wallet has
+/// the store open, so `stop` that wallet first. Deleting a store that is not there succeeds.
+#[uniffi::export]
+pub async fn onchain_wallet_delete_store(storage_path: String) -> Result<(), OnchainWalletError> {
+    run_blocking(
+        "onchain wallet delete store",
+        move || super::store::delete_store(&storage_path),
+        OnchainWalletError::internal,
+    )
+    .await
+}

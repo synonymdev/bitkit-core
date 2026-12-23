@@ -1,0 +1,339 @@
+use std::sync::Arc;
+
+use bdk_chain::{BlockId, ConfirmationBlockTime, Merge};
+use bdk_wallet::ChangeSet;
+use bitcoin::hashes::Hash;
+use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
+
+use super::super::errors::OnchainWalletError;
+use super::super::store::{delete_store, SideWrite, Store, SCHEMA_VERSION, STORE_FILE_NAME};
+use super::super::types::{OnchainAddressType, OnchainWalletAccount};
+use super::super::wallet::onchain_wallet_delete_store;
+use super::support::*;
+
+const ACCOUNT: OnchainWalletAccount = OnchainWalletAccount {
+    address_type: OnchainAddressType::NativeSegwit,
+    account_index: 0,
+};
+
+fn open_store(dir: &std::path::Path) -> Result<Arc<Store>, OnchainWalletError> {
+    Store::open(dir.to_str().unwrap(), Network::Regtest, "seed-a")
+}
+
+fn raw(dir: &std::path::Path) -> rusqlite::Connection {
+    rusqlite::Connection::open(dir.join(STORE_FILE_NAME)).unwrap()
+}
+
+/// A change set that touches the chain, the graph and the index.
+fn changeset(n: u8) -> ChangeSet {
+    let mut changeset = ChangeSet::default();
+    changeset
+        .local_chain
+        .blocks
+        .insert(u32::from(n), Some(BlockHash::from_byte_array([n; 32])));
+    let txid = Txid::from_byte_array([n; 32]);
+    changeset.tx_graph.txouts.insert(
+        OutPoint::new(txid, 1),
+        TxOut {
+            value: Amount::from_sat(u64::from(n) * 1000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51, n]),
+        },
+    );
+    changeset.tx_graph.anchors.insert((
+        ConfirmationBlockTime {
+            block_id: BlockId {
+                height: u32::from(n),
+                hash: BlockHash::from_byte_array([n; 32]),
+            },
+            confirmation_time: 1_700_000_000,
+        },
+        txid,
+    ));
+    changeset.tx_graph.last_seen.insert(txid, u64::from(n));
+    changeset
+}
+
+#[test]
+fn a_new_store_has_the_current_schema_version() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    let version: u32 = raw(dir.path())
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(version, SCHEMA_VERSION);
+    // The same wallet opens it again.
+    open_store(dir.path()).unwrap();
+}
+
+#[test]
+fn a_store_of_another_seed_or_network_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    let path = dir.path().to_str().unwrap();
+    assert_eq!(
+        Store::open(path, Network::Regtest, "seed-b").err(),
+        Some(OnchainWalletError::SeedMismatch)
+    );
+    assert_eq!(
+        Store::open(path, Network::Bitcoin, "seed-a").err(),
+        Some(OnchainWalletError::NetworkMismatch)
+    );
+    // A refused open leaves the store free and unchanged.
+    open_store(dir.path()).unwrap();
+}
+
+#[test]
+fn a_store_is_open_once_per_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreInUse)
+    );
+    // The same directory by another spelling is the same store.
+    let other_spelling = dir.path().join(".").join("");
+    assert_eq!(
+        open_store(&other_spelling).err(),
+        Some(OnchainWalletError::StoreInUse)
+    );
+    assert_eq!(
+        delete_store(dir.path().to_str().unwrap()),
+        Err(OnchainWalletError::StoreInUse)
+    );
+    drop(store);
+    open_store(dir.path()).unwrap();
+}
+
+#[test]
+fn a_store_from_a_newer_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    raw(dir.path())
+        .pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+        .unwrap();
+    assert_eq!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreUnsupportedVersion {
+            found: SCHEMA_VERSION + 1
+        })
+    );
+}
+
+#[test]
+fn a_file_that_is_no_database_is_corrupt_and_can_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(STORE_FILE_NAME), vec![0x42; 8192]).unwrap();
+    assert!(matches!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreCorrupt { .. })
+    ));
+    delete_store(dir.path().to_str().unwrap()).unwrap();
+    assert!(!dir.path().join(STORE_FILE_NAME).exists());
+    open_store(dir.path()).unwrap();
+}
+
+#[test]
+fn an_unversioned_database_with_foreign_tables_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    raw(dir.path())
+        .execute_batch("CREATE TABLE accounts (x INTEGER);")
+        .unwrap();
+    assert!(matches!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreCorrupt { .. })
+    ));
+}
+
+#[test]
+fn accounts_without_wallet_metadata_are_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    store.ensure_account(ACCOUNT).unwrap();
+    store.execute_for_test("DELETE FROM wallet_meta");
+    drop(store);
+    assert!(matches!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreCorrupt { .. })
+    ));
+}
+
+#[test]
+fn deleting_a_missing_store_succeeds_and_an_empty_path_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    delete_store(dir.path().join("nothing-here").to_str().unwrap()).unwrap();
+    delete_store(dir.path().to_str().unwrap()).unwrap();
+    assert!(matches!(
+        delete_store("  "),
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        Store::open("", Network::Regtest, "seed-a").err(),
+        Some(OnchainWalletError::InvalidInput { .. })
+    ));
+}
+
+#[test]
+fn change_sets_survive_json_and_merge_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(account.last_full_scan_at, None);
+    assert_eq!(store.ensure_account(ACCOUNT).unwrap().id, account.id);
+
+    let mut expected = ChangeSet::default();
+    for n in 1..=5 {
+        store.append(account.id, &changeset(n), &[]).unwrap();
+        expected.merge(changeset(n));
+    }
+    // A later row overrides an earlier one, as in memory.
+    let mut reorg = ChangeSet::default();
+    reorg.local_chain.blocks.insert(5, None);
+    store.append(account.id, &reorg, &[]).unwrap();
+    expected.merge(reorg);
+
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+    assert_eq!(expected.local_chain.blocks.get(&5), Some(&None));
+    assert_eq!(store.changeset_rows(account.id), 6);
+}
+
+#[test]
+fn many_rows_are_compacted_on_load_without_changing_the_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let other = store
+        .ensure_account(OnchainWalletAccount {
+            address_type: OnchainAddressType::Taproot,
+            account_index: 3,
+        })
+        .unwrap();
+    store.append(other.id, &changeset(200), &[]).unwrap();
+
+    let mut expected = ChangeSet::default();
+    for n in 1..=40 {
+        store.append(account.id, &changeset(n), &[]).unwrap();
+        expected.merge(changeset(n));
+    }
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+    assert_eq!(store.changeset_rows(account.id), 1);
+    // The compacted row reads back the same, and new rows still land after it.
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+    store.append(account.id, &changeset(41), &[]).unwrap();
+    expected.merge(changeset(41));
+    drop(store);
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+    // Another account's rows are untouched.
+    assert_eq!(store.load_changeset(other.id).unwrap(), changeset(200));
+
+    store.compact(account.id).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+}
+
+#[test]
+fn an_unreadable_change_set_is_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    store.append(account.id, &changeset(1), &[]).unwrap();
+    store.execute_for_test("INSERT INTO changesets (account_id, data) VALUES (1, '{not json')");
+    assert!(matches!(
+        store.load_changeset(account.id),
+        Err(OnchainWalletError::StoreCorrupt { .. })
+    ));
+    // A column of the wrong type is corrupt too, not a retryable write error.
+    store.execute_for_test(
+        "DELETE FROM changesets; INSERT INTO changesets (account_id, data) VALUES (1, x'00ff')",
+    );
+    assert!(matches!(
+        store.load_changeset(account.id),
+        Err(OnchainWalletError::StoreCorrupt { .. })
+    ));
+}
+
+#[test]
+fn change_sets_of_two_networks_in_one_account_are_corrupt() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    for network in [Network::Regtest, Network::Bitcoin] {
+        let changeset = ChangeSet {
+            network: Some(network),
+            ..Default::default()
+        };
+        store.append(account.id, &changeset, &[]).unwrap();
+    }
+    assert!(matches!(
+        store.load_changeset(account.id),
+        Err(OnchainWalletError::StoreCorrupt { .. })
+    ));
+}
+
+#[test]
+fn a_change_set_for_an_unknown_account_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    assert!(matches!(
+        store.append(99, &changeset(1), &[]),
+        Err(OnchainWalletError::StoreCorrupt { .. })
+    ));
+}
+
+#[test]
+fn sync_times_commit_with_their_change_set_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+
+    store.fail_writes(true);
+    let synced = [SideWrite::Synced {
+        full_scan: true,
+        at: 111,
+    }];
+    assert!(matches!(
+        store.append(account.id, &changeset(1), &synced),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    assert!(matches!(
+        store.write_side_writes(account.id, &synced),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    assert_eq!(store.changeset_rows(account.id), 0);
+    assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
+
+    store.fail_writes(false);
+    store.append(account.id, &changeset(1), &synced).unwrap();
+    let row = store.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(
+        (row.last_full_scan_at, row.last_sync_at),
+        (Some(111), Some(111))
+    );
+
+    let incremental = [SideWrite::Synced {
+        full_scan: false,
+        at: 222,
+    }];
+    store.write_side_writes(account.id, &incremental).unwrap();
+    let row = store.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(
+        (row.last_full_scan_at, row.last_sync_at),
+        (Some(111), Some(222))
+    );
+}
+
+#[tokio::test]
+async fn the_exported_delete_removes_the_store_and_its_sidecar_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().new_address().await.unwrap();
+    let path = dir.path().to_str().unwrap().to_string();
+    assert_eq!(
+        onchain_wallet_delete_store(path.clone()).await,
+        Err(OnchainWalletError::StoreInUse)
+    );
+    wallet.stop().await.unwrap();
+    onchain_wallet_delete_store(path).await.unwrap();
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
