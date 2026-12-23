@@ -88,6 +88,8 @@ its funds without a new full scan.
   payment found at one of those reveals up to it.
 - `full_scan(stop_gap)` scans every account again. Use it after a restore from another
   device, where funds may sit at addresses this store never revealed.
+- A full scan asks about every revealed address, and stops after `stop_gap` unused ones in a
+  row past the last revealed one.
 - One sync runs at a time. A `sync` called while another runs waits for it and returns its
   result with `joined = true`, when nothing changed since that sync chose what to ask: the
   same server, no account added or removed, no address revealed. Otherwise it runs its own
@@ -99,12 +101,13 @@ its funds without a new full scan.
   account it is on, which is one round of requests for its revealed addresses.
 - A sync whose account was removed, or removed and added again, while it ran returns
   `SyncSuperseded`; its other accounts are applied.
-- A full scan follows at most 100,000 addresses per keychain. A server that reports a
-  payment at every address it is asked about fails the scan with `SyncFailed` there instead
-  of keeping it going. There is no time limit, so a long scan on a slow connection finishes.
+- A full scan follows at most 100,000 addresses per keychain past the last revealed one. A
+  server that reports a payment at every address it is asked about fails the scan with
+  `SyncFailed` there instead of keeping it going. There is no time limit, so a long scan on a slow connection finishes.
 - An update is refused with `SyncFailed` when one of its transactions pays out more than
-  21 million BTC, or when the account's transactions together would pay out more than 1,000
-  times that. Nothing of it is stored.
+  21 million BTC, or when the transactions of all loaded accounts together would pay out
+  more than 1,000 times that. Nothing of it is stored. Accounts stored one at a time that
+  pass this bound together give `StoreCorrupt` when they are opened or added together.
 - When one account fails, the accounts fetched before it are still applied and the call
   returns the error.
 - The connection is checked against the network's genesis block: a server of another network
@@ -126,23 +129,29 @@ was handed out.
 
 ## Moving a wallet from ldk-node
 
-A new store knows nothing about the addresses ldk-node handed out. The first `sync` full
-scans and reveals up to the last address that was *paid*. ldk-node may have shown later ones
-that nobody paid yet. Without the step below the wallet would hand those out again, to
-another payer.
+A new store knows nothing about the addresses ldk-node handed out. On its own, the first
+`sync` full scans until 20 addresses in a row are unused and reveals up to the last one that
+was *paid*. ldk-node may have handed out more. Two things go wrong without the step below:
 
-Right after the first `open` of a new store, before showing any address:
+- Funds are missed. A payment at an address more than 20 past the paid one before it is
+  beyond the scan's stop gap, and beyond the 25 addresses later syncs look ahead. The
+  wallet shows a lower balance. No later `sync` finds the rest, and a `full_scan` only with
+  a stop gap wide enough to reach it.
+- Addresses are reused. The wallet hands out again the addresses ldk-node showed after the
+  last paid one, to another payer.
+
+Right after the first `open` of a new store, before showing any address or balance:
 
 1. For each address type the old wallet used, read ldk-node's last revealed receive index
    (the index of its newest address of that type).
 2. Call `reveal_receive_addresses_to(type, index)`, following `max_index` if it returns
    `RevealLimitExceeded`.
-3. Call `sync`.
+3. Call `sync`. Its full scan asks about every revealed address and counts the stop gap
+   only past the last one.
 
-A payment to an address past the revealed ones is still found, up to 25 addresses ahead
-(see Syncing), so a wallet that skipped the step sees its funds. The step is what keeps an
-address from being used twice. The same applies after `onchain_wallet_delete_store`: keep the
-highest index the app showed and reveal to it again.
+Do the same after `onchain_wallet_delete_store`, the recovery from `StoreCorrupt`: keep the
+highest index per address type that the app revealed or showed, outside the store, and
+reveal to it again before the `full_scan`.
 
 ## Store
 
@@ -159,7 +168,7 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 `PRAGMA user_version` is the schema version (1). A sync result and its sync time commit in one
 transaction, and no transaction is open during network work.
 
-The file uses a rollback journal with `synchronous=FULL`, not WAL. An open wallet holds no
+The file uses a rollback journal with `synchronous=FULL` and `fullfsync=ON`, not WAL. An open wallet holds no
 lock on the file between two calls, so iOS does not end a suspended app for a lock on a file
 in a shared container. A write is on disk when its call returns, and a crash in the middle
 of one leaves the state before it.
@@ -169,7 +178,7 @@ of one leaves the state before it.
 | Error | Meaning | What the app does |
 |---|---|---|
 | `SeedMismatch`, `NetworkMismatch` | the store belongs to another wallet or network | use another `storagePath`, or delete the store |
-| `StoreCorrupt` | the file or a change set cannot be read | `onchain_wallet_delete_store`, `open`, `full_scan` |
+| `StoreCorrupt` | the file or a change set cannot be read | `onchain_wallet_delete_store`, `open`, reveal to the kept indexes (see Moving a wallet from ldk-node), `full_scan` |
 | `StoreUnsupportedVersion` | written by a newer version | update the app |
 | `StoreInUse` | another wallet has the store open | `stop` it first |
 | `Persistence` | a write failed (disk full, I/O) | retry; staged changes go out with the next write |
@@ -185,7 +194,8 @@ of one leaves the state before it.
 goes to the debug log only.
 
 `onchain_wallet_delete_store(storage_path)` removes the file and its journal files. It returns
-`StoreInUse` while a wallet has it open. The wallet's funds are found again by a full scan.
+`StoreInUse` while a wallet has it open. The wallet's funds are found again by a full scan,
+after revealing to the indexes the app kept.
 
 ## Tests
 
