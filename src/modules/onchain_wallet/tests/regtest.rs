@@ -409,3 +409,253 @@ async fn the_exported_constructor_refuses_a_bad_mnemonic() {
     // Nothing was created for a wallet that never opened.
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+/// Runs several calls in one request, so bitcoind does them back to back.
+async fn rpc_batch(calls: Vec<(&str, Value)>) -> Vec<Value> {
+    let url = std::env::var("ONCHAIN_WALLET_BITCOIND_RPC")
+        .unwrap_or_else(|_| "http://127.0.0.1:43782".into());
+    let body: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(id, (method, params))| {
+            json!({ "jsonrpc": "1.0", "id": id, "method": method, "params": params })
+        })
+        .collect();
+    let responses: Vec<Value> = reqwest::Client::new()
+        .post(url)
+        .basic_auth("polaruser", Some("polarpass"))
+        .json(&body)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .expect("bitcoind RPC is not reachable")
+        .json()
+        .await
+        .unwrap();
+    for (response, (method, _)) in responses.iter().zip(&calls) {
+        assert!(
+            response["error"].is_null(),
+            "{method}: {}",
+            response["error"]
+        );
+    }
+    responses
+        .into_iter()
+        .map(|response| response["result"].clone())
+        .collect()
+}
+
+/// Syncs until `done` holds for the balance and the transaction list.
+async fn sync_until_listed(
+    wallet: &Arc<OnchainWallet>,
+    what: &str,
+    done: impl Fn(&OnchainWalletBalance, &[OnchainWalletTransaction]) -> bool,
+) -> (OnchainWalletBalance, Vec<OnchainWalletTransaction>) {
+    let started = Instant::now();
+    loop {
+        wallet.clone().sync().await.unwrap();
+        let balance = wallet.clone().balance().await.unwrap();
+        let transactions = wallet.clone().list_transactions().await.unwrap();
+        if done(&balance, &transactions) {
+            return (balance, transactions);
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "timed out waiting for {what}: {balance:?} {transactions:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_replaced_incoming_payment_is_listed_once() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mnemonic = new_mnemonic();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet.clone().sync().await.unwrap();
+    let address = wallet.clone().new_address().await.unwrap();
+
+    // A replaceable payment, seen in the mempool.
+    let original = rpc(
+        "sendtoaddress",
+        json!([address, "0.00100000", "", "", false, true]),
+    )
+    .await
+    .as_str()
+    .unwrap()
+    .to_string();
+    sync_until_listed(&wallet, "the payment", |balance, transactions| {
+        balance.untrusted_pending_sats == 100_000
+            && transactions.iter().any(|tx| tx.txid == original)
+    })
+    .await;
+
+    // The sender bumps its fee: another transaction pays the same address.
+    let replacement = rpc("bumpfee", json!([original])).await["txid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(replacement, original);
+    let (balance, transactions) =
+        sync_until_listed(&wallet, "the replacement alone", |_, transactions| {
+            transactions.len() == 1 && transactions[0].txid == replacement
+        })
+        .await;
+    // The payment counts once.
+    assert_eq!(
+        (balance.total_sats, balance.untrusted_pending_sats),
+        (100_000, 100_000)
+    );
+    assert!(!transactions[0].is_confirmed);
+    assert_eq!(transactions[0].amount_sats, 100_000);
+    assert_eq!(wallet.clone().list_utxos().await.unwrap().len(), 1);
+
+    // The same view comes back from the store.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    assert_eq!(wallet.clone().balance().await.unwrap(), balance);
+    assert_eq!(
+        wallet.clone().list_transactions().await.unwrap(),
+        transactions
+    );
+
+    mine(1).await;
+    let (balance, transactions) = sync_until_listed(&wallet, "its confirmation", |balance, _| {
+        balance.confirmed_sats == 100_000
+    })
+    .await;
+    assert_eq!(balance.total_sats, 100_000);
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].txid, replacement);
+    let utxos = wallet.clone().list_utxos().await.unwrap();
+    assert_eq!(utxos.len(), 1);
+    assert_eq!(utxos[0].txid, replacement);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_reorg_unconfirms_a_payment_until_it_is_mined_again() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mnemonic = new_mnemonic();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet.clone().sync().await.unwrap();
+    let address = wallet.clone().new_address().await.unwrap();
+    let txid = send(&address, 200_000).await;
+    mine(1).await;
+    let (_, transactions) = sync_until_listed(&wallet, "the confirmation", |balance, _| {
+        balance.confirmed_sats == 200_000
+    })
+    .await;
+    let old_block = transactions[0].confirmation_block_hash.clone().unwrap();
+    let old_height = transactions[0].confirmation_height.unwrap();
+    assert_eq!(
+        old_block,
+        rpc("getbestblockhash", json!([])).await.as_str().unwrap()
+    );
+
+    // Replace the tip by two empty blocks. All three calls go in one request: electrs
+    // 0.10.2 hangs when it sees the chain get shorter, so it must not see the step between.
+    let miner = rpc("getnewaddress", json!([])).await;
+    rpc_batch(vec![
+        ("invalidateblock", json!([old_block])),
+        ("generateblock", json!([miner, []])),
+        ("generateblock", json!([miner, []])),
+    ])
+    .await;
+    assert_eq!(
+        rpc("getblockcount", json!([])).await.as_u64().unwrap(),
+        u64::from(old_height) + 1
+    );
+    assert_eq!(rpc("getrawmempool", json!([])).await, json!([txid]));
+
+    let (balance, transactions) = sync_until_listed(&wallet, "the reorg", |balance, _| {
+        balance.confirmed_sats == 0 && balance.untrusted_pending_sats == 200_000
+    })
+    .await;
+    assert_eq!(balance.total_sats, 200_000);
+    assert_eq!(transactions.len(), 1);
+    assert!(!transactions[0].is_confirmed);
+    assert_eq!(transactions[0].confirmation_block_hash, None);
+    let status = wallet.clone().status().await.unwrap();
+    assert_eq!(status.tip_height, old_height + 1);
+    assert_eq!(
+        status.tip_hash,
+        rpc("getbestblockhash", json!([])).await.as_str().unwrap()
+    );
+
+    // The reorged view is what the store holds.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    assert_eq!(wallet.clone().balance().await.unwrap(), balance);
+    assert_eq!(
+        wallet.clone().status().await.unwrap().tip_hash,
+        status.tip_hash
+    );
+
+    mine(1).await;
+    let (balance, transactions) =
+        sync_until_listed(&wallet, "the new confirmation", |balance, _| {
+            balance.confirmed_sats == 200_000
+        })
+        .await;
+    assert_eq!(balance.total_sats, 200_000);
+    assert_eq!(transactions.len(), 1);
+    assert_eq!(transactions[0].confirmation_height, Some(old_height + 2));
+    assert_ne!(transactions[0].confirmation_block_hash, Some(old_block));
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    assert_eq!(
+        wallet.clone().list_transactions().await.unwrap(),
+        transactions
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_dead_servers_fail_in_bounded_time_and_the_wallet_recovers() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    let tip = wallet.clone().sync().await.unwrap().tip_height;
+
+    // A server that accepts the connection and never answers.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in listener.incoming() {
+            held.push(stream);
+        }
+    });
+    wallet
+        .clone()
+        .set_electrum_server(format!("tcp://127.0.0.1:{port}"))
+        .await
+        .unwrap();
+    let started = Instant::now();
+    let error = wallet.clone().sync().await.unwrap_err();
+    assert!(
+        matches!(
+            error,
+            OnchainWalletError::Timeout | OnchainWalletError::Connection { .. }
+        ),
+        "{error:?}"
+    );
+    assert!(started.elapsed() < Duration::from_secs(60));
+    // The stored view is untouched and the real server works at once.
+    assert_eq!(wallet.clone().status().await.unwrap().tip_height, tip);
+    wallet
+        .clone()
+        .set_electrum_server(electrum_url())
+        .await
+        .unwrap();
+    wallet.clone().sync().await.unwrap();
+}
