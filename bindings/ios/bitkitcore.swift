@@ -1279,8 +1279,8 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     /**
      * Spends this wallet's outputs of the pending transaction `txid` in a child that pays
      * `fee_rate`, so miners take both. Without a rate, the one
-     * `calculate_cpfp_fee_rate(txid, true)` gives is used. The child pays to
-     * `destination_address`, or to a change address of this wallet.
+     * `calculate_cpfp_fee_rate(txid, true, destination_address)` gives is used. The child
+     * pays to `destination_address`, or to a change address of this wallet.
      */
     func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?) async throws  -> OnchainSendResult
     
@@ -1317,32 +1317,56 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     
     /**
      * Replaces the pending transaction `txid` with one that pays `fee_rate` and the same
-     * recipients. The higher fee comes out of its change, then out of other confirmed coins.
-     * The result names the replacement.
+     * recipients. The higher fee comes out of its change, then out of confirmed coins
+     * that are worth their own fee at that rate; what those leave becomes change, also
+     * when the original had none. A transaction whose only output is this wallet's pays
+     * the fee out of that output. The result names the replacement.
+     *
+     * Fails with `TransactionHasDescendant` when a pending transaction of this wallet
+     * spends an output of `txid`: replacing would cancel that one too.
+     *
+     * `txid` may also name a transaction `list_pending_broadcasts` lists as `Dropped`. Its
+     * replacement spends the same coins, so only one of the two can confirm.
      */
     func bumpFeeByRbf(txid: String, feeRate: OnchainFeeRate) async throws  -> OnchainSendResult
     
     /**
-     * The fee rate a child of the pending transaction `parent_txid` needs so that both
-     * together pay the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     * The fee rate a child of the pending transaction `parent_txid` needs so that the
+     * package pays the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     * The package is the child, sized for `destination_address` or a change address, the
+     * parent, and the parent's unconfirmed ancestors whose fees this wallet knows. An
+     * ancestor paid from coins the wallet does not know is not counted, so the result can
+     * be too low below an incoming payment that itself waits on a cheap parent.
+     *
+     * Fails with `TransactionFeeUnknown` when the parent's own fee is not known: pass a
+     * rate to `accelerate_by_cpfp` then.
      */
-    func calculateCpfpFeeRate(parentTxid: String, urgent: Bool) async throws  -> OnchainFeeRate
+    func calculateCpfpFeeRate(parentTxid: String, urgent: Bool, destinationAddress: String?) async throws  -> OnchainFeeRate
     
     /**
      * [`Self::calculate_cpfp_fee_rate`] for a rate the caller already has. No network call.
      */
-    func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate) async throws  -> OnchainFeeRate
+    func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate, destinationAddress: String?) async throws  -> OnchainFeeRate
     
     /**
-     * The fee of sending every spendable coin to `address`.
+     * The fee of sending every spendable coin to `address`, or every one of
+     * `utxos_to_spend`. Coins that cost more in fee than they hold are not sent and not
+     * paid for; [`Self::quote_send_all`] says how many those are.
      */
-    func calculateSendAllFee(address: String, feeRate: OnchainFeeRate) async throws  -> UInt64
+    func calculateSendAllFee(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> UInt64
     
     /**
      * The fee of sending `amount_sats` to `address`. When the spendable balance covers the
      * amount but not its fee on top, this is the fee of sending everything.
      */
     func calculateTotalFee(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> UInt64
+    
+    /**
+     * Forgets a broadcast a sync marked `Dropped`. The wallet keeps nothing of the
+     * transaction after this, so it can no longer be sent again or replaced; a node that
+     * still has it can still confirm it. Only a dropped broadcast can be dismissed.
+     */
+    func dismissDroppedBroadcast(txid: String) async throws 
     
     /**
      * The server's fee estimates for confirmation within each of `target_blocks`, asked
@@ -1376,7 +1400,8 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func listOnchainWalletAccounts() async throws  -> [OnchainWalletAccount]
     
     /**
-     * The transactions this wallet broadcast that are not confirmed, oldest first.
+     * The transactions this wallet broadcast that are not confirmed, oldest first, with
+     * the ones a sync marked `Dropped`.
      */
     func listPendingBroadcasts() async throws  -> [OnchainPendingBroadcast]
     
@@ -1412,9 +1437,24 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func newAddressInfoForType(addressType: OnchainAddressType) async throws  -> OnchainAddressInfo
     
     /**
-     * [`Self::prepare_send_to_address`] for every spendable coin.
+     * [`Self::accelerate_by_cpfp`] without the broadcast, to show the child's fee first.
+     * The parent's outputs it spends are held.
      */
-    func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate) async throws  -> PreparedOnchainSend
+    func prepareAccelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?) async throws  -> PreparedOnchainSend
+    
+    /**
+     * [`Self::bump_fee_by_rbf`] without the broadcast, to show the replacement's fee
+     * first. Until it is broadcast the original is untouched and can be bumped another
+     * way; only coins the replacement adds are held. Of several prepared for one
+     * transaction, one can be broadcast.
+     */
+    func prepareBumpFeeByRbf(txid: String, feeRate: OnchainFeeRate) async throws  -> PreparedOnchainSend
+    
+    /**
+     * [`Self::prepare_send_to_address`] for every spendable coin, or every one of
+     * `utxos_to_spend`. The result says how many coins were left out as not worth their fee.
+     */
+    func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> PreparedOnchainSend
     
     /**
      * Builds and signs a send without broadcasting it, to show its txid and fee first. Its
@@ -1423,11 +1463,19 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func prepareSendToAddress(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> PreparedOnchainSend
     
     /**
-     * Hands the pending transaction `txid` to the server again, unchanged. For a send whose
-     * outcome is unknown this is the safe retry: it cannot pay twice. A refusal here
-     * changes nothing; a sync decides what became of the transaction.
+     * What sending every spendable coin to `address` comes to, or every one of
+     * `utxos_to_spend`: the fee, what arrives, and the coins left where they are because
+     * each costs more in fee at `fee_rate` than it holds. Nothing is held.
      */
-    func rebroadcastTransaction(txid: String) async throws  -> OnchainSendResult
+    func quoteSendAll(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> OnchainSendAllQuote
+    
+    /**
+     * Hands the transaction `txid` to the server again, unchanged: a pending one, or one
+     * listed as `Dropped`, which counts as pending again from this call on. For a send
+     * whose outcome is unknown or that a server lost this is the safe retry: it cannot pay
+     * twice. A refusal here changes nothing; a sync decides what became of the transaction.
+     */
+    func rebroadcastTransaction(txid: String) async throws  -> OnchainRebroadcastResult
     
     /**
      * Unloads an address type. Its stored data is kept.
@@ -1453,9 +1501,11 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func selectUtxosWithAlgorithm(targetAmountSats: UInt64, feeRate: OnchainFeeRate, algorithm: OnchainCoinSelectionAlgorithm, utxos: [OnchainOutPoint]?) async throws  -> [OnchainWalletUtxo]
     
     /**
-     * Sends every spendable coin to `address`, less the fee.
+     * Sends every spendable coin to `address`, less the fee, or every one of
+     * `utxos_to_spend`. A coin that costs more in fee at `fee_rate` than it holds stays in
+     * the wallet; with nothing worth sending the call fails with `UneconomicalOutputs`.
      */
-    func sendAllToAddress(address: String, feeRate: OnchainFeeRate) async throws  -> OnchainSendResult
+    func sendAllToAddress(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> OnchainSendResult
     
     /**
      * Sends `amount_sats` to `address`, from `utxos_to_spend` exactly when given. The
@@ -1594,8 +1644,8 @@ public static func `open`(mnemonic: String, passphrase: String?, network: Networ
     /**
      * Spends this wallet's outputs of the pending transaction `txid` in a child that pays
      * `fee_rate`, so miners take both. Without a rate, the one
-     * `calculate_cpfp_fee_rate(txid, true)` gives is used. The child pays to
-     * `destination_address`, or to a change address of this wallet.
+     * `calculate_cpfp_fee_rate(txid, true, destination_address)` gives is used. The child
+     * pays to `destination_address`, or to a change address of this wallet.
      */
 open func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?)async throws  -> OnchainSendResult  {
     return
@@ -1752,8 +1802,16 @@ open func balance()async throws  -> OnchainWalletBalance  {
     
     /**
      * Replaces the pending transaction `txid` with one that pays `fee_rate` and the same
-     * recipients. The higher fee comes out of its change, then out of other confirmed coins.
-     * The result names the replacement.
+     * recipients. The higher fee comes out of its change, then out of confirmed coins
+     * that are worth their own fee at that rate; what those leave becomes change, also
+     * when the original had none. A transaction whose only output is this wallet's pays
+     * the fee out of that output. The result names the replacement.
+     *
+     * Fails with `TransactionHasDescendant` when a pending transaction of this wallet
+     * spends an output of `txid`: replacing would cancel that one too.
+     *
+     * `txid` may also name a transaction `list_pending_broadcasts` lists as `Dropped`. Its
+     * replacement spends the same coins, so only one of the two can confirm.
      */
 open func bumpFeeByRbf(txid: String, feeRate: OnchainFeeRate)async throws  -> OnchainSendResult  {
     return
@@ -1773,16 +1831,23 @@ open func bumpFeeByRbf(txid: String, feeRate: OnchainFeeRate)async throws  -> On
 }
     
     /**
-     * The fee rate a child of the pending transaction `parent_txid` needs so that both
-     * together pay the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     * The fee rate a child of the pending transaction `parent_txid` needs so that the
+     * package pays the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     * The package is the child, sized for `destination_address` or a change address, the
+     * parent, and the parent's unconfirmed ancestors whose fees this wallet knows. An
+     * ancestor paid from coins the wallet does not know is not counted, so the result can
+     * be too low below an incoming payment that itself waits on a cheap parent.
+     *
+     * Fails with `TransactionFeeUnknown` when the parent's own fee is not known: pass a
+     * rate to `accelerate_by_cpfp` then.
      */
-open func calculateCpfpFeeRate(parentTxid: String, urgent: Bool)async throws  -> OnchainFeeRate  {
+open func calculateCpfpFeeRate(parentTxid: String, urgent: Bool, destinationAddress: String?)async throws  -> OnchainFeeRate  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_method_onchainwallet_calculate_cpfp_fee_rate(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(parentTxid),FfiConverterBool.lower(urgent)
+                    FfiConverterString.lower(parentTxid),FfiConverterBool.lower(urgent),FfiConverterOptionString.lower(destinationAddress)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -1796,13 +1861,13 @@ open func calculateCpfpFeeRate(parentTxid: String, urgent: Bool)async throws  ->
     /**
      * [`Self::calculate_cpfp_fee_rate`] for a rate the caller already has. No network call.
      */
-open func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate)async throws  -> OnchainFeeRate  {
+open func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate, destinationAddress: String?)async throws  -> OnchainFeeRate  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_method_onchainwallet_calculate_cpfp_fee_rate_for_target(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(parentTxid),FfiConverterTypeOnchainFeeRate_lower(targetFeeRate)
+                    FfiConverterString.lower(parentTxid),FfiConverterTypeOnchainFeeRate_lower(targetFeeRate),FfiConverterOptionString.lower(destinationAddress)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -1814,15 +1879,17 @@ open func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: Oncha
 }
     
     /**
-     * The fee of sending every spendable coin to `address`.
+     * The fee of sending every spendable coin to `address`, or every one of
+     * `utxos_to_spend`. Coins that cost more in fee than they hold are not sent and not
+     * paid for; [`Self::quote_send_all`] says how many those are.
      */
-open func calculateSendAllFee(address: String, feeRate: OnchainFeeRate)async throws  -> UInt64  {
+open func calculateSendAllFee(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> UInt64  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_method_onchainwallet_calculate_send_all_fee(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_u64,
@@ -1850,6 +1917,28 @@ open func calculateTotalFee(address: String, amountSats: UInt64, feeRate: Onchai
             completeFunc: ffi_bitkitcore_rust_future_complete_u64,
             freeFunc: ffi_bitkitcore_rust_future_free_u64,
             liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Forgets a broadcast a sync marked `Dropped`. The wallet keeps nothing of the
+     * transaction after this, so it can no longer be sent again or replaced; a node that
+     * still has it can still confirm it. Only a dropped broadcast can be dismissed.
+     */
+open func dismissDroppedBroadcast(txid: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_dismiss_dropped_broadcast(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -1991,7 +2080,8 @@ open func listOnchainWalletAccounts()async throws  -> [OnchainWalletAccount]  {
 }
     
     /**
-     * The transactions this wallet broadcast that are not confirmed, oldest first.
+     * The transactions this wallet broadcast that are not confirmed, oldest first, with
+     * the ones a sync marked `Dropped`.
      */
 open func listPendingBroadcasts()async throws  -> [OnchainPendingBroadcast]  {
     return
@@ -2177,15 +2267,60 @@ open func newAddressInfoForType(addressType: OnchainAddressType)async throws  ->
 }
     
     /**
-     * [`Self::prepare_send_to_address`] for every spendable coin.
+     * [`Self::accelerate_by_cpfp`] without the broadcast, to show the child's fee first.
+     * The parent's outputs it spends are held.
      */
-open func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate)async throws  -> PreparedOnchainSend  {
+open func prepareAccelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?)async throws  -> PreparedOnchainSend  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_prepare_accelerate_by_cpfp(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid),FfiConverterOptionTypeOnchainFeeRate.lower(feeRate),FfiConverterOptionString.lower(destinationAddress)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_pointer,
+            freeFunc: ffi_bitkitcore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypePreparedOnchainSend_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * [`Self::bump_fee_by_rbf`] without the broadcast, to show the replacement's fee
+     * first. Until it is broadcast the original is untouched and can be bumped another
+     * way; only coins the replacement adds are held. Of several prepared for one
+     * transaction, one can be broadcast.
+     */
+open func prepareBumpFeeByRbf(txid: String, feeRate: OnchainFeeRate)async throws  -> PreparedOnchainSend  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_prepare_bump_fee_by_rbf(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_pointer,
+            freeFunc: ffi_bitkitcore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypePreparedOnchainSend_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * [`Self::prepare_send_to_address`] for every spendable coin, or every one of
+     * `utxos_to_spend`. The result says how many coins were left out as not worth their fee.
+     */
+open func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> PreparedOnchainSend  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_method_onchainwallet_prepare_send_all_to_address(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
@@ -2218,11 +2353,34 @@ open func prepareSendToAddress(address: String, amountSats: UInt64, feeRate: Onc
 }
     
     /**
-     * Hands the pending transaction `txid` to the server again, unchanged. For a send whose
-     * outcome is unknown this is the safe retry: it cannot pay twice. A refusal here
-     * changes nothing; a sync decides what became of the transaction.
+     * What sending every spendable coin to `address` comes to, or every one of
+     * `utxos_to_spend`: the fee, what arrives, and the coins left where they are because
+     * each costs more in fee at `fee_rate` than it holds. Nothing is held.
      */
-open func rebroadcastTransaction(txid: String)async throws  -> OnchainSendResult  {
+open func quoteSendAll(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> OnchainSendAllQuote  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_quote_send_all(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendAllQuote_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Hands the transaction `txid` to the server again, unchanged: a pending one, or one
+     * listed as `Dropped`, which counts as pending again from this call on. For a send
+     * whose outcome is unknown or that a server lost this is the safe retry: it cannot pay
+     * twice. A refusal here changes nothing; a sync decides what became of the transaction.
+     */
+open func rebroadcastTransaction(txid: String)async throws  -> OnchainRebroadcastResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
@@ -2234,7 +2392,7 @@ open func rebroadcastTransaction(txid: String)async throws  -> OnchainSendResult
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
-            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            liftFunc: FfiConverterTypeOnchainRebroadcastResult_lift,
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -2338,15 +2496,17 @@ open func selectUtxosWithAlgorithm(targetAmountSats: UInt64, feeRate: OnchainFee
 }
     
     /**
-     * Sends every spendable coin to `address`, less the fee.
+     * Sends every spendable coin to `address`, less the fee, or every one of
+     * `utxos_to_spend`. A coin that costs more in fee at `fee_rate` than it holds stays in
+     * the wallet; with nothing worth sending the call fails with `UneconomicalOutputs`.
      */
-open func sendAllToAddress(address: String, feeRate: OnchainFeeRate)async throws  -> OnchainSendResult  {
+open func sendAllToAddress(address: String, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> OnchainSendResult  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_method_onchainwallet_send_all_to_address(
                     self.uniffiClonePointer(),
-                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -2566,9 +2726,25 @@ public protocol PreparedOnchainSendProtocol: AnyObject, Sendable {
     func cancel() async throws 
     
     /**
+     * The fee rate the signed transaction pays: its fee over its weight.
+     */
+    func feeRate()  -> OnchainFeeRate
+    
+    /**
      * The outputs the transaction spends.
      */
     func inputs()  -> [OnchainOutPoint]
+    
+    /**
+     * For a send of everything: how many coins stay in the wallet because each costs more
+     * in fee than it holds. Zero for every other send.
+     */
+    func leftOutInputs()  -> UInt32
+    
+    /**
+     * The value of the coins [`Self::left_out_inputs`] counts.
+     */
+    func leftOutSats()  -> UInt64
     
     func miningFeeSats()  -> UInt64
     
@@ -2579,6 +2755,11 @@ public protocol PreparedOnchainSendProtocol: AnyObject, Sendable {
     func recipientAmountSats()  -> UInt64
     
     func txid()  -> String
+    
+    /**
+     * The weight of the signed transaction. Its virtual size is a quarter, rounded up.
+     */
+    func weightUnits()  -> UInt64
     
 }
 /**
@@ -2682,11 +2863,42 @@ open func cancel()async throws   {
 }
     
     /**
+     * The fee rate the signed transaction pays: its fee over its weight.
+     */
+open func feeRate() -> OnchainFeeRate  {
+    return try!  FfiConverterTypeOnchainFeeRate_lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_fee_rate(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
      * The outputs the transaction spends.
      */
 open func inputs() -> [OnchainOutPoint]  {
     return try!  FfiConverterSequenceTypeOnchainOutPoint.lift(try! rustCall() {
     uniffi_bitkitcore_fn_method_preparedonchainsend_inputs(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * For a send of everything: how many coins stay in the wallet because each costs more
+     * in fee than it holds. Zero for every other send.
+     */
+open func leftOutInputs() -> UInt32  {
+    return try!  FfiConverterUInt32.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_left_out_inputs(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * The value of the coins [`Self::left_out_inputs`] counts.
+     */
+open func leftOutSats() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_left_out_sats(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -2712,6 +2924,16 @@ open func recipientAmountSats() -> UInt64  {
 open func txid() -> String  {
     return try!  FfiConverterString.lift(try! rustCall() {
     uniffi_bitkitcore_fn_method_preparedonchainsend_txid(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * The weight of the signed transaction. Its virtual size is a quarter, rounded up.
+     */
+open func weightUnits() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_weight_units(self.uniffiClonePointer(),$0
     )
 })
 }
@@ -11255,7 +11477,8 @@ public struct OnchainAddressTypeBalance {
      */
     public var totalSats: UInt64
     /**
-     * Confirmed outputs and the wallet's own unconfirmed change.
+     * Confirmed outputs and unconfirmed ones of transactions only this wallet could have
+     * made. A send spends exactly the outputs counted here.
      */
     public var spendableSats: UInt64
 
@@ -11266,7 +11489,8 @@ public struct OnchainAddressTypeBalance {
          * Confirmed, pending and immature outputs.
          */totalSats: UInt64, 
         /**
-         * Confirmed outputs and the wallet's own unconfirmed change.
+         * Confirmed outputs and unconfirmed ones of transactions only this wallet could have
+         * made. A send spends exactly the outputs counted here.
          */spendableSats: UInt64) {
         self.totalSats = totalSats
         self.spendableSats = spendableSats
@@ -11557,7 +11781,8 @@ public func FfiConverterTypeOnchainOutPoint_lower(_ value: OnchainOutPoint) -> R
 
 
 /**
- * A transaction this wallet broadcast that is not confirmed yet.
+ * A transaction this wallet broadcast that is not confirmed yet, or that a server lost
+ * (`Dropped`).
  */
 public struct OnchainPendingBroadcast {
     public var txid: String
@@ -11694,6 +11919,117 @@ public func FfiConverterTypeOnchainPendingBroadcast_lift(_ buf: RustBuffer) thro
 #endif
 public func FfiConverterTypeOnchainPendingBroadcast_lower(_ value: OnchainPendingBroadcast) -> RustBuffer {
     return FfiConverterTypeOnchainPendingBroadcast.lower(value)
+}
+
+
+/**
+ * What a send of everything comes to. Nothing is held for it.
+ */
+public struct OnchainSendAllQuote {
+    public var feeSats: UInt64
+    /**
+     * What arrives at the address.
+     */
+    public var recipientAmountSats: UInt64
+    /**
+     * Coins that stay in the wallet: each costs more in fee at the quoted rate than it
+     * holds, so sending it would lower what arrives.
+     */
+    public var leftOutInputs: UInt32
+    /**
+     * The value of those coins. It stays in the balance.
+     */
+    public var leftOutSats: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(feeSats: UInt64, 
+        /**
+         * What arrives at the address.
+         */recipientAmountSats: UInt64, 
+        /**
+         * Coins that stay in the wallet: each costs more in fee at the quoted rate than it
+         * holds, so sending it would lower what arrives.
+         */leftOutInputs: UInt32, 
+        /**
+         * The value of those coins. It stays in the balance.
+         */leftOutSats: UInt64) {
+        self.feeSats = feeSats
+        self.recipientAmountSats = recipientAmountSats
+        self.leftOutInputs = leftOutInputs
+        self.leftOutSats = leftOutSats
+    }
+}
+
+#if compiler(>=6)
+extension OnchainSendAllQuote: Sendable {}
+#endif
+
+
+extension OnchainSendAllQuote: Equatable, Hashable {
+    public static func ==(lhs: OnchainSendAllQuote, rhs: OnchainSendAllQuote) -> Bool {
+        if lhs.feeSats != rhs.feeSats {
+            return false
+        }
+        if lhs.recipientAmountSats != rhs.recipientAmountSats {
+            return false
+        }
+        if lhs.leftOutInputs != rhs.leftOutInputs {
+            return false
+        }
+        if lhs.leftOutSats != rhs.leftOutSats {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(feeSats)
+        hasher.combine(recipientAmountSats)
+        hasher.combine(leftOutInputs)
+        hasher.combine(leftOutSats)
+    }
+}
+
+extension OnchainSendAllQuote: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainSendAllQuote: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainSendAllQuote {
+        return
+            try OnchainSendAllQuote(
+                feeSats: FfiConverterUInt64.read(from: &buf), 
+                recipientAmountSats: FfiConverterUInt64.read(from: &buf), 
+                leftOutInputs: FfiConverterUInt32.read(from: &buf), 
+                leftOutSats: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainSendAllQuote, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.feeSats, into: &buf)
+        FfiConverterUInt64.write(value.recipientAmountSats, into: &buf)
+        FfiConverterUInt32.write(value.leftOutInputs, into: &buf)
+        FfiConverterUInt64.write(value.leftOutSats, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSendAllQuote_lift(_ buf: RustBuffer) throws -> OnchainSendAllQuote {
+    return try FfiConverterTypeOnchainSendAllQuote.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSendAllQuote_lower(_ value: OnchainSendAllQuote) -> RustBuffer {
+    return FfiConverterTypeOnchainSendAllQuote.lower(value)
 }
 
 
@@ -11960,11 +12296,14 @@ public struct OnchainWalletBalance {
     public var spendableSats: UInt64
     public var confirmedSats: UInt64
     /**
-     * Unconfirmed outputs of transactions the wallet made itself.
+     * Unconfirmed outputs of transactions only this wallet could have made: every input
+     * is the wallet's, back to confirmed coins. Change of a payment is the usual case.
      */
     public var trustedPendingSats: UInt64
     /**
-     * Unconfirmed outputs received from others.
+     * Every other unconfirmed output, whichever address it pays to: its sender can still
+     * replace it. The output of a child that speeds up an incoming payment counts here
+     * too, since it falls with that payment.
      */
     public var untrustedPendingSats: UInt64
     /**
@@ -11976,10 +12315,13 @@ public struct OnchainWalletBalance {
     // declare one manually.
     public init(totalSats: UInt64, spendableSats: UInt64, confirmedSats: UInt64, 
         /**
-         * Unconfirmed outputs of transactions the wallet made itself.
+         * Unconfirmed outputs of transactions only this wallet could have made: every input
+         * is the wallet's, back to confirmed coins. Change of a payment is the usual case.
          */trustedPendingSats: UInt64, 
         /**
-         * Unconfirmed outputs received from others.
+         * Every other unconfirmed output, whichever address it pays to: its sender can still
+         * replace it. The output of a child that speeds up an incoming payment counts here
+         * too, since it falls with that payment.
          */untrustedPendingSats: UInt64, 
         /**
          * Coinbase outputs that are not yet mature.
@@ -28399,6 +28741,17 @@ public enum OnchainBroadcastState {
      * A server took it. It is not confirmed yet.
      */
     case accepted
+    /**
+     * A sync found that the server does not have it, in its history or by its id, so the
+     * wallet stopped counting it: it is not in `list_transactions` and its coins are
+     * spendable again. The signed transaction is kept, because another node may still
+     * have it. To retry the payment call `rebroadcast_transaction` or `bump_fee_by_rbf`
+     * with its txid, which cannot pay twice; a new send only cannot pay twice when it
+     * spends one of the same coins. The entry ends when a sync sees the transaction again
+     * (`Accepted`), when it or a transaction spending one of its coins confirms, or with
+     * `dismiss_dropped_broadcast`.
+     */
+    case dropped
 }
 
 
@@ -28420,6 +28773,8 @@ public struct FfiConverterTypeOnchainBroadcastState: FfiConverterRustBuffer {
         
         case 2: return .accepted
         
+        case 3: return .dropped
+        
         default: throw UniffiInternalError.unexpectedEnumCase
         }
     }
@@ -28434,6 +28789,10 @@ public struct FfiConverterTypeOnchainBroadcastState: FfiConverterRustBuffer {
         
         case .accepted:
             writeInt(&buf, Int32(2))
+        
+        
+        case .dropped:
+            writeInt(&buf, Int32(3))
         
         }
     }
@@ -28715,15 +29074,120 @@ extension OnchainKeychainKind: Codable {}
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 /**
+ * What `rebroadcast_transaction` came to. Unlike a first broadcast, none of these changes
+ * what the wallet holds true about the transaction's coins: an earlier copy may have
+ * arrived, so only a sync settles it.
+ */
+
+public enum OnchainRebroadcastResult {
+    
+    /**
+     * The server took the transaction, or already had it.
+     */
+    case accepted(txid: String
+    )
+    /**
+     * The server refused this copy. That does not say the transaction is not in the
+     * network: `MissingInputs` is also the answer for one that confirmed and was spent.
+     * The transaction stays as it was before the call, pending with its coins spent.
+     */
+    case refused(txid: String, reason: OnchainBroadcastRejection
+    )
+    /**
+     * No usable answer.
+     */
+    case unknown(txid: String
+    )
+}
+
+
+#if compiler(>=6)
+extension OnchainRebroadcastResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainRebroadcastResult: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainRebroadcastResult
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainRebroadcastResult {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .accepted(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .refused(txid: try FfiConverterString.read(from: &buf), reason: try FfiConverterTypeOnchainBroadcastRejection.read(from: &buf)
+        )
+        
+        case 3: return .unknown(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainRebroadcastResult, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .accepted(txid):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .refused(txid,reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(txid, into: &buf)
+            FfiConverterTypeOnchainBroadcastRejection.write(reason, into: &buf)
+            
+        
+        case let .unknown(txid):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(txid, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainRebroadcastResult_lift(_ buf: RustBuffer) throws -> OnchainRebroadcastResult {
+    return try FfiConverterTypeOnchainRebroadcastResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainRebroadcastResult_lower(_ value: OnchainRebroadcastResult) -> RustBuffer {
+    return FfiConverterTypeOnchainRebroadcastResult.lower(value)
+}
+
+
+extension OnchainRebroadcastResult: Equatable, Hashable {}
+
+extension OnchainRebroadcastResult: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
  * What a broadcast came to. Named after ldk-node's `OnchainSendResult`.
  */
 
 public enum OnchainSendResult {
     
     /**
-     * The server took the transaction, or already had it.
+     * The server took the transaction, or already had it. `fee_sats` is the fee it pays.
      */
-    case accepted(txid: String
+    case accepted(txid: String, feeSats: UInt64
     )
     /**
      * The server refused it. It is in no mempool through this wallet, its coins are
@@ -28737,7 +29201,7 @@ public enum OnchainSendResult {
      * coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
      * transaction again. Do not send the payment again while it is listed.
      */
-    case unknown(txid: String
+    case unknown(txid: String, feeSats: UInt64
     )
 }
 
@@ -28756,13 +29220,13 @@ public struct FfiConverterTypeOnchainSendResult: FfiConverterRustBuffer {
         let variant: Int32 = try readInt(&buf)
         switch variant {
         
-        case 1: return .accepted(txid: try FfiConverterString.read(from: &buf)
+        case 1: return .accepted(txid: try FfiConverterString.read(from: &buf), feeSats: try FfiConverterUInt64.read(from: &buf)
         )
         
         case 2: return .rejected(txid: try FfiConverterString.read(from: &buf), reason: try FfiConverterTypeOnchainBroadcastRejection.read(from: &buf)
         )
         
-        case 3: return .unknown(txid: try FfiConverterString.read(from: &buf)
+        case 3: return .unknown(txid: try FfiConverterString.read(from: &buf), feeSats: try FfiConverterUInt64.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -28773,9 +29237,10 @@ public struct FfiConverterTypeOnchainSendResult: FfiConverterRustBuffer {
         switch value {
         
         
-        case let .accepted(txid):
+        case let .accepted(txid,feeSats):
             writeInt(&buf, Int32(1))
             FfiConverterString.write(txid, into: &buf)
+            FfiConverterUInt64.write(feeSats, into: &buf)
             
         
         case let .rejected(txid,reason):
@@ -28784,9 +29249,10 @@ public struct FfiConverterTypeOnchainSendResult: FfiConverterRustBuffer {
             FfiConverterTypeOnchainBroadcastRejection.write(reason, into: &buf)
             
         
-        case let .unknown(txid):
+        case let .unknown(txid,feeSats):
             writeInt(&buf, Int32(3))
             FfiConverterString.write(txid, into: &buf)
+            FfiConverterUInt64.write(feeSats, into: &buf)
             
         }
     }
@@ -28992,10 +29458,34 @@ public enum OnchainWalletError: Swift.Error {
      */
     case TransactionNotOwned
     /**
-     * The transaction does not signal replace-by-fee, or another pending transaction of
-     * this wallet spends one of its outputs and would be cancelled with it.
+     * The transaction does not signal replace-by-fee.
      */
     case TransactionNotReplaceable
+    /**
+     * This very transaction was handed to a server before and is still listed by
+     * `list_pending_broadcasts`. Send it again with `rebroadcast_transaction`, or replace
+     * it with `bump_fee_by_rbf`.
+     */
+    case TransactionAlreadyBroadcast(txid: String
+    )
+    /**
+     * A pending transaction of this wallet spends an output of the one to replace and
+     * would be cancelled with it. `descendant_txid` is the last transaction of that chain:
+     * raise its fee instead, by replacing it or with a child, and miners take the chain.
+     */
+    case TransactionHasDescendant(descendantTxid: String
+    )
+    /**
+     * The wallet does not know every input of the transaction, so it cannot tell what fee
+     * it pays. Give a fee rate for the child instead of asking for one.
+     */
+    case TransactionFeeUnknown
+    /**
+     * No coin of a send of everything holds more than its own fee at the rate asked for,
+     * or what the ones that do would deliver is below the dust limit. A lower fee rate
+     * may make the coins worth sending.
+     */
+    case UneconomicalOutputs
     /**
      * A replacement must pay at least `min_sat_per_kwu`.
      */
@@ -29003,7 +29493,8 @@ public enum OnchainWalletError: Swift.Error {
     )
     /**
      * The transaction has no change output to take the higher fee from and the wallet has
-     * no other confirmed coin to add. Child-pays-for-parent is the other way to speed it up.
+     * no other confirmed coin worth adding at that rate. Child-pays-for-parent is the
+     * other way to speed it up.
      */
     case NoChangeOutput
     /**
@@ -29104,21 +29595,29 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
         case 33: return .TransactionAlreadyConfirmed
         case 34: return .TransactionNotOwned
         case 35: return .TransactionNotReplaceable
-        case 36: return .ReplacementFeeTooLow(
+        case 36: return .TransactionAlreadyBroadcast(
+            txid: try FfiConverterString.read(from: &buf)
+            )
+        case 37: return .TransactionHasDescendant(
+            descendantTxid: try FfiConverterString.read(from: &buf)
+            )
+        case 38: return .TransactionFeeUnknown
+        case 39: return .UneconomicalOutputs
+        case 40: return .ReplacementFeeTooLow(
             minSatPerKwu: try FfiConverterUInt64.read(from: &buf)
             )
-        case 37: return .NoChangeOutput
-        case 38: return .TransactionTooLarge
-        case 39: return .TransactionVerificationFailed(
+        case 41: return .NoChangeOutput
+        case 42: return .TransactionTooLarge
+        case 43: return .TransactionVerificationFailed(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 40: return .SigningFailed
-        case 41: return .PreparedSendCancelled
-        case 42: return .PreparedSendExpired
-        case 43: return .PreparedSendAlreadyBroadcast
-        case 44: return .FeeEstimateUnavailable
-        case 45: return .InputsAlreadySpent
-        case 46: return .Internal(
+        case 44: return .SigningFailed
+        case 45: return .PreparedSendCancelled
+        case 46: return .PreparedSendExpired
+        case 47: return .PreparedSendAlreadyBroadcast
+        case 48: return .FeeEstimateUnavailable
+        case 49: return .InputsAlreadySpent
+        case 50: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -29283,50 +29782,68 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(35))
         
         
-        case let .ReplacementFeeTooLow(minSatPerKwu):
+        case let .TransactionAlreadyBroadcast(txid):
             writeInt(&buf, Int32(36))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .TransactionHasDescendant(descendantTxid):
+            writeInt(&buf, Int32(37))
+            FfiConverterString.write(descendantTxid, into: &buf)
+            
+        
+        case .TransactionFeeUnknown:
+            writeInt(&buf, Int32(38))
+        
+        
+        case .UneconomicalOutputs:
+            writeInt(&buf, Int32(39))
+        
+        
+        case let .ReplacementFeeTooLow(minSatPerKwu):
+            writeInt(&buf, Int32(40))
             FfiConverterUInt64.write(minSatPerKwu, into: &buf)
             
         
         case .NoChangeOutput:
-            writeInt(&buf, Int32(37))
+            writeInt(&buf, Int32(41))
         
         
         case .TransactionTooLarge:
-            writeInt(&buf, Int32(38))
+            writeInt(&buf, Int32(42))
         
         
         case let .TransactionVerificationFailed(reason):
-            writeInt(&buf, Int32(39))
+            writeInt(&buf, Int32(43))
             FfiConverterString.write(reason, into: &buf)
             
         
         case .SigningFailed:
-            writeInt(&buf, Int32(40))
-        
-        
-        case .PreparedSendCancelled:
-            writeInt(&buf, Int32(41))
-        
-        
-        case .PreparedSendExpired:
-            writeInt(&buf, Int32(42))
-        
-        
-        case .PreparedSendAlreadyBroadcast:
-            writeInt(&buf, Int32(43))
-        
-        
-        case .FeeEstimateUnavailable:
             writeInt(&buf, Int32(44))
         
         
-        case .InputsAlreadySpent:
+        case .PreparedSendCancelled:
             writeInt(&buf, Int32(45))
         
         
-        case let .Internal(reason):
+        case .PreparedSendExpired:
             writeInt(&buf, Int32(46))
+        
+        
+        case .PreparedSendAlreadyBroadcast:
+            writeInt(&buf, Int32(47))
+        
+        
+        case .FeeEstimateUnavailable:
+            writeInt(&buf, Int32(48))
+        
+        
+        case .InputsAlreadySpent:
+            writeInt(&buf, Int32(49))
+        
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(50))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -41080,7 +41597,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_jadetransportcallback_get_chunk_size() != 29973) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_accelerate_by_cpfp() != 48039) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_accelerate_by_cpfp() != 38831) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_add_address_type_to_monitor() != 38035) {
@@ -41104,19 +41621,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_balance() != 23645) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_bump_fee_by_rbf() != 6189) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_bump_fee_by_rbf() != 40172) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate() != 12765) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate() != 45336) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate_for_target() != 29317) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate_for_target() != 43617) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_send_all_fee() != 24729) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_send_all_fee() != 4077) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_total_fee() != 29266) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 22769) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_estimate_fee_rates() != 28422) {
@@ -41140,7 +41660,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_onchain_wallet_accounts() != 43467) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_pending_broadcasts() != 21836) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_pending_broadcasts() != 41607) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_spendable_outputs() != 58563) {
@@ -41170,13 +41690,22 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_info_for_type() != 38480) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_send_all_to_address() != 54770) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_accelerate_by_cpfp() != 21399) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_bump_fee_by_rbf() != 60583) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_send_all_to_address() != 59467) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_send_to_address() != 28292) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_rebroadcast_transaction() != 36217) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_quote_send_all() != 55547) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_rebroadcast_transaction() != 24847) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_remove_address_type_from_monitor() != 2020) {
@@ -41194,7 +41723,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_select_utxos_with_algorithm() != 16245) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_send_all_to_address() != 59669) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_send_all_to_address() != 17850) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_send_to_address() != 38631) {
@@ -41221,7 +41750,16 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_preparedonchainsend_cancel() != 40491) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_fee_rate() != 52178) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_preparedonchainsend_inputs() != 26908) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_left_out_inputs() != 54030) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_left_out_sats() != 1751) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_preparedonchainsend_mining_fee_sats() != 23673) {
@@ -41231,6 +41769,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_preparedonchainsend_txid() != 37944) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_weight_units() != 63850) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_trezortransportcallback_enumerate_devices() != 18766) {
