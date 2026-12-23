@@ -337,3 +337,88 @@ async fn the_exported_delete_removes_the_store_and_its_sidecar_files() {
     onchain_wallet_delete_store(path).await.unwrap();
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
 }
+
+#[test]
+fn the_store_uses_a_rollback_journal_with_full_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    store.append(account.id, &changeset(1), &[]).unwrap();
+    let pragma = |name: &str| store.query_for_test(&format!("PRAGMA {name}"));
+    assert_eq!(pragma("journal_mode"), "delete");
+    // 2 is FULL.
+    assert_eq!(pragma("synchronous"), "2");
+    drop(store);
+    for suffix in ["-wal", "-shm", "-journal"] {
+        assert!(!dir
+            .path()
+            .join(format!("{STORE_FILE_NAME}{suffix}"))
+            .exists());
+    }
+}
+
+#[test]
+fn a_store_left_in_wal_mode_is_converted() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    {
+        let connection = raw(dir.path());
+        let mode: String = connection
+            .query_row("PRAGMA journal_mode=WAL", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(mode, "wal");
+    }
+    drop(open_store(dir.path()).unwrap());
+    let mode: String = raw(dir.path())
+        .query_row("PRAGMA journal_mode", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(mode, "delete");
+}
+
+/// The files as a crash in the middle of a write leaves them: the database partly
+/// overwritten and the journal beside it.
+#[test]
+fn a_crash_in_the_middle_of_a_write_leaves_the_last_committed_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let mut expected = ChangeSet::default();
+    for n in 1..=3 {
+        store.append(account.id, &changeset(n), &[]).unwrap();
+        expected.merge(changeset(n));
+    }
+    let file = dir.path().join(STORE_FILE_NAME);
+    let journal = dir.path().join(format!("{STORE_FILE_NAME}-journal"));
+    let committed = std::fs::read(&file).unwrap();
+
+    // A transaction that deletes what is there and writes much more than the page cache
+    // holds, so SQLite has already overwritten pages of the file when the "crash" comes.
+    store.execute_for_test(
+        "PRAGMA cache_size=4;
+         BEGIN IMMEDIATE;
+         DELETE FROM changesets;
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 400)
+         INSERT INTO changesets (account_id, data) SELECT 1, hex(randomblob(2000)) FROM n;
+         UPDATE accounts SET last_sync_at = 999;",
+    );
+    let crashed = tempfile::tempdir().unwrap();
+    let torn = std::fs::read(&file).unwrap();
+    assert_ne!(torn, committed, "the transaction did not reach the file");
+    assert!(std::fs::metadata(&journal).unwrap().len() > 0);
+    std::fs::copy(&file, crashed.path().join(STORE_FILE_NAME)).unwrap();
+    std::fs::copy(
+        &journal,
+        crashed.path().join(format!("{STORE_FILE_NAME}-journal")),
+    )
+    .unwrap();
+    store.execute_for_test("ROLLBACK;");
+
+    // Opening the crashed copy rolls the half-written transaction back.
+    let recovered = open_store(crashed.path()).unwrap();
+    let row = recovered.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(row.last_sync_at, None);
+    assert_eq!(recovered.changeset_rows(row.id), 3);
+    assert_eq!(recovered.load_changeset(row.id).unwrap(), expected);
+    // The original, which did not crash, has the same.
+    assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+}
