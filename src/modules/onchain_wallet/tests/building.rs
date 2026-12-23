@@ -483,8 +483,15 @@ async fn the_change_address_of_a_replaced_transaction_stays_taken_until_it_canno
     assert_eq!(reopened.next_change_for_test().1, first_index + 1);
     reopened.stop().await.unwrap();
 
-    // The bump confirmed: the original never will, and its address is free again.
+    // The bump confirmed. A reorg could still bring the original back, so its address
+    // stays taken until that block is six deep.
     chain.confirm(bump.compute_txid());
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(retired_rows(&wallet), 1);
+    assert_eq!(wallet.next_change_for_test().1, first_index + 1);
+    for _ in 0..5 {
+        chain.mine();
+    }
     wallet.clone().sync().await.unwrap();
     assert_eq!(retired_rows(&wallet), 0);
     assert_eq!(wallet.next_change_for_test().1, first_index);
@@ -527,6 +534,11 @@ async fn the_change_address_of_a_dismissed_broadcast_stays_taken_and_a_refused_o
     let spent = dropped.input[0].previous_output;
     let conflict = chain.spend(spent, &[(&recipient(), 90_000)]);
     chain.confirm(conflict);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(retired_rows(&wallet), 1);
+    for _ in 0..5 {
+        chain.mine();
+    }
     wallet.clone().sync().await.unwrap();
     assert_eq!(retired_rows(&wallet), 0);
 }
@@ -827,7 +839,748 @@ async fn a_dropped_child_of_a_replaced_parent_cannot_be_sent_and_is_settled() {
     assert!(pending(&wallet).await.is_empty());
     let rows = stored_rows(&wallet);
     assert!(
-        rows.starts_with("confirmed:rbf:") && !rows.contains(','),
+        rows.contains("confirmed:rbf:") && rows.contains("conflicted:send:1"),
         "{rows}"
+    );
+    for _ in 0..5 {
+        chain.mine();
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(retired_rows(&wallet), 0);
+}
+
+// ── Review round 3 ──────────────────────────────────────────────────────
+
+use OnchainAddressType::{Legacy, NativeSegwit, Taproot};
+
+/// A wallet that watches every address type, with one confirmed coin per entry.
+async fn funded_types(
+    dir: &std::path::Path,
+    chain: &std::sync::Arc<FakeChain>,
+    primary: OnchainAddressType,
+    coins: &[(OnchainAddressType, u64)],
+) -> std::sync::Arc<super::super::wallet::OnchainWallet> {
+    let mut config = config(primary);
+    config.address_types_to_monitor = [
+        OnchainAddressType::Legacy,
+        OnchainAddressType::NestedSegwit,
+        OnchainAddressType::NativeSegwit,
+        OnchainAddressType::Taproot,
+    ]
+    .into_iter()
+    .filter(|address_type| *address_type != primary)
+    .collect();
+    let wallet = open_with(dir, chain, MNEMONIC, bitcoin::Network::Regtest, config).unwrap();
+    for (address_type, sats) in coins {
+        let address = wallet
+            .clone()
+            .new_address_for_type(*address_type)
+            .await
+            .unwrap();
+        chain.receive_confirmed(&address, *sats);
+    }
+    wallet.clone().sync().await.unwrap();
+    wallet
+}
+
+#[tokio::test]
+async fn coins_are_ranked_by_what_they_add_at_the_fee_rate() {
+    // A legacy coin holds one sat more than a taproot one and costs more than twice as
+    // much to spend.
+    for sat_per_kwu in [250u64, 12_500, 50_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded_types(
+            dir.path(),
+            &chain,
+            Taproot,
+            &[(Legacy, 100_001), (Taproot, 100_000)],
+        )
+        .await;
+        let automatic = wallet
+            .clone()
+            .calculate_total_fee(recipient(), 50_000, kwu(sat_per_kwu), None)
+            .await
+            .unwrap();
+        let mut by_coin = Vec::new();
+        for coin in spendable(&wallet).await {
+            by_coin.push(
+                wallet
+                    .clone()
+                    .calculate_total_fee(
+                        recipient(),
+                        50_000,
+                        kwu(sat_per_kwu),
+                        Some(vec![outpoint(&coin)]),
+                    )
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(
+            Some(automatic),
+            by_coin.iter().copied().min(),
+            "{by_coin:?}"
+        );
+        assert_ne!(by_coin[0], by_coin[1]);
+    }
+
+    // Several coins needed: the legacy ones are a little larger and add far less.
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut coins = Vec::new();
+    for _ in 0..5 {
+        coins.push((Legacy, 20_100));
+        coins.push((NativeSegwit, 20_000));
+    }
+    let wallet = funded_types(dir.path(), &chain, NativeSegwit, &coins).await;
+    let all = spendable(&wallet).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 45_000, kwu(25_000), None)
+        .await
+        .unwrap();
+    let legacy = prepared
+        .inputs()
+        .iter()
+        .filter(|input| {
+            all.iter().any(|coin| {
+                coin.txid == input.txid && coin.vout == input.vout && coin.value_sats == 20_100
+            })
+        })
+        .count();
+    assert_eq!(legacy, 0);
+    let segwit: Vec<OnchainOutPoint> = all
+        .iter()
+        .filter(|coin| coin.value_sats == 20_000)
+        .map(outpoint)
+        .collect();
+    let (count, fee) = (prepared.inputs().len(), prepared.mining_fee_sats());
+    prepared.cancel().await.unwrap();
+    let named = wallet
+        .clone()
+        .calculate_total_fee(
+            recipient(),
+            45_000,
+            kwu(25_000),
+            Some(segwit[..count].to_vec()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fee, named);
+}
+
+#[tokio::test]
+async fn a_payment_takes_confirmed_coins_before_the_wallets_own_unconfirmed_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000, 400_000]).await;
+    // A slow payment from the large coin leaves large unconfirmed change.
+    let slow = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 100_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chain.last_broadcast().input.len(), 1);
+
+    // An urgent payment that the confirmed coin covers does not wait behind the slow one.
+    let urgent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(3), 50_000, kwu(25_000), None)
+            .await
+            .unwrap(),
+    );
+    let urgent_tx = chain.tx(urgent).unwrap();
+    assert!(urgent_tx
+        .input
+        .iter()
+        .all(|input| input.previous_output.txid != slow));
+
+    // When the confirmed coins do not reach, the change is added. This payment waits
+    // for its parents.
+    let large = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(4), 1_000_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    let large_tx = chain.tx(large).unwrap();
+    assert!(large_tx
+        .input
+        .iter()
+        .any(|input| input.previous_output.txid == slow));
+}
+
+#[tokio::test]
+async fn untrusted_unconfirmed_coins_come_last_and_only_where_the_setting_allows() {
+    for allowed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let mut config = config(NativeSegwit);
+        config.include_untrusted_pending_in_spendable = allowed;
+        let wallet = open_with(
+            dir.path(),
+            &chain,
+            MNEMONIC,
+            bitcoin::Network::Regtest,
+            config,
+        )
+        .unwrap();
+        fund(&wallet, &chain, 100_000).await;
+        let address = wallet.clone().new_address().await.unwrap();
+        let incoming = chain.receive(&address, 500_000);
+        wallet.clone().sync().await.unwrap();
+
+        // The confirmed coin alone, though the incoming one is larger.
+        let small = wallet
+            .clone()
+            .prepare_send_to_address(recipient(), 50_000, kwu(250), None)
+            .await
+            .unwrap();
+        assert!(small
+            .inputs()
+            .iter()
+            .all(|input| input.txid != incoming.to_string()));
+        small.cancel().await.unwrap();
+
+        let large = wallet
+            .clone()
+            .prepare_send_to_address(recipient(), 300_000, kwu(250), None)
+            .await;
+        match large {
+            Ok(prepared) => {
+                assert!(allowed);
+                assert!(prepared
+                    .inputs()
+                    .iter()
+                    .any(|input| input.txid == incoming.to_string()));
+                prepared.cancel().await.unwrap();
+            }
+            Err(error) => {
+                assert!(!allowed);
+                assert!(
+                    matches!(error, OnchainWalletError::InsufficientFunds),
+                    "{error:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_chain_of_unconfirmed_payments_ends_with_a_typed_error_at_the_nodes_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    let mut sent = Vec::new();
+    let error = loop {
+        match wallet
+            .clone()
+            .send_to_address(recipient(), 1_000, kwu(250), None)
+            .await
+        {
+            Ok(result) => sent.push(accepted(&result)),
+            Err(error) => break error,
+        }
+        assert!(sent.len() <= 30);
+    };
+    // A node relays a transaction with at most 24 unconfirmed ancestors.
+    assert_eq!(error, OnchainWalletError::TooManyUnconfirmedAncestors);
+    assert_eq!(sent.len(), 25);
+    assert_eq!(chain.broadcast_count(), 25);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    // The quote and the send of everything say the same.
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 1_000, kwu(250), None)
+            .await,
+        Err(OnchainWalletError::TooManyUnconfirmedAncestors)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .quote_send_all(recipient(), kwu(250), None)
+            .await
+            .err(),
+        Some(OnchainWalletError::TooManyUnconfirmedAncestors)
+    );
+    // One confirmation of the first makes room.
+    chain.confirm(sent[0]);
+    wallet.clone().sync().await.unwrap();
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 1_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_coin_is_chosen_over_a_chain_that_is_full() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    for _ in 0..25 {
+        accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 1_000, kwu(250), None)
+                .await
+                .unwrap(),
+        );
+    }
+    let last = chain.last_broadcast().compute_txid();
+    // A new confirmed coin pays, and the send of everything leaves the change at the end
+    // of the chain where it is.
+    fund(&wallet, &chain, 50_000).await;
+    wallet.clone().sync().await.unwrap();
+    let paid = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 10_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    assert!(chain
+        .tx(paid)
+        .unwrap()
+        .input
+        .iter()
+        .all(|input| input.previous_output.txid != last));
+}
+
+#[tokio::test]
+async fn a_transaction_the_wallet_stopped_counting_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // An incoming payment the server's mempool then loses.
+    let address = wallet.clone().new_address().await.unwrap();
+    let incoming = chain.receive(&address, 50_000);
+    wallet.clone().sync().await.unwrap();
+    assert!(listed(&wallet).await.contains(&incoming.to_string()));
+    chain.drop_tx(incoming);
+    wallet.clone().sync().await.unwrap();
+    assert!(!listed(&wallet).await.contains(&incoming.to_string()));
+    // It is not confirmed, it is gone.
+    assert_eq!(
+        wallet
+            .clone()
+            .accelerate_by_cpfp(incoming.to_string(), Some(kwu(2_500)), None)
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_cpfp_fee_rate_for_target(incoming.to_string(), kwu(2_500), None)
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(incoming.to_string(), kwu(2_500))
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+
+    // The transaction a fee bump replaced, likewise.
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), kwu(1_000))
+            .await
+            .unwrap(),
+    );
+    for result in [
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), kwu(2_500))
+            .await
+            .err(),
+        wallet
+            .clone()
+            .accelerate_by_cpfp(original.to_string(), Some(kwu(2_500)), None)
+            .await
+            .err(),
+        wallet
+            .clone()
+            .rebroadcast_transaction(original.to_string())
+            .await
+            .err(),
+    ] {
+        assert_eq!(result, Some(OnchainWalletError::TransactionNotFound));
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_one_account_still_counts_is_not_reported_as_confirmed() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded_types(
+        dir.path(),
+        &chain,
+        NativeSegwit,
+        &[(Legacy, 60_000), (NativeSegwit, 60_000)],
+    )
+    .await;
+    wallet.set_eviction_grace_for_test(0);
+    let segwit = spendable(&wallet)
+        .await
+        .into_iter()
+        .find(|coin| coin.account.address_type == NativeSegwit)
+        .unwrap();
+    // A payment from a coin of each account.
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 100_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chain.last_broadcast().input.len(), 2);
+    // Another device spends the segwit coin, and that confirms. The legacy account never
+    // sees that transaction.
+    chain.drop_tx(sent);
+    let rival = chain.spend(
+        OutPoint::new(segwit.txid.parse().unwrap(), segwit.vout),
+        &[(&address_of(8), 59_000)],
+    );
+    chain.confirm(rival);
+    wallet.clone().sync().await.unwrap();
+    assert!(!listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(balance(&wallet).await.total_sats, 60_000);
+    // The payment is not confirmed: it lost its coin.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), kwu(2_500))
+            .await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .accelerate_by_cpfp(sent.to_string(), Some(kwu(2_500)), None)
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+}
+
+#[tokio::test]
+async fn a_lost_fee_bump_without_change_is_dropped_in_every_account() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded_types(dir.path(), &chain, Taproot, &[(NativeSegwit, 50_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let quote = wallet
+        .clone()
+        .quote_send_all(recipient(), kwu(250), None)
+        .await
+        .unwrap();
+    // A segwit coin pays, and a little change goes to the taproot account.
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(
+                recipient(),
+                quote.recipient_amount_sats - 500,
+                kwu(250),
+                None,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chain.last_broadcast().output.len(), 2);
+    // The bump takes the change for its fee: the taproot account has no part in it.
+    let bump = accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), kwu(1_200))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chain.last_broadcast().output.len(), 1);
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(bump);
+    for _ in 0..3 {
+        wallet.clone().sync().await.unwrap();
+        // Neither the bump nor the transaction it replaced counts in any account.
+        assert_eq!(stored_rows(&wallet), "dropped:rbf:1");
+        let counted = listed(&wallet).await;
+        assert!(!counted.contains(&bump.to_string()) && !counted.contains(&original.to_string()));
+        assert_eq!(balance(&wallet).await.total_sats, 50_000);
+        assert_eq!(spendable(&wallet).await.len(), 1);
+        // The lost bump is a dropped entry: a bump of it is laid out, and finds nothing
+        // to take a higher fee from in this wallet. It has no child to make.
+        assert_eq!(
+            wallet
+                .clone()
+                .prepare_bump_fee_by_rbf(bump.to_string(), kwu(5_000))
+                .await
+                .err(),
+            Some(OnchainWalletError::NoChangeOutput)
+        );
+        for txid in [bump, original] {
+            assert_eq!(
+                wallet
+                    .clone()
+                    .calculate_cpfp_fee_rate_for_target(txid.to_string(), kwu(5_000), None)
+                    .await,
+                Err(OnchainWalletError::TransactionNotFound)
+            );
+        }
+        assert_eq!(
+            wallet
+                .clone()
+                .bump_fee_by_rbf(original.to_string(), kwu(5_000))
+                .await,
+            Err(OnchainWalletError::TransactionNotFound)
+        );
+    }
+    resent(
+        &wallet
+            .clone()
+            .rebroadcast_transaction(bump.to_string())
+            .await
+            .unwrap(),
+    );
+    assert!(chain.has_tx(bump));
+}
+
+#[tokio::test]
+async fn a_cpfp_rate_is_named_only_when_the_child_can_pay_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    chain
+        .send_prevouts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (mut named, mut refused) = (0, 0);
+    for sats in [600u64, 1_000, 2_000, 5_000] {
+        let address = wallet.clone().new_address().await.unwrap();
+        let parent = chain.receive(&address, sats);
+        wallet.clone().sync().await.unwrap();
+        for target in [250u64, 500, 1_000, 2_500, 5_000] {
+            match wallet
+                .clone()
+                .calculate_cpfp_fee_rate_for_target(parent.to_string(), kwu(target), None)
+                .await
+            {
+                // The rate is one the wallet can build a child at.
+                Ok(rate) => {
+                    named += 1;
+                    let child = wallet
+                        .clone()
+                        .prepare_accelerate_by_cpfp(parent.to_string(), Some(rate), None)
+                        .await
+                        .unwrap_or_else(|error| {
+                            panic!("output {sats}, target {target}, {rate:?}: {error:?}")
+                        });
+                    child.cancel().await.unwrap();
+                }
+                Err(error) => {
+                    refused += 1;
+                    assert_eq!(
+                        error,
+                        OnchainWalletError::UneconomicalOutputs,
+                        "output {sats}, target {target}"
+                    );
+                }
+            }
+        }
+        chain.confirm(parent);
+    }
+    assert!(named > 0 && refused > 0, "{named} named, {refused} refused");
+}
+
+fn vsize(tx: &Transaction) -> u64 {
+    tx.vsize() as u64
+}
+
+#[tokio::test]
+async fn a_send_forced_onto_a_dropped_payments_coin_pays_as_a_replacement_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000, 100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // Two payments to the address at 20 sat/vB, which the server then loses. Other nodes
+    // may hold them still.
+    let mut lost = Vec::new();
+    for _ in 0..2 {
+        let sent = accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 95_000, kwu(5_000), None)
+                .await
+                .unwrap(),
+        );
+        lost.push(chain.last_broadcast());
+        assert_eq!(chain.last_broadcast().compute_txid(), sent);
+    }
+    assert!(inputs(&lost[0]).is_disjoint(&inputs(&lost[1])));
+    let lost_fees: u64 = lost.iter().map(|tx| fee_of(&chain, tx)).sum();
+    for tx in &lost {
+        chain.drop_tx(tx.compute_txid());
+    }
+    wallet.clone().sync().await.unwrap();
+
+    // A new payment at 1 sat/vB has to spend a coin of each, and a node that holds them
+    // takes it only as a replacement: more fee than both together plus its own size, at
+    // a higher rate than either.
+    let quote = wallet
+        .clone()
+        .calculate_total_fee(recipient(), 20_000, kwu(250), None)
+        .await
+        .unwrap();
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 20_000, kwu(250), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.mining_fee_sats(), quote);
+    accepted(&prepared.clone().broadcast().await.unwrap());
+    let sent = chain.last_broadcast();
+    let fee = fee_of(&chain, &sent);
+    assert_eq!(fee, quote);
+    assert!(
+        fee >= lost_fees + vsize(&sent),
+        "{fee} < {lost_fees} + {}",
+        vsize(&sent)
+    );
+    for tx in &lost {
+        assert!(!inputs(&sent).is_disjoint(&inputs(tx)));
+        assert!(
+            fee * vsize(tx) > fee_of(&chain, tx) * vsize(&sent),
+            "the rate is not above the replaced one's"
+        );
+    }
+    // The same when the coins are named.
+    for tx in &lost {
+        chain.drop_tx(tx.compute_txid());
+    }
+}
+
+#[tokio::test]
+async fn a_send_of_everything_onto_a_dropped_payments_coin_pays_as_a_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let lost = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 50_000, kwu(5_000), None)
+            .await
+            .unwrap(),
+    );
+    let lost_tx = chain.last_broadcast();
+    chain.drop_tx(lost);
+    wallet.clone().sync().await.unwrap();
+    let quote = wallet
+        .clone()
+        .quote_send_all(recipient(), kwu(250), None)
+        .await
+        .unwrap();
+    accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    let sent = chain.last_broadcast();
+    let fee = fee_of(&chain, &sent);
+    assert_eq!(fee, quote.fee_sats);
+    assert_eq!(sent.output[0].value.to_sat(), quote.recipient_amount_sats);
+    assert!(fee >= fee_of(&chain, &lost_tx) + vsize(&sent));
+    assert!(fee * vsize(&lost_tx) > fee_of(&chain, &lost_tx) * vsize(&sent));
+}
+
+#[tokio::test]
+async fn a_transaction_that_may_fund_a_channel_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+    let coins = spendable(&wallet).await;
+    let coin = |at: usize| OutPoint::new(coins[at].txid.parse().unwrap(), coins[at].vout);
+    let change = wallet.clone().new_address().await.unwrap();
+    // The old Lightning node on the same seed funded a channel: a transaction this store
+    // has no row of, with a pay-to-witness-script-hash output.
+    let channel = bitcoin::Address::p2wsh(
+        &bitcoin::ScriptBuf::from_bytes(vec![0x51]),
+        bitcoin::Network::Regtest,
+    )
+    .to_string();
+    let funding = chain.spend(coin(0), &[(&channel, 60_000), (&change, 39_000)]);
+    // One without such an output, for comparison.
+    let plain = chain.spend(coin(1), &[(&address_of(6), 60_000), (&change, 39_000)]);
+    wallet.clone().sync().await.unwrap();
+
+    // A replacement has another txid, and the channel would never open.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(funding.to_string(), kwu(2_500))
+            .await,
+        Err(OnchainWalletError::TransactionMayFundChannel)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .prepare_bump_fee_by_rbf(funding.to_string(), kwu(2_500))
+            .await
+            .err(),
+        Some(OnchainWalletError::TransactionMayFundChannel)
+    );
+    assert_eq!(chain.broadcast_count(), 0);
+    // The other is refused for what it is: it does not signal that it can be replaced.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(plain.to_string(), kwu(2_500))
+            .await,
+        Err(OnchainWalletError::TransactionNotReplaceable)
+    );
+    // A child leaves the txid alone.
+    let child = accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(funding.to_string(), Some(kwu(2_500)), None)
+            .await
+            .unwrap(),
+    );
+    assert!(chain.has_tx(funding) && chain.has_tx(child));
+
+    // A send of this wallet to such an address is its own, and can be bumped.
+    let own = accepted(
+        &wallet
+            .clone()
+            .send_to_address(channel, 10_000, kwu(250), None)
+            .await
+            .unwrap(),
+    );
+    accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(own.to_string(), kwu(2_500))
+            .await
+            .unwrap(),
     );
 }
