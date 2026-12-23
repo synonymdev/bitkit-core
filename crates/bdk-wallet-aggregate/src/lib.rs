@@ -973,6 +973,7 @@ where
 	///    wallets and retries.
 	fn build_cross_wallet_rbf_with_fallback(
 		&mut self, original_tx: &Transaction, new_fee_rate: FeeRate,
+		excluded_outpoints: &HashSet<OutPoint>,
 	) -> Result<Transaction, Error> {
 		// Attempt 1: change-only bump.
 		match rbf::build_cross_wallet_rbf(
@@ -1006,6 +1007,7 @@ where
 			.into_iter()
 			.filter(|u| !original_outpoints.contains(&u.outpoint))
 			.filter(|u| u.outpoint.txid != original_txid)
+			.filter(|u| !excluded_outpoints.contains(&u.outpoint))
 			.collect();
 
 		if available.is_empty() {
@@ -1154,6 +1156,21 @@ where
 		&self, deficit: Amount, fee_rate: FeeRate, excluded_txids: &HashSet<Txid>,
 		segwit_only: bool, algorithm: CoinSelectionAlgorithm,
 	) -> Result<Vec<UtxoPsbtInfo>, Error> {
+		self.select_non_primary_foreign_utxos_excluding(
+			deficit,
+			fee_rate,
+			excluded_txids,
+			&HashSet::new(),
+			segwit_only,
+			algorithm,
+		)
+	}
+
+	fn select_non_primary_foreign_utxos_excluding(
+		&self, deficit: Amount, fee_rate: FeeRate, excluded_txids: &HashSet<Txid>,
+		excluded_outpoints: &HashSet<OutPoint>, segwit_only: bool,
+		algorithm: CoinSelectionAlgorithm,
+	) -> Result<Vec<UtxoPsbtInfo>, Error> {
 		let primary_outpoints: HashSet<OutPoint> =
 			self.primary_wallet().list_unspent().map(|u| u.outpoint).collect();
 
@@ -1162,6 +1179,7 @@ where
 			.into_iter()
 			.filter(|u| !primary_outpoints.contains(&u.outpoint))
 			.filter(|u| !excluded_txids.contains(&u.outpoint.txid))
+			.filter(|u| !excluded_outpoints.contains(&u.outpoint))
 			.filter(|u| {
 				!segwit_only
 					|| u.txout.script_pubkey.witness_version().is_some()
@@ -1305,7 +1323,7 @@ where
 			bal_b.cmp(&bal_a)
 		});
 
-		let build_key = matching_keys[0];
+		let build_key = *matching_keys.first().ok_or(Error::NoSpendableOutputs)?;
 
 		let psbt = self.build_tx_unified(
 			&build_key,
@@ -1554,6 +1572,16 @@ where
 	pub fn build_rbf(
 		&mut self, txid: Txid, new_fee_rate: FeeRate,
 	) -> Result<(Transaction, Amount), Error> {
+		self.build_rbf_excluding(txid, new_fee_rate, &HashSet::new())
+	}
+
+	/// [`Self::build_rbf`], never adding one of `excluded_outpoints` as an extra input.
+	///
+	/// A caller that holds coins for another transaction it has built but not yet recorded in
+	/// the wallets names them here, so the replacement cannot spend them too.
+	pub fn build_rbf_excluding(
+		&mut self, txid: Txid, new_fee_rate: FeeRate, excluded_outpoints: &HashSet<OutPoint>,
+	) -> Result<(Transaction, Amount), Error> {
 		// Find original transaction.
 		let original_tx = self.find_tx(txid).ok_or(Error::TransactionNotFound)?;
 
@@ -1575,9 +1603,13 @@ where
 		let is_primary = self.is_primary_only_tx(txid);
 
 		let tx = if is_primary {
-			self.build_rbf_primary_with_fallback(txid, new_fee_rate)?
+			self.build_rbf_primary_with_fallback(txid, new_fee_rate, excluded_outpoints)?
 		} else {
-			self.build_cross_wallet_rbf_with_fallback(&original_tx, new_fee_rate)?
+			self.build_cross_wallet_rbf_with_fallback(
+				&original_tx,
+				new_fee_rate,
+				excluded_outpoints,
+			)?
 		};
 
 		Ok((tx, original_fee))
@@ -1587,14 +1619,16 @@ where
 	/// enough funds for the higher fee, fall back to adding non-primary
 	/// UTXOs as additional inputs.
 	fn build_rbf_primary_with_fallback(
-		&mut self, txid: Txid, fee_rate: FeeRate,
+		&mut self, txid: Txid, fee_rate: FeeRate, excluded_outpoints: &HashSet<OutPoint>,
 	) -> Result<Transaction, Error> {
+		let unspendable: Vec<OutPoint> = excluded_outpoints.iter().copied().collect();
 		// Attempt 1: primary-only fee bump.
 		let primary_result: Result<Psbt, Error> = {
 			let wallet = self.wallets.get_mut(&self.primary).ok_or(Error::WalletNotFound)?;
 			match wallet.build_fee_bump(txid) {
 				Ok(mut builder) => {
 					builder.fee_rate(fee_rate);
+					builder.unspendable(unspendable.clone());
 					builder.finish().map_err(|e| {
 						log::debug!("Primary-only RBF failed: {}", e);
 						map_tx_builder_error(e)
@@ -1626,10 +1660,11 @@ where
 				let deficit = required_value.checked_sub(absorbable).unwrap_or(Amount::ZERO);
 
 				let excluded_txids = HashSet::from([txid]);
-				let non_primary_infos = self.select_non_primary_foreign_utxos(
+				let non_primary_infos = self.select_non_primary_foreign_utxos_excluding(
 					deficit,
 					fee_rate,
 					&excluded_txids,
+					excluded_outpoints,
 					false,
 					CoinSelectionAlgorithm::BranchAndBound,
 				)?;
@@ -1643,6 +1678,7 @@ where
 					Error::OnchainTxCreationFailed
 				})?;
 				builder.fee_rate(fee_rate);
+				builder.unspendable(unspendable);
 
 				for info in &non_primary_infos {
 					builder
@@ -2262,7 +2298,9 @@ mod tests {
 
 				let infos = aggregate.prepare_outpoints_for_psbt(&selected).unwrap();
 				let mut builder = aggregate.primary_wallet_mut().build_tx();
-				builder.add_recipient(recipient, Amount::from_sat(target_amount)).fee_rate(fee_rate);
+				builder
+					.add_recipient(recipient, Amount::from_sat(target_amount))
+					.fee_rate(fee_rate);
 				utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
 				builder.manually_selected_only();
 				builder.finish().unwrap_or_else(|e| panic!("{algorithm:?} build failed: {e}"));
@@ -2898,6 +2936,101 @@ mod tests {
 		let required_fee = std::cmp::max(target_fee, original_fee + incremental_fee);
 		let excess_fee = replacement_fee.checked_sub(required_fee).unwrap();
 		assert!(excess_fee <= Amount::from_sat(5));
+	}
+
+	#[test]
+	fn cross_wallet_rbf_does_not_add_an_excluded_input() {
+		let (mut aggregate, original_tx, spare_outpoint, _) = cross_wallet_dust_rbf_fixture(true);
+
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(
+					original_tx.compute_txid(),
+					FeeRate::from_sat_per_kwu(1_200),
+					&HashSet::from([spare_outpoint]),
+				)
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
+	}
+
+	/// A payment that leaves dust-sized change, so a higher fee needs another input.
+	fn primary_rbf_fixture(
+		secondary_spare: bool,
+	) -> (AggregateWallet<u8, NoopPersister>, Txid, OutPoint) {
+		let mut primary_persister = NoopPersister;
+		let mut primary =
+			create_empty_wallet_from_xprv(&mut primary_persister, test_xprv_from_byte(0x71));
+		let funding = fund_wallet(&mut primary, Amount::from_sat(52_000), 0x72);
+		let funding_outpoint = OutPoint { txid: funding.compute_txid(), vout: 0 };
+
+		let mut secondary_persister = NoopPersister;
+		let mut secondary =
+			create_empty_wallet_from_xprv(&mut secondary_persister, test_xprv_from_byte(0x73));
+		let spare = if secondary_spare {
+			fund_wallet(&mut secondary, Amount::from_sat(40_000), 0x74)
+		} else {
+			fund_wallet(&mut primary, Amount::from_sat(40_000), 0x74)
+		};
+		let spare_outpoint = OutPoint { txid: spare.compute_txid(), vout: 0 };
+		confirm_transactions(&mut [&mut primary, &mut secondary], &[funding, spare]);
+
+		let mut psbt = {
+			let mut builder = primary.build_tx();
+			builder
+				.add_utxo(funding_outpoint)
+				.unwrap()
+				.add_recipient(recipient_script(), Amount::from_sat(50_000))
+				.fee_rate(FeeRate::from_sat_per_kwu(250))
+				.manually_selected_only();
+			builder.finish().unwrap()
+		};
+		assert!(primary.sign(&mut psbt, SignOptions::default()).unwrap());
+		let original_tx = psbt.extract_tx().unwrap();
+		let txid = original_tx.compute_txid();
+		primary.apply_unconfirmed_txs([(original_tx, 2)]);
+
+		let aggregate = AggregateWallet::new(
+			primary,
+			primary_persister,
+			0u8,
+			vec![(1u8, secondary, secondary_persister)],
+		);
+		(aggregate, txid, spare_outpoint)
+	}
+
+	#[test]
+	fn primary_rbf_does_not_add_an_excluded_primary_input() {
+		let fee_rate = FeeRate::from_sat_per_kwu(25_000);
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(false);
+		let (replacement, _) = aggregate.build_rbf(txid, fee_rate).unwrap();
+		assert!(replacement.input.iter().any(|input| input.previous_output == spare_outpoint));
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(false);
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(txid, fee_rate, &HashSet::from([spare_outpoint]))
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
+	}
+
+	#[test]
+	fn primary_rbf_does_not_add_an_excluded_secondary_input() {
+		let fee_rate = FeeRate::from_sat_per_kwu(25_000);
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(true);
+		let (replacement, _) = aggregate.build_rbf(txid, fee_rate).unwrap();
+		assert!(replacement.input.iter().any(|input| input.previous_output == spare_outpoint));
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(true);
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(txid, fee_rate, &HashSet::from([spare_outpoint]))
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
 	}
 
 	#[test]
