@@ -1,9 +1,6 @@
 use std::borrow::Cow;
-use std::time::Duration;
 
-use chrono::DateTime;
 use pubky::{PubkyResource, StatusCode};
-use reqwest13::header::{HeaderMap, DATE, LAST_MODIFIED};
 use url::Url;
 
 use super::client::get_pubky;
@@ -76,23 +73,6 @@ pub(crate) async fn fetch_public_resource(
         Err(e) if is_not_found(&e) => Ok(None),
         Err(e) => Err(PubkyError::transport(describe(CONTEXT, &e))),
     }
-}
-
-/// How long ago the homeserver stored a public file, both times by its own
-/// clock. `None` if the file is gone or the answer doesn't tell.
-pub(crate) async fn public_resource_age(uri: &str) -> Result<Option<Duration>, PubkyError> {
-    const CONTEXT: &str = "read the age of a Pubky file";
-    let resource = parse_resource(uri, CONTEXT)?;
-    match get_pubky()?.public_storage().get(resource).await {
-        Ok(response) => Ok(stored_ago(response.headers())),
-        Err(e) if is_not_found(&e) => Ok(None),
-        Err(e) => Err(PubkyError::transport(describe(CONTEXT, &e))),
-    }
-}
-
-pub(super) fn stored_ago(headers: &HeaderMap) -> Option<Duration> {
-    let time = |name| DateTime::parse_from_rfc2822(headers.get(name)?.to_str().ok()?).ok();
-    (time(DATE)? - time(LAST_MODIFIED)?).to_std().ok()
 }
 
 /// List one page of the immediate children of a public Pubky directory.

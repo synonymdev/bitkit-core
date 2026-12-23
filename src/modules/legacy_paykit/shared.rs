@@ -8,13 +8,10 @@ use chacha20poly1305::{
     aead::{Aead, Payload},
     KeyInit, XChaCha20Poly1305, XNonce,
 };
-use once_cell::sync::Lazy;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Mutex;
 use std::time::Duration;
-use tokio::time::Instant;
+use tokio::time::{sleep_until, Instant};
 use zeroize::Zeroizing;
 
 use registry::Generation;
@@ -23,28 +20,17 @@ use super::{
     archive, parse_public_key, IdentityMismatch, InvalidBackup, LegacyPaykitBackup,
     LegacyPaykitBackupError, UnsupportedVersion, MAX_BACKUP_BYTES,
 };
-use crate::ffi_guard::lock_or_recover;
 use crate::modules::pubky::{
-    fetch_public_resource, list_pubky_directory_page, public_resource, public_resource_age,
-    PubkyError,
+    fetch_public_resource, list_pubky_directory_page, public_resource, PubkyError,
 };
 
 const WRITES: &str = "/pub/paykit/v0/shared-state-writes/";
 const REGISTRY: &str = "/pub/paykit/v0/app-registry.json";
 const SHARED_STATE: &str = "/pub/paykit/v0/shared-state.bin";
 
-/// As many markers as 3.2 itself looks at before it writes.
-const MAX_MARKERS: u16 = 100;
-
-/// No 3.2 write lasts this long after its marker was stored. The upload follows
-/// at once and gives up after 30 s, the homeserver takes it only under a lock
-/// that ends 60 s after its last renewal, and each storage call there ends
-/// after 60 s.
-const WRITE_LIMIT: Duration = Duration::from_secs(10 * 60);
-
-/// When this process first saw each marker.
-type Seen = Mutex<HashMap<String, Instant>>;
-static SEEN: Lazy<Seen> = Lazy::new(Seen::default);
+/// How long a read waits for a 3.2 write to end before it goes ahead.
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+const WRITE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -72,15 +58,13 @@ pub async fn fetch_legacy_paykit_state(
     crate::read_pubky(async move {
         let owner = owner.as_str();
         let writes = public_resource(owner, WRITES)?;
-        let (registry, current) = stable_read(
+        let (registry, current) = settled_read(
             || {
                 let directory = writes.clone();
                 async move {
-                    let markers = list_pubky_directory_page(directory, None, MAX_MARKERS).await?;
-                    is_write_pending(markers, &SEEN, |marker| async move {
-                        public_resource_age(&marker).await
-                    })
-                    .await
+                    Ok(!list_pubky_directory_page(directory, None, 1)
+                        .await?
+                        .is_empty())
                 }
             },
             |path, limit| async move {
@@ -100,33 +84,37 @@ pub async fn fetch_legacy_paykit_state(
     .map_err(|_| LegacyPaykitBackupError::StateUnavailable)?
 }
 
-/// Whether a 3.2 write can still change the state. An app stopped in the middle
-/// of one leaves its marker, which only the next run of 3.2 clears, and after an
-/// update there is none. The state is replaced as a whole, so once no write can
-/// arrive any more it can be read. A marker is old if the homeserver says so, or
-/// if this process saw it long enough ago, for one that gives no `age`.
-async fn is_write_pending<F>(
-    markers: Vec<String>,
-    seen: &Seen,
-    age: impl Fn(String) -> F,
-) -> Result<bool, PubkyError>
+/// Reads once no 3.2 write is going on, or after [`WRITE_WAIT`] all the same.
+/// An app stopped in the middle of a write leaves its marker for good, because
+/// only the next run of 3.2 clears it. The state is replaced as a whole, so the
+/// one read then is the one from before that write.
+async fn settled_read<P, F>(
+    mut pending: impl FnMut() -> P,
+    mut fetch: impl FnMut(&'static str, usize) -> F,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), PubkyError>
 where
-    F: Future<Output = Result<Option<Duration>, PubkyError>>,
+    P: Future<Output = Result<bool, PubkyError>>,
+    F: Future<Output = Result<Option<Vec<u8>>, PubkyError>>,
 {
-    let new: Vec<_> = {
-        let mut seen = lock_or_recover(seen, "3.2 write markers");
-        let now = Instant::now();
-        markers
-            .into_iter()
-            .filter(|marker| now - *seen.entry(marker.clone()).or_insert(now) < WRITE_LIMIT)
-            .collect()
-    };
-    for marker in new {
-        if age(marker).await?.is_none_or(|age| age < WRITE_LIMIT) {
-            return Ok(true);
+    let deadline = Instant::now() + WRITE_WAIT;
+    loop {
+        let waits = Instant::now() < deadline;
+        let writes = || {
+            let pending = waits.then(&mut pending);
+            async move {
+                match pending {
+                    Some(pending) => pending.await,
+                    None => Ok(false),
+                }
+            }
+        };
+        match stable_read(writes, &mut fetch).await {
+            Err(PubkyError::ConcurrentUpdate { .. }) if waits => {
+                sleep_until(deadline.min(Instant::now() + WRITE_CHECK_INTERVAL)).await;
+            }
+            result => return result,
         }
     }
-    Ok(false)
 }
 
 // An interrupted 3.2 writer can finish during the download. Check both
@@ -271,51 +259,58 @@ mod tests {
         }
     }
 
-    /// Asks about markers of the given ages, `None` for one the homeserver gives no age for.
-    async fn pending(seen: &Seen, ages: &[Option<Duration>]) -> bool {
-        let markers = (0..ages.len()).map(|i| i.to_string()).collect();
-        let age = |marker: String| std::future::ready(Ok(ages[marker.parse::<usize>().unwrap()]));
-        is_write_pending(markers, seen, age).await.unwrap()
-    }
-
-    #[tokio::test]
-    async fn test_shared_state_ignores_only_markers_older_than_any_write() {
-        let old = Some(WRITE_LIMIT);
-        let recent = Some(WRITE_LIMIT - Duration::from_secs(1));
-        for (ages, expected) in [
-            (vec![], false),
-            (vec![old], false),
-            (vec![old, old], false),
-            (vec![recent], true),
-            (vec![Some(Duration::ZERO)], true),
-            (vec![old, recent], true),
-            (vec![recent, old], true),
-            (vec![None], true),
-            (vec![old, None], true),
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_state_waits_only_a_short_time_for_a_write() {
+        let seconds = Duration::from_secs;
+        for (write_ends_after, waited) in [
+            (Some(seconds(0)), seconds(0)),
+            (Some(seconds(3)), seconds(3)),
+            (None, WRITE_WAIT),
         ] {
-            assert_eq!(pending(&Seen::default(), &ages).await, expected, "{ages:?}");
+            let started = Instant::now();
+            let result = settled_read(
+                || {
+                    let is_over = write_ends_after.is_some_and(|end| started.elapsed() >= end);
+                    std::future::ready(Ok(!is_over))
+                },
+                |path, _| std::future::ready(Ok(Some(path.as_bytes().to_vec()))),
+            )
+            .await;
+            let expected = [REGISTRY, SHARED_STATE].map(|path| Some(path.as_bytes().to_vec()));
+            assert_eq!(result.unwrap(), expected.into());
+            assert_eq!(started.elapsed(), waited);
         }
     }
 
     #[tokio::test(start_paused = true)]
-    async fn test_shared_state_marker_without_an_age_blocks_only_for_a_while() {
-        let seen = Seen::default();
-        assert!(pending(&seen, &[None, None]).await);
-        tokio::time::advance(WRITE_LIMIT - Duration::from_secs(1)).await;
-        assert!(pending(&seen, &[None, None]).await);
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert!(!pending(&seen, &[None, None]).await);
-        // One that came later has its own wait.
-        assert!(pending(&seen, &[None, None, None]).await);
+    async fn test_shared_state_that_changes_during_a_read_is_read_again() {
+        let mut states = [1, 2, 2, 2].into_iter();
+        let result = settled_read(
+            || std::future::ready(Ok(false)),
+            |path, _| {
+                let byte = if path == REGISTRY {
+                    3
+                } else {
+                    states.next().unwrap()
+                };
+                std::future::ready(Ok(Some(vec![byte])))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), (Some(vec![3]), Some(vec![2])));
+        assert_eq!(states.len(), 0);
     }
 
-    #[tokio::test]
-    async fn test_shared_state_marker_that_cannot_be_checked_fails_the_read() {
-        let result = is_write_pending(vec!["marker".into()], &Seen::default(), |_| {
-            std::future::ready(Err(PubkyError::transport("offline")))
-        })
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_state_read_that_fails_is_not_repeated() {
+        let started = Instant::now();
+        let result = settled_read(
+            || std::future::ready(Err(PubkyError::transport("offline"))),
+            |_, _| std::future::ready(Ok(None)),
+        )
         .await;
         assert!(matches!(result, Err(PubkyError::Transport { .. })));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
