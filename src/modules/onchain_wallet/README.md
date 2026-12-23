@@ -173,12 +173,29 @@ spends exactly what `spendable_sats` counts. `accelerate_by_cpfp` spends an inco
 unconfirmed output either way; the child's output is untrusted like its parent. There is no
 reserve.
 
-**Which coins a payment takes.** Without `utxos_to_spend`, a payment is laid out twice from
-the coins worth their fee and the cheaper layout is sent: the largest coins, as few as pay
-the amount, or the coins that pay the amount with nothing left for change, when Branch and
-Bound finds such a set. Nothing is drawn at random, so the same wallet and request give the
-same coins and the same fee, and `calculate_total_fee`, a prepared send and a send agree. A
-payment of the most the coins can pay, which `quote_send_all` gives, is built too.
+**Which coins a payment takes.** Without `utxos_to_spend`, a payment is paid from confirmed
+coins when they reach. The wallet's own unconfirmed change is added only when they do not,
+and unconfirmed coins of others after that, where
+`include_untrusted_pending_in_spendable` allows them. So an urgent payment does not wait
+behind a slow one whose change it could have spent. A payment that does need an unconfirmed
+coin cannot confirm before the transaction that coin comes from: at a low fee, that parent
+holds it back, and `accelerate_by_cpfp` on the payment lifts both.
+
+Among the coins of one such step a payment is laid out twice and the cheaper layout is
+sent: the coins that bring most after their own input fee at the rate asked for, as few as
+pay the amount, or the coins that pay the amount with nothing left for change, when Branch
+and Bound finds such a set. A legacy coin costs more than twice as much to spend as a
+taproot one, so in a wallet of several address types the larger coin is not always taken.
+Nothing is drawn at random, so the same wallet and request give the same coins and the same
+fee, and `calculate_total_fee`, a prepared send and a send agree. A payment of the most the
+coins can pay, which `quote_send_all` gives, is built too.
+
+Nodes relay a transaction with at most 24 unconfirmed transactions before it, and at most
+25 in a row from one unconfirmed transaction. A payment leaves out a coin that would take
+it past that. When no other coins reach, or a named coin would, the call fails with
+`TooManyUnconfirmedAncestors`: wait for a confirmation, or bump the last transaction of the
+chain. A send of everything leaves such coins in the wallet and counts them in
+`left_out_inputs`.
 
 The cheapest transaction for a payment is nearly always one large coin with change, so
 small coins are left where they are and a wallet that receives many small payments
@@ -238,7 +255,10 @@ and holds its coins meanwhile. The quotes are for showing a fee before the user 
 Before a transaction is handed to the server it is put into the wallet and written to the
 store with a row in `broadcasts`, in one write. A crash at any later point finds it at the
 next open. The connection is checked first, so a server that cannot be reached fails the call
-(`Connection`, `Timeout`) with nothing stored and a prepared send still usable.
+(`Connection`, `Timeout`) with nothing stored and a prepared send still usable. Against a
+server that takes the connection and never answers, that is after one Electrum timeout of
+10 seconds: a connection that is refused or breaks is tried once more, a timeout is not.
+After the hand-over a missing answer ends the call as `Unknown` after 10 more seconds.
 
 One call hands the transaction over once. Every broadcast opens its own connection, which
 never sends a request again after a failure, and a reply that does not arrive is `Unknown`.
@@ -257,7 +277,13 @@ the server, and only once the transaction is out of the wallet and its row is de
 disk. When that write fails, the wallet was stopped meanwhile, a rebroadcast of the same
 transaction started, or another transaction of the wallet already spends its outputs, the
 call returns `Unknown` and the transaction stays until a sync settles it. `Rejected` is
-therefore still true after a restart. A refusal after the first attempt can be about an
+therefore still true after a restart.
+
+A send whose fee bump went out while its own answer was awaited is never `Rejected`,
+whatever the server said to it: the call returns `Unknown` with the send's own txid. **The
+replacement carries the payment**: its coins are spent and the recipient is paid by the
+bump, which `list_pending_broadcasts` lists (`replaces_txid` is the send's txid). The
+result does not name the replacement. A refusal after the first attempt can be about an
 earlier copy ("inputs spent", by itself) and frees nothing: `rebroadcast_transaction` returns its own `OnchainRebroadcastResult`
 (`Accepted`, `Refused { reason }`, `Unknown`), none of which changes what the wallet holds
 true about the coins, and building the very transaction of a listed row again fails with
@@ -269,10 +295,15 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   it off `list_pending_broadcasts` and keeps the row until the block is six deep: after a
   reorg that takes the transaction out again it is listed again, and marked `Dropped` if
   the mempool lost it. One that sees it displaced by a confirmed transaction, its own
-  coins' or an ancestor's, deletes the row.
+  coins' or an ancestor's, takes it off the list and keeps the row until that block is six
+  deep: after a reorg that takes the other transaction out, it is listed again, `Dropped`
+  or `Accepted` by what the server has.
 - A sync whose server lists no such transaction marks it `Dropped` and frees its inputs only
   when the server confirms that in a second request, the last broadcast attempt ended
-  30 seconds ago or more, and none runs or started during the sync. Until then it stays.
+  30 seconds ago or more, none runs or started during the sync, **and the sync before it
+  missed the transaction too**. Until then it stays. One sync against a server that was
+  just restarted, whose mempool is empty for a moment, therefore frees no coin. The count
+  is kept in memory: after a restart of the app it starts over.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
 - `rebroadcast_transaction` sends the same signed transaction again.
@@ -289,7 +320,18 @@ that answer: no node keeps a child without its parent.
 
 A device clock that was set back does not hide any of this: a transaction the server lists
 counts although the wallet dropped it at a later time on the clock, and the other way
-round.
+round. A last attempt stored with a time in the future, made while the clock was ahead,
+counts as made when the wallet next opens or syncs, which stores that: the 30 seconds and
+the two weeks before a dismissal run from there. A clock that jumps forward does the opposite, and
+this is not corrected: every wait is over at once, so an `Unknown` entry can be dismissed
+early and a sync does not wait 30 seconds after an attempt. The second sync and the
+server's second answer are still needed before anything is dropped.
+
+**Reorgs deeper than six blocks.** A row is deleted when its transaction, or the one it
+lost to, is six blocks deep. A reorg that goes deeper finds the transaction untracked: when
+the mempool lost it, one sync takes it out of the wallet, it is not listed as `Dropped`,
+and the signed transaction is gone, so the payment has to be made again. The rule that a
+payment is not paid twice (below) no longer knows it either.
 
 The same holds for a transaction the server accepted and later dropped from its mempool.
 A fee bump that is rejected, or dropped this way, puts the original payment back.
@@ -307,19 +349,8 @@ transaction, in state `Dropped`:
   replaces it with one that spends the same coins. Either way the payment cannot arrive
   twice. From the rebroadcast on the transaction counts as pending again, whatever the server
   answers; a later sync drops it again if the server still does not have it.
-- **A new send to an address a dropped entry pays spends one of that entry's coins.** The
-  two then conflict and only one can confirm, so the recipient is not paid twice. This
-  holds for every new payment, send of everything and CPFP child with a destination, at
-  once or prepared, and is checked again when a prepared send is broadcast. A fee bump is
-  not a new payment. When the send cannot spend such a coin (the named outputs have none,
-  the coins are spent or held by another prepared send, a child spends only its parent), it
-  fails with `DroppedBroadcastPaysAddress { txid }` and nothing is sent. Answer the dropped
-  entry first: `rebroadcast_transaction`, `bump_fee_by_rbf` or `dismiss_dropped_broadcast`.
-  Once a payment to the address has taken one of the entry's coins, later sends there are
-  free again, and after a dismissal there is no restriction at all.
-- **The rule goes by the address.** A new address of the same recipient, or an invoice with
-  another address, is not covered: the wallet cannot know it is the same payment. Offer the
-  retry of the dropped entry before a new send.
+- **A new send to an address the entry pays spends one of its coins**, or fails with a
+  typed error. See "One payment, paid once" below.
 - A new send for another purpose may spend the entry's coins; the dropped entry then cannot
   be sent again or replaced (`InputsAlreadySpent`).
 - A dropped transaction that spends an output of another dropped transaction cannot be sent
@@ -328,14 +359,15 @@ transaction, in state `Dropped`:
   first. When a coin of the parent was spent by another transaction meanwhile, both fail
   with `InputsAlreadySpent`.
 
-A `Dropped` entry ends in one of four ways:
+A `Dropped` entry ends in one of these ways:
 
 | What happens | The entry |
 |---|---|
 | a sync sees the transaction at the server again | `Accepted` |
-| the transaction confirms | deleted; the transaction is in `list_transactions` |
-| a transaction spending one of its coins, or a coin of a transaction it descends from, confirms | deleted |
-| `dismiss_dropped_broadcast(txid)` | deleted; the wallet keeps nothing to send again |
+| the transaction confirms | off the list; the transaction is in `list_transactions` |
+| a fee bump of it, or a new send to its address that spends one of its coins, is accepted by a server | off the list: the new transaction is the payment's entry |
+| a transaction spending one of its coins, or a coin of a transaction it descends from, confirms | off the list, and deleted when that block is six deep |
+| `dismiss_dropped_broadcast(txid)` | off the list; the wallet keeps nothing to send again |
 
 `dismiss_dropped_broadcast` takes a dropped entry, and an entry that is still `Unknown` two
 weeks after its last attempt (`InvalidInput` otherwise; `TransactionHasDescendant` when a
@@ -349,14 +381,89 @@ more. Dismiss only what the user gave up, and prefer `bump_fee_by_rbf`, which ca
 twice. A dismissed transaction that confirms later is found by a sync like any payment from
 this wallet's coins.
 
+### One payment, paid once
+
+A server that lost a transaction, or never answered for it, says nothing about the other
+nodes. So the wallet keeps every transaction it handed to a server, and knows which
+**payment** each belongs to:
+
+- a send starts a payment;
+- a fee bump belongs to the payment of the transaction it replaces;
+- a new send to an address of a payment that has no settled outcome joins that payment.
+
+A payment is **settled** while a server lists one of its transactions or one is in a
+block: an entry of it is `Accepted`, or it is confirmed. Until then any of its
+transactions may still confirm: one whose answer is awaited, one that is `Unknown`, one
+that is `Dropped`, one that a fee bump replaced. The rule:
+
+> While a payment is not settled, a new send to one of its addresses spends a coin of
+> every transaction of the payment, or fails. Only one of them all can then confirm.
+
+- It holds for every new payment, send of everything and CPFP child with a destination, at
+  once or prepared, and is checked again when a prepared send is broadcast: the payment may
+  have changed since it was built.
+- Without `utxos_to_spend` the wallet takes the coins itself, one per transaction of the
+  payment that needs one. With named outputs they must include such a coin of each.
+- When that cannot be done, nothing is sent and the call fails with
+  - `UnsettledBroadcastPaysAddress { txid }` when a transaction of the payment has no
+    outcome yet: its broadcast is running, or it is `Unknown`. Its coins are spent as far
+    as the wallet counts, so nothing can share them. **Sync and try again**; after two
+    syncs it is `Accepted` (the payment is made) or `Dropped`.
+  - `DroppedBroadcastPaysAddress { txid }` when the coins of a dropped transaction are
+    named away, spent, or held by a prepared send. Answer the entry first:
+    `rebroadcast_transaction`, `bump_fee_by_rbf` or `dismiss_dropped_broadcast`.
+  `txid` is an entry of `list_pending_broadcasts` whenever the payment has one.
+- So a second send to an address right after a first one whose answer was lost fails until
+  a sync has settled the first, and of two sends to one address at the same moment one
+  fails. A payment to an address whose earlier payment is `Accepted` or confirmed is a new
+  payment and is free.
+- A fee bump and a rebroadcast make no new payment and are always allowed: a bump spends
+  every coin of the transaction it replaces.
+- A transaction that takes the place of earlier ones of its payment becomes the payment's
+  only entry in `list_pending_broadcasts` once a server has accepted it. The earlier ones
+  are kept, unlisted, and still count for the rule should the new one be dropped too.
+  When a server lists one of them again, it is tracked and listed again.
+- `dismiss_dropped_broadcast` takes a transaction out of the rule, with the earlier ones
+  of its payment that it took the place of. It also accepts the txid of an unlisted one.
+- A dropped transaction whose coin a payment to someone else took cannot confirm while
+  that payment stands, and leaves the list when that payment confirms. A reorg could
+  still bring it back, so it counts for the rule until that block is six deep: a send to
+  its address in that hour fails with `DroppedBroadcastPaysAddress` naming it. Wait, or
+  dismiss it by that txid.
+- The rule reads the stored rows and their states only, never which transactions the
+  wallet counts at the moment: a wallet counts a transaction before a server answered for
+  it, and counts a replaced transaction again when its replacement is dropped. When a
+  server loses a fee bump, the transaction it replaced is therefore not brought back
+  unless a server lists it: it is not in `list_transactions`, its change is not spendable,
+  and the dropped bump can be bumped or sent again.
+
+**What the rule does not cover.**
+
+- It goes by the address. A new address of the same recipient, or an invoice with another
+  address, is not covered: the wallet cannot know it is the same payment. Offer the retry
+  of the listed entry before a new send.
+- Only transactions this store broadcast are known. A store restored from the seed, or
+  another device on the same seed, has no rows.
+- A dismissed transaction can still confirm (see above).
+- A row is deleted when its transaction or the one it lost to is six blocks deep; a
+  deeper reorg finds nothing.
+
+A send that the rule forces onto the coin of a dropped transaction is a replacement of it
+for a node that still holds that one. It is laid out as one: its fee is at least the fees
+of the transactions it would replace plus 1 sat/vB of its own size, at a rate above
+theirs, whatever lower rate was asked for. `calculate_total_fee`, `quote_send_all` and the
+prepared send show that fee.
+
 ### Fee bumps
 
 `bump_fee_by_rbf` needs a pending transaction whose inputs are all the wallet's, that signals
 replace-by-fee, whose outputs no pending transaction of the wallet spends, and a rate at least
 1 sat/vB above its current one. When `list_pending_broadcasts` has another transaction that
 spends one of the same coins (an earlier bump a server lost, say), a node may still hold
-that one, so the new rate and fee must beat the best paid of them:
-`ReplacementFeeTooLow { min_sat_per_kwu }` gives the rate. The replacement keeps the payment
+that one, so the new rate must beat the best paid of them
+(`ReplacementFeeTooLow { min_sat_per_kwu }` gives the rate) and the new fee the sum of the
+fees of those that a node can hold together, which are the ones that do not spend a coin of
+each other. The replacement keeps the payment
 outputs and takes the fee from the change. When the change does not reach, it adds the largest confirmed outputs that
 are worth their fee at the new rate, from any account, and what they leave becomes change,
 also when the original had none. A transaction whose only output is the wallet's (a child
@@ -365,6 +472,16 @@ of that output. A send of everything to someone else has nothing to take the fee
 no confirmed output to add it fails with `NoChangeOutput`. With outputs to add that do not
 reach the new fee, a bump fails with `InsufficientFunds`. The transaction it replaces
 leaves the list at once.
+
+A transaction this store did not broadcast that has a pay-to-witness-script-hash output is
+not replaced: `TransactionMayFundChannel`. It may be the funding transaction of a channel
+of the Lightning node that used the same seed before, and a replacement has another txid,
+so the channel would never open. `accelerate_by_cpfp` speeds it up and leaves the txid as
+it is. A send of this wallet to such an address has a row and can be bumped.
+
+`rebroadcast_transaction` of a dropped fee bump whose original is in front again replaces
+that original. When a pending transaction of the wallet spends an output of the original,
+it fails with `TransactionHasDescendant` like a bump of the original would.
 
 When a pending transaction of the wallet spends an output of the one to bump, replacing it
 would cancel that transaction too. The call fails with
@@ -383,7 +500,9 @@ parent, and the parent's unconfirmed ancestors whose fees the wallet knows, whic
 transactions. An ancestor that pays the target rate together with what it spends from is
 left out with those: a miner takes it for its own fee, and counting that fee would leave the
 parent below the target. The rate is for the child that is built, without the outputs not
-worth spending at it. The wallet does not see an ancestor paid from coins of others, nor
+worth spending at it. When no child the wallet can build pays that rate, because the
+parent's outputs hold too little, the call fails with `UneconomicalOutputs` and names no
+rate. The wallet does not see an ancestor paid from coins of others, nor
 other descendants of those ancestors, so below an incoming payment that itself waits on a
 cheap parent the rate can be too low; a second, higher bump of the child corrects that. When the wallet does not
 know the parent's own fee (an incoming payment whose inputs the server did not hand out) the
@@ -426,7 +545,7 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 | `wallet_meta` | one row: `network`, `seed_id`, `created_at` |
 | `accounts` | `address_type`, `account_index`, `last_full_scan_at`, `last_sync_at` |
 | `changesets` | `account_id`, `data` (JSON), appended in order and merged on load |
-| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, or `retired` for a transaction that is tracked no more but can still confirm and keeps its change address taken), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts` |
+| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, `conflicted` for one that lost to a confirmed transaction not yet six deep, `retired` for one that is listed no more but can still confirm, counts for its payment and keeps its change address taken, `dismissed` for one the app dismissed, which only keeps its change address), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts`, `payments` (the txids of the first transaction of each payment it belongs to) |
 
 `PRAGMA user_version` is the schema version (1). The wallet has one write: the staged change
 sets of every account, the sync times queued with them and the `broadcasts` rows go out in
@@ -436,8 +555,9 @@ row, and a change set never reaches the disk without the row changes that belong
 write that fails leaves everything staged for the next one. No transaction is open during
 network work. When the wallet opens, rows that disagree with the loaded wallets are brought
 in line. A `broadcasts` row is deleted when its transaction is six blocks deep, when a
-transaction that spends one of its coins or an ancestor's confirms, when a refused first
-attempt is taken back, or by `dismiss_dropped_broadcast`.
+transaction that spends one of its coins or an ancestor's is six blocks deep, or when a
+refused first attempt is taken back. `stop` after a panic under the wallet's lock writes
+nothing that was staged: the store keeps what the last whole write left.
 
 The file uses a rollback journal with `synchronous=FULL` and `fullfsync=ON`, not WAL. An open wallet holds no
 lock on the file between two calls, so iOS does not end a suspended app for a lock on a file
@@ -462,17 +582,20 @@ of one leaves the state before it.
 | `ZeroAmount`, `AmountBelowDust { min_sats }` | the amount is zero or below the address's dust limit | raise the amount |
 | `FeeRateTooLow { min_sat_per_kwu }`, `FeeRateTooHigh { max_sat_per_kwu }` | the fee rate is outside 250 to 1,250,000 sat/kwu | change the rate |
 | `InsufficientFunds` | the spendable or chosen outputs do not cover amount and fee | lower the amount or the rate |
-| `UneconomicalOutputs` | a send of everything or a child where no coin holds more than its fee, or what is left is below the dust limit | lower the rate |
+| `UneconomicalOutputs` | a send of everything or a child where no coin holds more than its fee, or what is left is below the dust limit; a CPFP target no child can pay | lower the rate |
 | `NoSpendableOutputs` | nothing to send, or the transaction has no output of the wallet to spend | nothing to do |
 | `UtxoNotSpendable` | a named output is unknown, spent, immature, untrusted or held by another send | list the spendable outputs again |
 | `TransactionTooLarge` | the transaction would be over 400,000 weight units | send in parts, or name fewer outputs |
-| `TransactionNotFound` | the wallet has no such transaction, or it was replaced or dismissed | sync |
+| `TransactionNotFound` | the wallet has no such transaction, or does not count it any more: it was replaced, dismissed, or dropped without an entry | sync |
+| `TooManyUnconfirmedAncestors` | the transaction would have more than 24 unconfirmed transactions before it, or be the 26th in a row | wait for a confirmation, or bump the last transaction of the chain |
+| `TransactionMayFundChannel` | a fee bump by RBF of a transaction this store did not broadcast that has a P2WSH output | use `accelerate_by_cpfp` |
 | `TransactionAlreadyBroadcast { txid }` | the transaction just built is one `list_pending_broadcasts` lists | `rebroadcast_transaction(txid)`, or `bump_fee_by_rbf` |
 | `TransactionAlreadyConfirmed` | a fee bump or rebroadcast of a confirmed transaction | nothing to do |
 | `TransactionNotOwned` | a fee bump by RBF of a transaction with inputs of someone else | use `accelerate_by_cpfp` |
 | `TransactionNotReplaceable` | it does not signal replace-by-fee | use `accelerate_by_cpfp` |
 | `TransactionHasDescendant { descendant_txid }` | a pending transaction of the wallet spends its outputs | bump `descendant_txid` instead |
-| `DroppedBroadcastPaysAddress { txid }` | the send pays an address a `Dropped` entry pays and cannot spend one of that entry's coins | `rebroadcast_transaction(txid)`, `bump_fee_by_rbf(txid, ..)` or `dismiss_dropped_broadcast(txid)` |
+| `DroppedBroadcastPaysAddress { txid }` | the send pays an address of a payment that is not settled and cannot spend a coin of one of its dropped transactions | `rebroadcast_transaction(txid)`, `bump_fee_by_rbf(txid, ..)` or `dismiss_dropped_broadcast(txid)` |
+| `UnsettledBroadcastPaysAddress { txid }` | the send pays an address of a payment one of whose transactions has no outcome yet | `sync`, then send again |
 | `ParentTransactionDropped { parent_txid }` | a rebroadcast or fee bump of a dropped transaction whose parent is dropped too | `rebroadcast_transaction(parent_txid)` first |
 | `TransactionFeeUnknown` | the wallet does not know every input of the parent, so not its fee | pass a fee rate to `accelerate_by_cpfp` |
 | `ReplacementFeeTooLow { min_sat_per_kwu }` | the new rate is not 1 sat/vB above the current one, or above that of another listed transaction that spends the same coins | use at least `min_sat_per_kwu` |
@@ -497,9 +620,25 @@ after revealing to the indexes the app kept.
 cargo test --lib modules::onchain_wallet
 ```
 
+`tests/payments.rs` checks the rule of "One payment, paid once" on random histories: sends,
+named coins, sends of everything, prepared sends, sends whose answer is awaited, fee bumps,
+rebroadcasts, dismissals, syncs and restarts, against a server that forgets transactions
+and gets them back and a miner that confirms anything ever handed over. A failure prints
+its seed and history. More histories:
+
+```bash
+cargo test --lib no_history_pays_a_payment_twice_long -- --ignored
+```
+
 The regtest tests need bitcoind and electrs from bitkit-docker
 (`docker compose up -d bitcoind electrs`):
 
 ```bash
 cargo test --lib modules::onchain_wallet::tests::regtest -- --ignored --test-threads=1
 ```
+
+One of them, `regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address`, restarts
+bitcoind itself and fails without its setup: a node started with `persistmempool=0`, so
+that a restart empties the mempool, and the restart command in
+`ONCHAIN_WALLET_RESTART_BITCOIND` (`docker restart bitcoin`). Skip it otherwise
+(`--skip node_restart`), and start the node with its usual arguments again afterwards.
