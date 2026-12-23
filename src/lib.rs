@@ -3358,6 +3358,8 @@ mod tests {
     /// wrapper that dropped `wallet_id` or fell back to an unscoped getter
     /// would fail here even while the `ActivityDB` tests pass.
     #[test]
+    // `init_db` moves the Pubky Swaps store, which that module's tests also set.
+    #[serial_test::serial(pubky_swaps_store)]
     fn test_exported_scoped_getters_preserve_wallet_id() {
         let base_path =
             std::env::temp_dir().join(format!("bitkitcore_lib_test_{}", rand::random::<u64>()));
