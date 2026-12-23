@@ -101,6 +101,55 @@ fn the_wallets_calls_need_no_tokio_runtime() {
             .set_electrum_server("tcp://127.0.0.1:9".into()),
     )
     .unwrap();
+
+    // A fee quote and a send (which stop at the empty wallet), a fee estimate (which
+    // fails to connect) and the list of broadcasts.
+    let recipient = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080".to_string();
+    let rate = OnchainFeeRate { sat_per_kwu: 500 };
+    assert_eq!(
+        poll_without_a_runtime(wallet.clone().calculate_total_fee(
+            recipient.clone(),
+            10_000,
+            rate,
+            None
+        )),
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(
+        poll_without_a_runtime(wallet.clone().send_to_address(
+            recipient.clone(),
+            10_000,
+            rate,
+            None
+        )),
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(
+        poll_without_a_runtime(
+            wallet
+                .clone()
+                .prepare_send_all_to_address(recipient.clone(), rate)
+        )
+        .err(),
+        Some(OnchainWalletError::NoSpendableOutputs)
+    );
+    let estimate =
+        poll_without_a_runtime(wallet.clone().estimate_fee_rates(vec![1, 6])).unwrap_err();
+    assert!(
+        matches!(
+            estimate,
+            OnchainWalletError::Connection { .. } | OnchainWalletError::Timeout
+        ),
+        "{estimate:?}"
+    );
+    assert_eq!(
+        poll_without_a_runtime(wallet.clone().list_pending_broadcasts()),
+        Ok(Vec::new())
+    );
+    assert_eq!(
+        poll_without_a_runtime(wallet.clone().list_spendable_outputs()),
+        Ok(Vec::new())
+    );
     assert_eq!(
         poll_without_a_runtime(onchain_wallet_delete_store(path.clone())),
         Err(OnchainWalletError::StoreInUse)

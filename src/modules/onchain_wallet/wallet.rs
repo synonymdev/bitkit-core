@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -10,7 +10,7 @@ use bdk_wallet::{
     Wallet,
 };
 use bdk_wallet_aggregate::AggregateWallet;
-use bitcoin::{Address, Network, Transaction};
+use bitcoin::{Address, Network, Transaction, Txid};
 
 use super::descriptors::{account_descriptors, derive_account_xpub_string, Seed};
 use super::electrum::{
@@ -28,6 +28,19 @@ use super::types::{
 };
 use crate::ffi_guard::{catch_panic, lock_or_recover, run_blocking, run_on_runtime};
 use crate::onchain::Network as CoreNetwork;
+
+mod send;
+
+/// The pure fee functions, for the tests.
+#[cfg(test)]
+pub(super) mod send_for_test {
+    pub(in super::super) use super::send::{
+        cpfp_child_rate, rate_from_btc_per_kvb, VerifyForTest, MAX_FEE_RATE_SAT_PER_KWU,
+        MIN_FEE_RATE_SAT_PER_KWU,
+    };
+}
+
+pub use send::PreparedOnchainSend;
 
 type Aggregate = AggregateWallet<OnchainWalletAccount, AccountPersister>;
 type AccountWallet = PersistedWallet<AccountPersister>;
@@ -99,6 +112,8 @@ struct WalletState {
     /// wallet as it is now.
     changes: u64,
     store: Arc<Store>,
+    /// Prepared sends, the coins they hold, and the stored broadcasts.
+    sends: send::SendBook,
 }
 
 struct ServerState {
@@ -135,6 +150,9 @@ struct SyncPlan {
     cached_txs: Vec<Arc<Transaction>>,
     /// `WalletState::changes` when the requests were taken.
     changes: u64,
+    /// The transactions this wallet broadcast, with how often each was handed to a server
+    /// when the requests were taken.
+    tracked: HashMap<Txid, u32>,
 }
 
 /// The last finished sync, for calls that waited for it.
@@ -206,8 +224,10 @@ impl<I: Iterator<Item = (u32, bitcoin::ScriptBuf)>> Iterator for ScanScripts<I> 
 /// Locks: `state` guards the wallets and is only held for in-memory work and short store
 /// writes, never across a network call. A sync plans under it, talks to the server without
 /// it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+/// A send builds and signs under it, and broadcasts without it.
 /// Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
-/// `last_sync` is only taken by the sync that holds `sync_gate`.
+/// `last_sync` is only taken by the sync that holds `sync_gate`. A prepared send's own status
+/// lock comes before `state`.
 #[derive(uniffi::Object)]
 pub struct OnchainWallet {
     network: Network,
@@ -223,6 +243,10 @@ pub struct OnchainWallet {
     signals: Arc<SyncSignals>,
     /// Scripts per keychain, past the last revealed one, a full scan may ask the server about.
     full_scan_script_limit: AtomicU32,
+    /// Seconds a prepared send holds its coins.
+    prepared_ttl_secs: AtomicU64,
+    /// Seconds after a broadcast in which a sync does not drop the transaction.
+    eviction_grace_secs: AtomicU64,
 }
 
 fn map_load_error(error: LoadWithPersistError<OnchainWalletError>) -> OnchainWalletError {
@@ -555,6 +579,7 @@ impl OnchainWallet {
             primary_account,
             additional,
         );
+        let sends = send::SendBook::new(store.load_broadcasts()?);
         let mut state = WalletState {
             aggregate,
             primary: config.address_type,
@@ -564,6 +589,7 @@ impl OnchainWallet {
             next_instance: 0,
             changes: 0,
             store,
+            sends,
         };
         for (account, row, created) in rows {
             state.register(account, row, created);
@@ -592,6 +618,8 @@ impl OnchainWallet {
                 server_generation: AtomicU64::new(0),
             }),
             full_scan_script_limit: AtomicU32::new(MAX_FULL_SCAN_SCRIPTS),
+            prepared_ttl_secs: AtomicU64::new(send::DEFAULT_PREPARED_TTL_SECS),
+            eviction_grace_secs: AtomicU64::new(send::DEFAULT_EVICTION_GRACE_SECS),
         })
     }
 
@@ -1104,6 +1132,9 @@ impl OnchainWallet {
         let state = lock_or_recover(&self.state, "onchain wallet state").take();
         if let Some(mut state) = state {
             // Last chance for a change that an earlier failed write left staged.
+            if let Err(error) = Self::commit(&mut state, Vec::new()) {
+                log::warn!("onchain wallet: stopping with an unwritten change: {error}");
+            }
             if let Err(error) = state.aggregate.persist_all() {
                 log::warn!("onchain wallet: stopping with an unwritten change: {error}");
             }
@@ -1199,6 +1230,7 @@ impl OnchainWallet {
                 accounts: planned,
                 cached_txs: state.aggregate.cached_txs(),
                 changes: state.changes,
+                tracked: state.sends.tracked(),
             })
         })
     }
@@ -1253,6 +1285,7 @@ impl OnchainWallet {
             accounts: planned,
             cached_txs,
             changes: planned_changes,
+            tracked,
         } = self.plan_sync(&mode, &wanted)?;
         let stop_gap = match mode {
             SyncMode::Auto => DEFAULT_STOP_GAP,
@@ -1316,6 +1349,26 @@ impl OnchainWallet {
             }
         }
 
+        // A server's history without a transaction this wallet broadcast is not enough to
+        // drop it: the server is asked for the transaction itself, still with no lock held.
+        let mut known_to_server: HashMap<Txid, Option<bool>> = HashMap::new();
+        for (_, _, update, _) in &fetched {
+            for (txid, _) in &update.tx_update.evicted_ats {
+                if !tracked.contains_key(txid) || known_to_server.contains_key(txid) {
+                    continue;
+                }
+                wanted.check()?;
+                let known = source.transaction_known(*txid);
+                if let Err(error) = &known {
+                    log::debug!("onchain wallet: transaction lookup failed: {error}");
+                    if needs_reconnect(error) {
+                        self.drop_chain_source(server_generation);
+                    }
+                }
+                known_to_server.insert(*txid, known.ok());
+            }
+        }
+
         let result = {
             let mut guard = self.lock_state()?;
             let state = guard.as_mut().ok_or(OnchainWalletError::WalletStopped)?;
@@ -1327,12 +1380,19 @@ impl OnchainWallet {
             }
             let mut synced_accounts = Vec::new();
             let mut superseded = false;
-            for (account, instance, update, kind) in fetched {
+            let mut observed: HashSet<Txid> = HashSet::new();
+            for (account, instance, mut update, kind) in fetched {
                 // An account unloaded, or unloaded and loaded again, since the plan.
                 if state.meta.get(&account).map(|meta| meta.instance) != Some(instance) {
                     superseded = true;
                     continue;
                 }
+                update
+                    .tx_update
+                    .evicted_ats
+                    .retain(|(txid, _)| self.may_evict(state, *txid, &tracked, &known_to_server));
+                observed.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
+                observed.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
                 match Self::apply_account_update(state, account, update, kind) {
                     Ok(()) => synced_accounts.push(OnchainAccountSyncResult { account, kind }),
                     Err(error) => {
@@ -1341,6 +1401,12 @@ impl OnchainWallet {
                         failure.get_or_insert(error);
                     }
                 }
+            }
+            // The wallets are what they are now, whatever failed above; the stored
+            // broadcasts follow them. A failed write is repeated with the next one.
+            if let Err(error) = Self::settle_broadcasts(state, &observed) {
+                log::warn!("onchain wallet: settled broadcasts were not stored");
+                log::debug!("onchain wallet: settle failure: {error}");
             }
             if let Some(error) = failure {
                 return Err(error);

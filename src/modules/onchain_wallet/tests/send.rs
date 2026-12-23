@@ -1,0 +1,2931 @@
+//! Sending, fee bumps and fee estimates against the fake server.
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::Arc;
+use std::time::Duration;
+
+use bitcoin::hashes::Hash;
+use bitcoin::{Address, Network, OutPoint, ScriptBuf, Sequence, Transaction, Txid};
+
+use super::super::errors::OnchainWalletError;
+use super::super::store::STORE_FILE_NAME;
+use super::super::types::*;
+use super::super::wallet::OnchainWallet;
+use super::support::*;
+
+use OnchainAddressType::{Legacy, NativeSegwit, NestedSegwit, Taproot};
+use OnchainBroadcastRejection as Rejection;
+
+const WAIT: Duration = Duration::from_secs(20);
+
+fn rate(sat_per_vb: u64) -> OnchainFeeRate {
+    OnchainFeeRate {
+        sat_per_kwu: sat_per_vb * 250,
+    }
+}
+
+fn recipient_script() -> ScriptBuf {
+    ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0xab; 20]))
+}
+
+/// A regtest address no wallet in these tests owns.
+fn recipient() -> String {
+    Address::from_script(&recipient_script(), Network::Regtest)
+        .unwrap()
+        .to_string()
+}
+
+fn txid(result: &OnchainSendResult) -> Txid {
+    match result {
+        OnchainSendResult::Accepted { txid }
+        | OnchainSendResult::Rejected { txid, .. }
+        | OnchainSendResult::Unknown { txid } => txid.parse().unwrap(),
+    }
+}
+
+fn accepted(result: &OnchainSendResult) -> Txid {
+    assert!(
+        matches!(result, OnchainSendResult::Accepted { .. }),
+        "{result:?}"
+    );
+    txid(result)
+}
+
+/// Pays `sats` to a new address of the wallet in a confirmed transaction.
+async fn fund(wallet: &Arc<OnchainWallet>, chain: &FakeChain, sats: u64) -> OutPoint {
+    let address = wallet.clone().new_address().await.unwrap();
+    OutPoint::new(chain.receive_confirmed(&address, sats), 0)
+}
+
+/// A synced native segwit wallet with one confirmed coin per entry of `coins`.
+async fn funded(dir: &Path, chain: &Arc<FakeChain>, coins: &[u64]) -> Arc<OnchainWallet> {
+    let wallet = open(dir, chain);
+    for sats in coins {
+        fund(&wallet, chain, *sats).await;
+    }
+    wallet.clone().sync().await.unwrap();
+    wallet
+}
+
+async fn balance(wallet: &Arc<OnchainWallet>) -> OnchainWalletBalance {
+    wallet.clone().balance().await.unwrap()
+}
+
+async fn spendable(wallet: &Arc<OnchainWallet>) -> Vec<OnchainWalletUtxo> {
+    wallet.clone().list_spendable_outputs().await.unwrap()
+}
+
+async fn listed(wallet: &Arc<OnchainWallet>) -> Vec<String> {
+    wallet
+        .clone()
+        .list_transactions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.txid)
+        .collect()
+}
+
+async fn pending(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBroadcast> {
+    wallet.clone().list_pending_broadcasts().await.unwrap()
+}
+
+fn stored_rows(wallet: &OnchainWallet) -> String {
+    wallet.store_for_test().query_for_test(
+        "SELECT COALESCE(group_concat(state || ':' || kind || ':' || attempts, ','), '')
+         FROM (SELECT * FROM broadcasts ORDER BY rowid)",
+    )
+}
+
+fn outpoint(utxo: &OnchainWalletUtxo) -> OnchainOutPoint {
+    OnchainOutPoint {
+        txid: utxo.txid.clone(),
+        vout: utxo.vout,
+    }
+}
+
+/// The fee of `tx`, from the transactions the server and the wallet's broadcasts hold.
+fn fee_of(chain: &FakeChain, tx: &Transaction) -> u64 {
+    let broadcasts = chain.broadcasts.lock().unwrap().clone();
+    let input_total: u64 = tx
+        .input
+        .iter()
+        .map(|input| {
+            let parent = chain
+                .tx(input.previous_output.txid)
+                .map(|tx| tx.as_ref().clone())
+                .or_else(|| {
+                    broadcasts
+                        .iter()
+                        .find(|tx| tx.compute_txid() == input.previous_output.txid)
+                        .cloned()
+                })
+                .expect("the spent transaction is known");
+            parent.output[input.previous_output.vout as usize]
+                .value
+                .to_sat()
+        })
+        .sum();
+    let output_total: u64 = tx.output.iter().map(|output| output.value.to_sat()).sum();
+    input_total - output_total
+}
+
+/// What `tx` pays per 1000 weight units.
+fn rate_paid(chain: &FakeChain, tx: &Transaction) -> u64 {
+    fee_of(chain, tx) * 1000 / tx.weight().to_wu()
+}
+
+fn inputs(tx: &Transaction) -> HashSet<OutPoint> {
+    tx.input.iter().map(|input| input.previous_output).collect()
+}
+
+fn pause_next_broadcast(chain: &FakeChain) -> (Receiver<()>, SyncSender<()>) {
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *chain.broadcast_pause.lock().unwrap() = Some((started_tx, release_rx));
+    (started_rx, release_tx)
+}
+
+async fn wait_for(started: Receiver<()>) {
+    tokio::task::spawn_blocking(move || started.recv_timeout(WAIT).unwrap())
+        .await
+        .unwrap();
+}
+
+/// Copies the store as it is on disk now and opens a wallet on the copy: what a process
+/// that died at this point would find at its next start.
+fn open_copy_of(dir: &Path, chain: &Arc<FakeChain>) -> (tempfile::TempDir, Arc<OnchainWallet>) {
+    let copy = tempfile::tempdir().unwrap();
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), copy.path().join(entry.file_name())).unwrap();
+    }
+    assert!(copy.path().join(STORE_FILE_NAME).exists());
+    let wallet = open(copy.path(), chain);
+    (copy, wallet)
+}
+
+// ── Outcomes ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_accepted_send_pays_the_recipient_and_keeps_the_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    let quoted = wallet
+        .clone()
+        .calculate_total_fee(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = accepted(&result);
+
+    let tx = chain.last_broadcast();
+    assert_eq!(tx.compute_txid(), sent);
+    assert_eq!(chain.broadcast_count(), 1);
+    assert!(chain.has_tx(sent));
+    let fee = fee_of(&chain, &tx);
+    assert_eq!(fee, quoted);
+    assert!(tx
+        .input
+        .iter()
+        .all(|input| input.sequence == Sequence::ENABLE_RBF_NO_LOCKTIME));
+    assert!(tx
+        .input
+        .iter()
+        .all(|input| !input.witness.is_empty() || !input.script_sig.is_empty()));
+    assert_eq!(tx.output.len(), 2);
+    let payment = tx
+        .output
+        .iter()
+        .find(|output| output.script_pubkey == recipient_script())
+        .unwrap();
+    assert_eq!(payment.value.to_sat(), 40_000);
+    let paid = rate_paid(&chain, &tx);
+    assert!((500..=520).contains(&paid), "{paid}");
+
+    // The change is the wallet's own, so it is spendable before it confirms.
+    let balance = balance(&wallet).await;
+    assert_eq!(balance.total_sats, 100_000 - 40_000 - fee);
+    assert_eq!(balance.spendable_sats, balance.total_sats);
+    assert_eq!(balance.trusted_pending_sats, balance.total_sats);
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(listed(&wallet).await.len(), 2);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    let rows = pending(&wallet).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].txid, sent.to_string());
+    assert_eq!(rows[0].state, OnchainBroadcastState::Accepted);
+    assert_eq!(rows[0].kind, OnchainBroadcastKind::Send);
+    assert_eq!((rows[0].fee_sats, rows[0].attempts), (fee, 1));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    // Everything is in the store: a new wallet on it knows the send without a sync.
+    wallet.clone().stop().await.unwrap();
+    let reopened = open(dir.path(), &chain);
+    assert_eq!(self::balance(&reopened).await, balance);
+    assert!(listed(&reopened).await.contains(&sent.to_string()));
+    assert_eq!(pending(&reopened).await, rows);
+
+    // Confirmed, the row has done its work.
+    chain.confirm(sent);
+    reopened.clone().sync().await.unwrap();
+    assert!(pending(&reopened).await.is_empty());
+    assert_eq!(stored_rows(&reopened), "");
+    assert_eq!(self::balance(&reopened).await.confirmed_sats, 60_000 - fee);
+}
+
+#[tokio::test]
+async fn a_rejected_send_leaves_nothing_behind() {
+    for reason in [
+        Rejection::FeeTooLow,
+        Rejection::Conflict,
+        Rejection::MissingInputs,
+        Rejection::TooLongMempoolChain,
+        Rejection::Policy,
+        Rejection::Invalid,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000, 50_000]).await;
+        let before = balance(&wallet).await;
+        let coins_before = spendable(&wallet).await;
+
+        chain.plan_broadcasts(&[FakeBroadcast::Reject(reason)]);
+        let result = wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap();
+        let refused = chain.last_broadcast();
+        assert_eq!(
+            result,
+            OnchainSendResult::Rejected {
+                txid: refused.compute_txid().to_string(),
+                reason,
+            }
+        );
+
+        assert_eq!(balance(&wallet).await, before);
+        assert_eq!(spendable(&wallet).await, coins_before);
+        assert_eq!(listed(&wallet).await.len(), 2);
+        assert!(pending(&wallet).await.is_empty());
+        assert_eq!(stored_rows(&wallet), "");
+        assert_eq!(wallet.held_for_test(), (0, 0));
+
+        // The same coins pay the next send.
+        let result = wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(3), None)
+            .await
+            .unwrap();
+        let sent = accepted(&result);
+        assert_ne!(sent, refused.compute_txid());
+        assert_eq!(pending(&wallet).await.len(), 1);
+
+        // And a restart agrees: the refused transaction is not back.
+        wallet.clone().stop().await.unwrap();
+        let reopened = open(dir.path(), &chain);
+        let known = listed(&reopened).await;
+        assert!(known.contains(&sent.to_string()));
+        assert!(!known.contains(&refused.compute_txid().to_string()));
+    }
+}
+
+#[tokio::test]
+async fn a_transaction_the_server_refused_can_be_sent_when_it_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let before = balance(&wallet).await;
+
+    // One coin into one output: the second build is the first transaction again.
+    chain.plan_broadcasts(&[
+        FakeBroadcast::Reject(Rejection::FeeTooLow),
+        FakeBroadcast::Lose,
+    ]);
+    let send = || wallet.clone().send_all_to_address(recipient(), rate(2));
+    let first = send().await.unwrap();
+    assert!(matches!(first, OnchainSendResult::Rejected { .. }));
+    assert_eq!(balance(&wallet).await, before);
+
+    let second = send().await.unwrap();
+    assert!(matches!(second, OnchainSendResult::Unknown { .. }));
+    assert_eq!(txid(&second), txid(&first));
+    assert_eq!(balance(&wallet).await.total_sats, 0);
+    assert_eq!(stored_rows(&wallet), "unknown:send_all:1");
+
+    // Lost, dropped by a sync, and built a third time.
+    wallet.set_eviction_grace_for_test(0);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await, before);
+    assert_eq!(stored_rows(&wallet), "");
+    let third = send().await.unwrap();
+    assert_eq!(accepted(&third), txid(&first));
+    assert_eq!(listed(&wallet).await.len(), 2);
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    // It is still there after a sync and a restart.
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().stop().await.unwrap();
+    let reopened = open(dir.path(), &chain);
+    assert!(listed(&reopened).await.contains(&txid(&first).to_string()));
+    assert_eq!(balance(&reopened).await.total_sats, 0);
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_keeps_the_transaction_and_its_coins() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = chain.last_broadcast();
+    assert_eq!(
+        result,
+        OnchainSendResult::Unknown {
+            txid: sent.compute_txid().to_string()
+        }
+    );
+    assert!(!chain.has_tx(sent.compute_txid()));
+
+    // Listed, and the coin it spends is not offered again.
+    let fee = fee_of(&chain, &sent);
+    assert_eq!(listed(&wallet).await.len(), 2);
+    assert_eq!(balance(&wallet).await.total_sats, 60_000 - fee);
+    let coins = spendable(&wallet).await;
+    assert_eq!(coins.len(), 1);
+    assert_eq!(coins[0].txid, sent.compute_txid().to_string());
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    let rows = pending(&wallet).await;
+    assert_eq!(rows[0].state, OnchainBroadcastState::Unknown);
+
+    // A restart finds it as it was.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(pending(&wallet).await, rows);
+    assert_eq!(balance(&wallet).await.total_sats, 60_000 - fee);
+
+    // The retry hands over the very same transaction.
+    let again = wallet
+        .clone()
+        .rebroadcast_transaction(sent.compute_txid().to_string())
+        .await
+        .unwrap();
+    assert_eq!(accepted(&again), sent.compute_txid());
+    assert_eq!(chain.broadcast_count(), 2);
+    assert_eq!(chain.last_broadcast(), sent);
+    assert_eq!(stored_rows(&wallet), "accepted:send:2");
+    assert_eq!(balance(&wallet).await.total_sats, 60_000 - fee);
+}
+
+#[tokio::test]
+async fn a_sync_settles_an_unknown_send_that_arrived() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::AcceptAndLoseReply]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    assert!(matches!(result, OnchainSendResult::Unknown { .. }));
+    let sent = txid(&result);
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    let transactions = wallet.clone().list_transactions().await.unwrap();
+    let confirmed = transactions
+        .iter()
+        .find(|tx| tx.txid == sent.to_string())
+        .unwrap();
+    assert!(confirmed.is_confirmed);
+}
+
+#[tokio::test]
+async fn a_sync_settles_an_unknown_send_that_confirmed_before_it_was_seen() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::AcceptAndLoseReply]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = txid(&result);
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(
+        balance(&wallet).await.confirmed_sats,
+        60_000 - fee_of(&chain, &chain.last_broadcast())
+    );
+}
+
+#[tokio::test]
+async fn a_sync_settles_an_unknown_send_that_never_arrived() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let before = balance(&wallet).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = txid(&result);
+
+    // Right after the broadcast the server's history is not believed yet.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(*chain.lookups.lock().unwrap(), vec![sent]);
+
+    // Later it is, once the server also says it does not have the transaction.
+    wallet.set_eviction_grace_for_test(0);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert!(!listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(balance(&wallet).await, before);
+    assert_eq!(spendable(&wallet).await.len(), 1);
+
+    // The coin pays again, and a restart does not bring the lost transaction back.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(balance(&wallet).await, before);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(4), None)
+        .await
+        .unwrap();
+    accepted(&result);
+}
+
+#[tokio::test]
+async fn a_sync_keeps_a_send_the_server_still_has_or_cannot_tell_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = txid(&result);
+
+    // The history lacks it, but the server has the transaction: its index is behind.
+    chain.lookup_says_known.store(true, Ordering::SeqCst);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+
+    // The server does not answer the question.
+    chain.lookup_says_known.store(false, Ordering::SeqCst);
+    *chain.lookup_failure.lock().unwrap() = Some(OnchainWalletError::Timeout);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+
+    *chain.lookup_failure.lock().unwrap() = None;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+}
+
+#[tokio::test]
+async fn a_sync_drops_an_accepted_send_only_when_the_server_lost_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let before = balance(&wallet).await;
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = accepted(&result);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    // The mempool dropped it, as a full one does with a low fee.
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    wallet.set_eviction_grace_for_test(0);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(balance(&wallet).await, before);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_during_a_broadcast_does_not_drop_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+
+    let (started, release) = pause_next_broadcast(&chain);
+    let send = tokio::spawn(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None),
+    );
+    wait_for(started).await;
+
+    // The transaction is stored and the server does not have it yet. Reads do not wait for
+    // the broadcast, and a sync leaves the transaction alone.
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    let sent = chain.last_broadcast().compute_txid();
+    tokio::time::timeout(WAIT, wallet.clone().sync())
+        .await
+        .expect("the sync waited for the broadcast")
+        .unwrap();
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(spendable(&wallet).await.len(), 1);
+
+    release.send(()).unwrap();
+    assert_eq!(accepted(&send.await.unwrap().unwrap()), sent);
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+}
+
+#[tokio::test]
+async fn a_rebroadcast_refusal_changes_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    chain.plan_broadcasts(&[
+        FakeBroadcast::Lose,
+        FakeBroadcast::Reject(Rejection::MissingInputs),
+        FakeBroadcast::Lose,
+    ]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    let sent = txid(&result);
+    let after_send = balance(&wallet).await;
+
+    let refused = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused,
+        OnchainSendResult::Rejected {
+            txid: sent.to_string(),
+            reason: Rejection::MissingInputs
+        }
+    );
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+    assert_eq!(balance(&wallet).await, after_send);
+
+    let lost = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert!(matches!(lost, OnchainSendResult::Unknown { .. }));
+    assert_eq!(stored_rows(&wallet), "unknown:send:3");
+}
+
+#[tokio::test]
+async fn rebroadcast_checks_what_it_is_asked_to_send() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let funding = spendable(&wallet).await[0].txid.clone();
+
+    let unknown = Txid::from_byte_array([7; 32]).to_string();
+    for (txid, error) in [
+        ("nonsense".to_string(), None),
+        (unknown, Some(OnchainWalletError::TransactionNotFound)),
+        (
+            funding,
+            Some(OnchainWalletError::TransactionAlreadyConfirmed),
+        ),
+    ] {
+        let result = wallet.clone().rebroadcast_transaction(txid).await;
+        match error {
+            Some(error) => assert_eq!(result, Err(error)),
+            None => assert!(matches!(
+                result,
+                Err(OnchainWalletError::InvalidInput { .. })
+            )),
+        }
+    }
+    assert_eq!(chain.broadcast_count(), 0);
+
+    // A pending payment to the wallet can be handed to the server again too.
+    let address = wallet.clone().new_address().await.unwrap();
+    let incoming = chain.receive(&address, 5_000);
+    wallet.clone().sync().await.unwrap();
+    let result = wallet
+        .clone()
+        .rebroadcast_transaction(incoming.to_string())
+        .await
+        .unwrap();
+    assert_eq!(accepted(&result), incoming);
+    assert_eq!(stored_rows(&wallet), "");
+}
+
+// ── Crash points ────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_failed_store_write_stops_the_send_before_the_network() {
+    for fail_at_commit in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000]).await;
+        let before = balance(&wallet).await;
+        let store = wallet.store_for_test();
+
+        if fail_at_commit {
+            store.fail_commits(true);
+        } else {
+            store.fail_writes(true);
+        }
+        let result = wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await;
+        assert!(
+            matches!(result, Err(OnchainWalletError::Persistence { .. })),
+            "{result:?}"
+        );
+        assert_eq!(chain.broadcast_count(), 0);
+        assert_eq!(balance(&wallet).await, before);
+        assert_eq!(listed(&wallet).await.len(), 1);
+        assert!(pending(&wallet).await.is_empty());
+        assert_eq!(wallet.held_for_test(), (0, 0));
+        assert_eq!(stored_rows(&wallet), "");
+
+        // The store works again: the coin pays, and nothing of the failed send is kept.
+        store.fail_commits(false);
+        store.fail_writes(false);
+        let result = wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap();
+        let sent = accepted(&result);
+        assert_eq!(stored_rows(&wallet), "accepted:send:1");
+        drop(store);
+        wallet.clone().stop().await.unwrap();
+        let reopened = open(dir.path(), &chain);
+        assert_eq!(listed(&reopened).await.len(), 2);
+        assert!(listed(&reopened).await.contains(&sent.to_string()));
+        assert_eq!(pending(&reopened).await.len(), 1);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_during_the_broadcast_finds_the_transaction_at_the_next_start() {
+    // Whether the transaction reached the server before the process died.
+    for arrived in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000]).await;
+        let before = balance(&wallet).await;
+
+        let (started, release) = pause_next_broadcast(&chain);
+        let send = tokio::spawn(
+            wallet
+                .clone()
+                .send_to_address(recipient(), 40_000, rate(2), None),
+        );
+        wait_for(started).await;
+        let sent = chain.last_broadcast();
+
+        // The process dies here: the server may or may not have the transaction.
+        let (_copy, crashed) = open_copy_of(dir.path(), &chain);
+        release.send(()).unwrap();
+        send.await.unwrap().unwrap();
+        if !arrived {
+            chain.drop_tx(sent.compute_txid());
+        }
+
+        assert_eq!(stored_rows(&crashed), "unknown:send:1");
+        assert!(listed(&crashed)
+            .await
+            .contains(&sent.compute_txid().to_string()));
+        assert_eq!(
+            balance(&crashed).await.total_sats,
+            60_000 - fee_of(&chain, &sent)
+        );
+        assert_eq!(
+            pending(&crashed).await[0].state,
+            OnchainBroadcastState::Unknown
+        );
+
+        crashed.set_eviction_grace_for_test(0);
+        crashed.clone().sync().await.unwrap();
+        if arrived {
+            assert_eq!(stored_rows(&crashed), "accepted:send:1");
+            assert!(listed(&crashed)
+                .await
+                .contains(&sent.compute_txid().to_string()));
+        } else {
+            assert_eq!(stored_rows(&crashed), "");
+            assert_eq!(balance(&crashed).await, before);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crash_before_the_outcome_is_stored_is_settled_by_a_sync() {
+    for reply in [
+        FakeBroadcast::Accept,
+        FakeBroadcast::Reject(Rejection::FeeTooLow),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000]).await;
+        let before = balance(&wallet).await;
+        let store = wallet.store_for_test();
+
+        chain.plan_broadcasts(&[reply]);
+        let (started, release) = pause_next_broadcast(&chain);
+        let send = tokio::spawn(
+            wallet
+                .clone()
+                .send_to_address(recipient(), 40_000, rate(2), None),
+        );
+        wait_for(started).await;
+        // The server answers, and the store cannot take the answer.
+        store.fail_writes(true);
+        release.send(()).unwrap();
+        let result = send.await.unwrap().unwrap();
+        let sent = txid(&result);
+
+        // The caller still gets what the server said, and the wallet acts on it.
+        match reply {
+            FakeBroadcast::Accept => {
+                accepted(&result);
+                assert_eq!(
+                    pending(&wallet).await[0].state,
+                    OnchainBroadcastState::Accepted
+                );
+            }
+            _ => {
+                assert!(matches!(result, OnchainSendResult::Rejected { .. }));
+                assert_eq!(balance(&wallet).await, before);
+                assert!(pending(&wallet).await.is_empty());
+            }
+        }
+        // The store still says "unknown", which is what a restart would read.
+        assert_eq!(stored_rows(&wallet), "unknown:send:1");
+        let (_copy, crashed) = open_copy_of(dir.path(), &chain);
+        assert_eq!(stored_rows(&crashed), "unknown:send:1");
+        assert!(listed(&crashed).await.contains(&sent.to_string()));
+
+        crashed.set_eviction_grace_for_test(0);
+        crashed.clone().sync().await.unwrap();
+        match reply {
+            FakeBroadcast::Accept => assert_eq!(stored_rows(&crashed), "accepted:send:1"),
+            _ => {
+                assert_eq!(stored_rows(&crashed), "");
+                assert_eq!(balance(&crashed).await, before);
+            }
+        }
+
+        // Without a crash the next write brings the store in line.
+        store.fail_writes(false);
+        wallet.clone().sync().await.unwrap();
+        match reply {
+            FakeBroadcast::Accept => assert_eq!(stored_rows(&wallet), "accepted:send:1"),
+            _ => assert_eq!(stored_rows(&wallet), ""),
+        }
+        drop(store);
+        wallet.clone().stop().await.unwrap();
+        let reopened = open(dir.path(), &chain);
+        assert_eq!(
+            listed(&reopened).await.contains(&sent.to_string()),
+            reply == FakeBroadcast::Accept
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_panic_while_sending_leaves_the_outcome_unknown_and_the_wallet_usable() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    chain.plan_broadcasts(&[FakeBroadcast::Panic]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    assert!(matches!(result, OnchainSendResult::Unknown { .. }));
+    assert_eq!(stored_rows(&wallet), "unknown:send:1");
+    let again = wallet
+        .clone()
+        .rebroadcast_transaction(txid(&result).to_string())
+        .await
+        .unwrap();
+    accepted(&again);
+}
+
+#[tokio::test]
+async fn a_send_to_a_stopped_wallet_fails_and_a_stop_during_a_broadcast_keeps_the_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    wallet.clone().stop().await.unwrap();
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await,
+        Err(OnchainWalletError::WalletStopped)
+    );
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::WalletStopped)
+    );
+    assert_eq!(
+        wallet.clone().estimate_fee_rates(vec![1]).await,
+        Err(OnchainWalletError::WalletStopped)
+    );
+    assert_eq!(chain.broadcast_count(), 0);
+    drop(prepared);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_during_a_broadcast_keeps_the_stored_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let (started, release) = pause_next_broadcast(&chain);
+    let send = tokio::spawn(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None),
+    );
+    wait_for(started).await;
+    wallet.clone().stop().await.unwrap();
+    release.send(()).unwrap();
+    let sent = accepted(&send.await.unwrap().unwrap());
+
+    let reopened = open(dir.path(), &chain);
+    assert_eq!(stored_rows(&reopened), "unknown:send:1");
+    reopened.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&reopened), "accepted:send:1");
+    assert!(listed(&reopened).await.contains(&sent.to_string()));
+}
+
+// ── The connection ──────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn an_unreachable_server_fails_the_send_with_nothing_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let before = balance(&wallet).await;
+    let unreachable = OnchainWalletError::Connection {
+        reason: "unreachable".into(),
+    };
+
+    // The kept connection is dead, and so is a new one.
+    chain
+        .ping_failures
+        .lock()
+        .unwrap()
+        .extend([Some(unreachable.clone()), Some(OnchainWalletError::Timeout)]);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await;
+    assert_eq!(result, Err(OnchainWalletError::Timeout));
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(balance(&wallet).await, before);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(listed(&wallet).await.len(), 1);
+
+    // No connection can be opened at all.
+    *chain.connect_failure.lock().unwrap() = Some(unreachable.clone());
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await;
+    assert_eq!(result, Err(unreachable.clone()));
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    *chain.connect_failure.lock().unwrap() = None;
+
+    // A dead kept connection alone is replaced, and the send goes out.
+    wallet.clone().sync().await.unwrap();
+    let connects = chain.connects.load(Ordering::SeqCst);
+    chain
+        .ping_failures
+        .lock()
+        .unwrap()
+        .push_back(Some(unreachable));
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    accepted(&result);
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects + 1);
+}
+
+// ── Validation ──────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn sends_are_checked_before_anything_is_built() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let send = |address: &str, amount: u64, fee_rate: OnchainFeeRate| {
+        wallet
+            .clone()
+            .send_to_address(address.to_string(), amount, fee_rate, None)
+    };
+    let mainnet = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+    assert_eq!(
+        send("not an address", 40_000, rate(2)).await,
+        Err(OnchainWalletError::InvalidAddress)
+    );
+    assert_eq!(
+        send(mainnet, 40_000, rate(2)).await,
+        Err(OnchainWalletError::AddressNetworkMismatch)
+    );
+    assert_eq!(
+        send(&recipient(), 0, rate(2)).await,
+        Err(OnchainWalletError::ZeroAmount)
+    );
+    assert_eq!(
+        send(&recipient(), 293, rate(2)).await,
+        Err(OnchainWalletError::AmountBelowDust { min_sats: 294 })
+    );
+    assert_eq!(
+        send(&recipient(), 40_000, OnchainFeeRate { sat_per_kwu: 249 }).await,
+        Err(OnchainWalletError::FeeRateTooLow {
+            min_sat_per_kwu: 250
+        })
+    );
+    assert_eq!(
+        send(
+            &recipient(),
+            40_000,
+            OnchainFeeRate {
+                sat_per_kwu: 1_250_001
+            }
+        )
+        .await,
+        Err(OnchainWalletError::FeeRateTooHigh {
+            max_sat_per_kwu: 1_250_000
+        })
+    );
+    // More than the wallet has, and all it has with nothing left for the fee.
+    for amount in [100_001, 100_000, 99_950, u64::MAX] {
+        assert_eq!(
+            send(&recipient(), amount, rate(2)).await,
+            Err(OnchainWalletError::InsufficientFunds),
+            "{amount}"
+        );
+    }
+    // The same checks guard the other entry points.
+    assert_eq!(
+        wallet
+            .clone()
+            .send_all_to_address(mainnet.into(), rate(2))
+            .await,
+        Err(OnchainWalletError::AddressNetworkMismatch)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 0, rate(2), None)
+            .await,
+        Err(OnchainWalletError::ZeroAmount)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_send_all_fee(recipient(), OnchainFeeRate { sat_per_kwu: 0 })
+            .await,
+        Err(OnchainWalletError::FeeRateTooLow {
+            min_sat_per_kwu: 250
+        })
+    );
+    assert!(wallet
+        .clone()
+        .prepare_send_to_address("x".into(), 1_000, rate(2), None)
+        .await
+        .is_err());
+
+    // Nothing was built, held, stored or sent.
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(balance(&wallet).await.spendable_sats, 100_000);
+}
+
+#[tokio::test]
+async fn chosen_outputs_are_spent_exactly_and_checked() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 60_000, 30_000]).await;
+    let coins = spendable(&wallet).await;
+    let small = coins.iter().find(|coin| coin.value_sats == 30_000).unwrap();
+    let middle = coins.iter().find(|coin| coin.value_sats == 60_000).unwrap();
+
+    let send = |utxos: Vec<OnchainOutPoint>, amount: u64| {
+        wallet
+            .clone()
+            .send_to_address(recipient(), amount, rate(2), Some(utxos))
+    };
+    assert!(matches!(
+        send(Vec::new(), 10_000).await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        send(vec![outpoint(small), outpoint(small)], 10_000).await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert!(matches!(
+        send(
+            vec![OnchainOutPoint {
+                txid: "zz".into(),
+                vout: 0
+            }],
+            10_000
+        )
+        .await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    let unknown = OnchainOutPoint {
+        txid: Txid::from_byte_array([9; 32]).to_string(),
+        vout: 0,
+    };
+    assert_eq!(
+        send(vec![unknown], 10_000).await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    let wrong_vout = OnchainOutPoint {
+        txid: small.txid.clone(),
+        vout: 5,
+    };
+    assert_eq!(
+        send(vec![wrong_vout], 10_000).await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    // The chosen coins must cover the amount; the others are not touched.
+    assert_eq!(
+        send(vec![outpoint(small)], 40_000).await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    // Both chosen coins are spent, though one would do.
+    let result = send(vec![outpoint(small), outpoint(middle)], 10_000)
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    let expected: HashSet<OutPoint> = [small, middle]
+        .iter()
+        .map(|coin| OutPoint::new(coin.txid.parse().unwrap(), coin.vout))
+        .collect();
+    assert_eq!(inputs(&tx), expected);
+    let change = tx
+        .output
+        .iter()
+        .find(|output| output.script_pubkey != recipient_script())
+        .unwrap();
+    assert_eq!(change.value.to_sat(), 90_000 - 10_000 - fee_of(&chain, &tx));
+
+    // A spent coin cannot be chosen again.
+    assert_eq!(
+        send(vec![outpoint(small)], 10_000).await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+}
+
+#[tokio::test]
+async fn unconfirmed_coins_of_others_are_spent_only_when_the_wallet_counts_them() {
+    for include in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let mut config = config(NativeSegwit);
+        config.include_untrusted_pending_in_spendable = include;
+        let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+        let address = wallet.clone().new_address().await.unwrap();
+        let incoming = chain.receive(&address, 50_000);
+        wallet.clone().sync().await.unwrap();
+
+        let balance = balance(&wallet).await;
+        assert_eq!(balance.untrusted_pending_sats, 50_000);
+        assert_eq!(balance.spendable_sats, if include { 50_000 } else { 0 });
+        assert_eq!(spendable(&wallet).await.len(), usize::from(include));
+
+        let chosen = Some(vec![OnchainOutPoint {
+            txid: incoming.to_string(),
+            vout: 0,
+        }]);
+        let auto = wallet
+            .clone()
+            .send_to_address(recipient(), 20_000, rate(2), None)
+            .await;
+        if include {
+            accepted(&auto.unwrap());
+        } else {
+            assert_eq!(auto, Err(OnchainWalletError::InsufficientFunds));
+            assert_eq!(
+                wallet
+                    .clone()
+                    .send_to_address(recipient(), 20_000, rate(2), chosen)
+                    .await,
+                Err(OnchainWalletError::UtxoNotSpendable)
+            );
+            assert_eq!(
+                wallet
+                    .clone()
+                    .send_all_to_address(recipient(), rate(2))
+                    .await,
+                Err(OnchainWalletError::NoSpendableOutputs)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_immature_coinbase_output_is_not_spent() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    let script = address
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+    let coinbase = Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint::null(),
+            ..Default::default()
+        }],
+        output: vec![bitcoin::TxOut {
+            value: bitcoin::Amount::from_sat(5_000_000),
+            script_pubkey: script,
+        }],
+    };
+    let mined = chain.add_tx(coinbase);
+    chain.confirm(mined);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.immature_sats, 5_000_000);
+    assert_eq!(balance(&wallet).await.spendable_sats, 0);
+    assert!(spendable(&wallet).await.is_empty());
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 20_000, rate(2), None)
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(
+                recipient(),
+                20_000,
+                rate(2),
+                Some(vec![OnchainOutPoint {
+                    txid: mined.to_string(),
+                    vout: 0
+                }])
+            )
+            .await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+
+    // 100 blocks deep it is money.
+    for _ in 0..99 {
+        chain.mine();
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.spendable_sats, 5_000_000);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 20_000, rate(2), None)
+        .await
+        .unwrap();
+    accepted(&result);
+}
+
+// ── Send all ────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn send_all_spends_every_account_into_one_output() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut config = config(NativeSegwit);
+    config.address_types_to_monitor = vec![Legacy, NestedSegwit, Taproot];
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+    let mut total = 0;
+    for (address_type, sats) in [
+        (NativeSegwit, 40_000),
+        (Legacy, 30_000),
+        (NestedSegwit, 20_000),
+        (Taproot, 10_000),
+    ] {
+        let address = wallet
+            .clone()
+            .new_address_for_type(address_type)
+            .await
+            .unwrap();
+        chain.receive_confirmed(&address, sats);
+        total += sats;
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.spendable_sats, total);
+
+    let quoted = wallet
+        .clone()
+        .calculate_send_all_fee(recipient(), rate(3))
+        .await
+        .unwrap();
+    // An amount the balance covers only without its fee is a send of everything.
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), total, rate(3), None)
+            .await,
+        Ok(quoted)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), total + 1, rate(3), None)
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    let result = wallet
+        .clone()
+        .send_all_to_address(recipient(), rate(3))
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(tx.input.len(), 4);
+    assert_eq!(tx.output.len(), 1);
+    assert_eq!(tx.output[0].script_pubkey, recipient_script());
+    let fee = fee_of(&chain, &tx);
+    assert_eq!(fee, quoted);
+    assert_eq!(tx.output[0].value.to_sat(), total - fee);
+    // Every input type is signed: a legacy one in its script, the others in a witness.
+    assert!(tx
+        .input
+        .iter()
+        .all(|input| !input.witness.is_empty() || !input.script_sig.is_empty()));
+    assert_eq!(
+        tx.input
+            .iter()
+            .filter(|input| input.witness.is_empty())
+            .count(),
+        1
+    );
+    let paid = rate_paid(&chain, &tx);
+    assert!((750..=790).contains(&paid), "{paid}");
+
+    assert_eq!(balance(&wallet).await, OnchainWalletBalance::default());
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
+}
+
+#[tokio::test]
+async fn send_all_needs_coins_worth_more_than_the_fee() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(2))
+            .await,
+        Err(OnchainWalletError::NoSpendableOutputs)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_send_all_fee(recipient(), rate(2))
+            .await,
+        Err(OnchainWalletError::NoSpendableOutputs)
+    );
+
+    fund(&wallet, &chain, 600).await;
+    wallet.clone().sync().await.unwrap();
+    // At 10 sat/vB the fee leaves less than an output may carry.
+    assert_eq!(
+        wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(10))
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 0);
+    let result = wallet
+        .clone()
+        .send_all_to_address(recipient(), rate(1))
+        .await
+        .unwrap();
+    accepted(&result);
+}
+
+// ── Coin selection ──────────────────────────────────────────────────────
+
+/// The wallet of synonymdev/bitkit-android#843: 18 small coins, 88,900 sats.
+const FRAGMENTED: [u64; 18] = [
+    2_000, 3_500, 4_200, 5_000, 6_100, 7_800, 2_500, 3_000, 8_900, 4_500, 2_100, 5_500, 3_200,
+    6_700, 9_100, 4_800, 2_700, 7_300,
+];
+
+#[tokio::test]
+async fn a_fragmented_wallet_pays_at_every_fee_rate_its_coins_can_carry() {
+    for sat_per_vb in [1, 2, 5, 10, 20] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &FRAGMENTED).await;
+
+        for algorithm in [
+            OnchainCoinSelectionAlgorithm::BranchAndBound,
+            OnchainCoinSelectionAlgorithm::LargestFirst,
+            OnchainCoinSelectionAlgorithm::OldestFirst,
+            OnchainCoinSelectionAlgorithm::SingleRandomDraw,
+        ] {
+            let selected = wallet
+                .clone()
+                .select_utxos_with_algorithm(35_000, rate(sat_per_vb), algorithm, None)
+                .await
+                .unwrap_or_else(|error| panic!("{algorithm:?} at {sat_per_vb}: {error:?}"));
+            let total: u64 = selected.iter().map(|coin| coin.value_sats).sum();
+            assert!(total > 35_000, "{algorithm:?}");
+            // What was selected pays the send it was selected for.
+            let fee = wallet
+                .clone()
+                .calculate_total_fee(
+                    recipient(),
+                    35_000,
+                    rate(sat_per_vb),
+                    Some(selected.iter().map(outpoint).collect()),
+                )
+                .await
+                .unwrap_or_else(|error| panic!("{algorithm:?} at {sat_per_vb}: {error:?}"));
+            assert!(total >= 35_000 + fee);
+        }
+        assert_eq!(wallet.held_for_test(), (0, 0));
+
+        let result = wallet
+            .clone()
+            .send_to_address(recipient(), 35_000, rate(sat_per_vb), None)
+            .await
+            .unwrap_or_else(|error| panic!("send at {sat_per_vb} sat/vB: {error:?}"));
+        accepted(&result);
+        let tx = chain.last_broadcast();
+        let paid = rate_paid(&chain, &tx);
+        assert!(paid >= sat_per_vb * 250, "{paid} at {sat_per_vb}");
+    }
+}
+
+#[tokio::test]
+async fn selection_is_limited_to_the_outputs_it_is_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 40_000, 30_000, 20_000]).await;
+    let coins = spendable(&wallet).await;
+    let small: Vec<OnchainOutPoint> = coins
+        .iter()
+        .filter(|coin| coin.value_sats <= 30_000)
+        .map(outpoint)
+        .collect();
+
+    let select = |target: u64, among: Option<Vec<OnchainOutPoint>>| {
+        wallet.clone().select_utxos_with_algorithm(
+            target,
+            rate(2),
+            OnchainCoinSelectionAlgorithm::LargestFirst,
+            among,
+        )
+    };
+    let selected = select(45_000, Some(small.clone())).await.unwrap();
+    assert_eq!(selected.len(), 2);
+    assert!(selected.iter().all(|coin| coin.value_sats <= 30_000));
+    assert_eq!(
+        select(60_000, Some(small)).await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(select(45_000, None).await.unwrap().len(), 1);
+    assert_eq!(select(0, None).await, Err(OnchainWalletError::ZeroAmount));
+    assert_eq!(
+        select(1_000_000, None).await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    let unknown = OnchainOutPoint {
+        txid: Txid::from_byte_array([3; 32]).to_string(),
+        vout: 0,
+    };
+    assert_eq!(
+        select(10_000, Some(vec![unknown])).await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+// ── Concurrency and prepared sends ──────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn sends_at_once_never_spend_a_coin_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let coins = [30_000u64; 6];
+    let wallet = funded(dir.path(), &chain, &coins).await;
+
+    let mut sends = Vec::new();
+    for _ in 0..10 {
+        sends.push(tokio::spawn(wallet.clone().send_to_address(
+            recipient(),
+            25_000,
+            rate(2),
+            None,
+        )));
+    }
+    let mut sent = 0;
+    for send in sends {
+        match send.await.unwrap() {
+            Ok(result) => {
+                accepted(&result);
+                sent += 1;
+            }
+            Err(error) => assert_eq!(error, OnchainWalletError::InsufficientFunds),
+        }
+    }
+    // Six coins of 30,000 pay six sends of 25,000; the change of all pays one more.
+    assert!((6..=7).contains(&sent), "{sent}");
+
+    let broadcasts = chain.broadcasts.lock().unwrap().clone();
+    assert_eq!(broadcasts.len(), sent);
+    let mut spent = HashSet::new();
+    let mut fees = 0;
+    for tx in &broadcasts {
+        fees += fee_of(&chain, tx);
+        for input in &tx.input {
+            assert!(
+                spent.insert(input.previous_output),
+                "a coin was spent twice"
+            );
+        }
+    }
+    assert_eq!(
+        balance(&wallet).await.total_sats,
+        180_000 - 25_000 * sent as u64 - fees
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_prepared_send_holds_its_coins_until_it_is_broadcast_or_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 50_000]).await;
+    let prepare = || {
+        wallet
+            .clone()
+            .prepare_send_to_address(recipient(), 30_000, rate(2), None)
+    };
+
+    let first = prepare().await.unwrap();
+    let second = prepare().await.unwrap();
+    assert_eq!(first.inputs().len(), 1);
+    assert_ne!(first.inputs(), second.inputs());
+    assert_ne!(first.txid(), second.txid());
+    assert_eq!(first.recipient_amount_sats(), 30_000);
+    assert!(first.mining_fee_sats() > 0);
+    assert_eq!(wallet.held_for_test(), (2, 2));
+    // Nothing is known to the store, the server or the balance yet.
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(balance(&wallet).await.total_sats, 100_000);
+    assert!(spendable(&wallet).await.is_empty());
+
+    // Both coins are held.
+    assert_eq!(
+        prepare().await.err(),
+        Some(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(2), Some(first.inputs()))
+            .await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(2))
+            .await,
+        Err(OnchainWalletError::NoSpendableOutputs)
+    );
+
+    // Cancelled, the first one's coin and change address go to the next send.
+    first.clone().cancel().await.unwrap();
+    first.clone().cancel().await.unwrap();
+    assert_eq!(
+        first.clone().broadcast().await,
+        Err(OnchainWalletError::PreparedSendCancelled)
+    );
+    assert_eq!(wallet.held_for_test(), (1, 1));
+    let third = prepare().await.unwrap();
+    assert_eq!(third.inputs(), first.inputs());
+
+    let result = second.clone().broadcast().await.unwrap();
+    assert_eq!(accepted(&result).to_string(), second.txid());
+    assert_eq!(
+        chain.last_broadcast().compute_txid().to_string(),
+        second.txid()
+    );
+    assert_eq!(
+        fee_of(&chain, &chain.last_broadcast()),
+        second.mining_fee_sats()
+    );
+    assert_eq!(
+        second.clone().broadcast().await,
+        Err(OnchainWalletError::PreparedSendAlreadyBroadcast)
+    );
+    assert_eq!(
+        second.clone().cancel().await,
+        Err(OnchainWalletError::PreparedSendAlreadyBroadcast)
+    );
+    assert_eq!(wallet.held_for_test(), (1, 1));
+
+    // Dropping one frees its coin too.
+    drop(third);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 1);
+    // Dropping a broadcast one takes nothing back.
+    drop(second);
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert_eq!(listed(&wallet).await.len(), 3);
+}
+
+#[tokio::test]
+async fn a_prepared_send_expires_and_frees_its_coins() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000]).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_all_to_address(recipient(), rate(2))
+        .await
+        .unwrap();
+    assert_eq!(
+        prepared.recipient_amount_sats(),
+        50_000 - prepared.mining_fee_sats()
+    );
+    assert_eq!(wallet.held_for_test(), (1, 1));
+
+    wallet.set_prepared_ttl_for_test(0);
+    // Any later send finds the coin free.
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 20_000, rate(2), None)
+        .await
+        .unwrap();
+    accepted(&result);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::PreparedSendExpired)
+    );
+    assert_eq!(chain.broadcast_count(), 1);
+}
+
+#[tokio::test]
+async fn a_prepared_send_survives_a_failed_connection_and_not_a_spent_coin() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 20_000]).await;
+    let coins = spendable(&wallet).await;
+    let big = coins.iter().find(|coin| coin.value_sats == 50_000).unwrap();
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 30_000, rate(2), Some(vec![outpoint(big)]))
+        .await
+        .unwrap();
+
+    let unreachable = OnchainWalletError::Connection {
+        reason: "unreachable".into(),
+    };
+    *chain.connect_failure.lock().unwrap() = Some(unreachable.clone());
+    chain
+        .ping_failures
+        .lock()
+        .unwrap()
+        .push_back(Some(unreachable.clone()));
+    assert_eq!(prepared.clone().broadcast().await, Err(unreachable));
+    assert_eq!(wallet.held_for_test(), (1, 1));
+    *chain.connect_failure.lock().unwrap() = None;
+
+    // Another device with the same seed spends the coin, and it confirms.
+    let stolen = chain.spend(
+        OutPoint::new(big.txid.parse().unwrap(), big.vout),
+        &[(&recipient(), 49_000)],
+    );
+    chain.confirm(stolen);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::PreparedSendCancelled)
+    );
+    assert_eq!(balance(&wallet).await.spendable_sats, 20_000);
+}
+
+#[tokio::test]
+async fn a_cancelled_build_gives_its_change_address_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let change_of = |tx: &Transaction| {
+        tx.output
+            .iter()
+            .find(|output| output.script_pubkey != recipient_script())
+            .unwrap()
+            .script_pubkey
+            .clone()
+    };
+    let first_change = wallet
+        .clone()
+        .address_info_for_type_at_index(NativeSegwit, OnchainKeychainKind::Internal, 0)
+        .await
+        .unwrap();
+    let first_script = first_change
+        .address
+        .parse::<Address<_>>()
+        .unwrap()
+        .assume_checked()
+        .script_pubkey();
+
+    // Fee quotes, a cancelled send, a refused one and a failed connection all took the
+    // first change address and gave it back.
+    for _ in 0..3 {
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap();
+    }
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    prepared.cancel().await.unwrap();
+    chain.ping_failures.lock().unwrap().extend([
+        Some(OnchainWalletError::Timeout),
+        Some(OnchainWalletError::Timeout),
+    ]);
+    assert!(wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .is_err());
+
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    accepted(&result);
+    assert_eq!(change_of(&chain.last_broadcast()), first_script);
+
+    // A change address a transaction used is never taken again.
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 10_000, rate(2), None)
+        .await
+        .unwrap();
+    accepted(&result);
+    assert_ne!(change_of(&chain.last_broadcast()), first_script);
+}
+
+// ── Fee bumps ───────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_fee_bump_replaces_the_transaction_and_keeps_its_payment() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let original_tx = chain.last_broadcast();
+    let original_fee = fee_of(&chain, &original_tx);
+    wallet.clone().sync().await.unwrap();
+
+    let result = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(10))
+        .await
+        .unwrap();
+    let replacement = accepted(&result);
+    assert_ne!(replacement, original);
+    let tx = chain.last_broadcast();
+    assert_eq!(inputs(&tx), inputs(&original_tx));
+    assert!(tx.output.iter().any(
+        |output| output.script_pubkey == recipient_script() && output.value.to_sat() == 40_000
+    ));
+    let fee = fee_of(&chain, &tx);
+    assert!(fee >= original_fee + tx.weight().to_wu().div_ceil(4));
+    let paid = rate_paid(&chain, &tx);
+    assert!((2_500..=2_600).contains(&paid), "{paid}");
+
+    // The wallet counts the replacement at once, and the server dropped the original.
+    assert!(!chain.has_tx(original));
+    assert_eq!(balance(&wallet).await.total_sats, 60_000 - fee);
+    let known = listed(&wallet).await;
+    assert!(known.contains(&replacement.to_string()));
+    assert!(!known.contains(&original.to_string()));
+    let rows = pending(&wallet).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, OnchainBroadcastKind::FeeBump);
+    assert_eq!(rows[0].replaces_txid, Some(original.to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 60_000 - fee);
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
+
+    // The replacement can be bumped again.
+    let again = wallet
+        .clone()
+        .bump_fee_by_rbf(replacement.to_string(), rate(20))
+        .await
+        .unwrap();
+    accepted(&again);
+    chain.confirm(txid(&again));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(
+        balance(&wallet).await.confirmed_sats,
+        60_000 - fee_of(&chain, &chain.last_broadcast())
+    );
+}
+
+#[tokio::test]
+async fn a_fee_bump_adds_a_confirmed_coin_when_the_change_is_too_small() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[41_000, 30_000]).await;
+    let coins = spendable(&wallet).await;
+    let small = coins.iter().find(|coin| coin.value_sats == 41_000).unwrap();
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), Some(vec![outpoint(small)]))
+            .await
+            .unwrap(),
+    );
+    let original_tx = chain.last_broadcast();
+
+    let result = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(20))
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(tx.input.len(), 2);
+    assert!(inputs(&tx).is_superset(&inputs(&original_tx)));
+    assert!(tx.output.iter().any(
+        |output| output.script_pubkey == recipient_script() && output.value.to_sat() == 40_000
+    ));
+    assert_eq!(
+        balance(&wallet).await.total_sats,
+        71_000 - 40_000 - fee_of(&chain, &tx)
+    );
+}
+
+#[tokio::test]
+async fn a_fee_bump_is_refused_for_transactions_it_cannot_or_must_not_replace() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 50_000]).await;
+    let coins = spendable(&wallet).await;
+    let funding = coins[0].txid.clone();
+    let bump =
+        |txid: String, fee_rate: OnchainFeeRate| wallet.clone().bump_fee_by_rbf(txid, fee_rate);
+
+    assert!(matches!(
+        bump("nonsense".into(), rate(10)).await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert_eq!(
+        bump(Txid::from_byte_array([5; 32]).to_string(), rate(10)).await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert_eq!(
+        bump(funding, rate(10)).await,
+        Err(OnchainWalletError::TransactionAlreadyConfirmed)
+    );
+
+    // A pending payment to the wallet is someone else's to bump.
+    let address = wallet.clone().new_address().await.unwrap();
+    let incoming = chain.receive(&address, 5_000);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        bump(incoming.to_string(), rate(10)).await,
+        Err(OnchainWalletError::TransactionNotOwned)
+    );
+
+    // A spend of the wallet's coin that does not signal replace-by-fee, as another wallet
+    // on the same seed could make.
+    let big = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+    let final_spend = chain.spend(
+        OutPoint::new(big.txid.parse().unwrap(), big.vout),
+        &[(&recipient(), 99_000)],
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        bump(final_spend.to_string(), rate(10)).await,
+        Err(OnchainWalletError::TransactionNotReplaceable)
+    );
+
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 20_000, rate(4), None)
+            .await
+            .unwrap(),
+    );
+    let sent_tx = chain.last_broadcast();
+    let paid = rate_paid(&chain, &sent_tx);
+    for fee_rate in [
+        rate(1),
+        rate(4),
+        OnchainFeeRate {
+            sat_per_kwu: paid + 250,
+        },
+    ] {
+        assert_eq!(
+            bump(sent.to_string(), fee_rate).await,
+            Err(OnchainWalletError::ReplacementFeeTooLow {
+                min_sat_per_kwu: paid + 251
+            })
+        );
+    }
+    assert_eq!(
+        bump(
+            sent.to_string(),
+            OnchainFeeRate {
+                sat_per_kwu: 2_000_000
+            }
+        )
+        .await,
+        Err(OnchainWalletError::FeeRateTooHigh {
+            max_sat_per_kwu: 1_250_000
+        })
+    );
+
+    // A second payment spends the change of the first: replacing the first would cancel it.
+    accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(4))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        bump(sent.to_string(), rate(30)).await,
+        Err(OnchainWalletError::TransactionNotReplaceable)
+    );
+
+    assert_eq!(chain.broadcast_count(), 2);
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_send_of_everything_has_no_change_to_bump_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(2))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(10))
+            .await,
+        Err(OnchainWalletError::NoChangeOutput)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    // With another confirmed coin the bump pays from that.
+    fund(&wallet, &chain, 30_000).await;
+    wallet.clone().sync().await.unwrap();
+    let result = wallet
+        .clone()
+        .bump_fee_by_rbf(sent.to_string(), rate(10))
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(tx.input.len(), 2);
+    assert!(tx
+        .output
+        .iter()
+        .any(|output| output.script_pubkey == recipient_script()));
+}
+
+#[tokio::test]
+async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let after_send = balance(&wallet).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::FeeTooLow)]);
+    let refused = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(10))
+        .await
+        .unwrap();
+    assert!(matches!(refused, OnchainSendResult::Rejected { .. }));
+    assert_eq!(balance(&wallet).await, after_send);
+    assert!(listed(&wallet).await.contains(&original.to_string()));
+    assert!(!listed(&wallet).await.contains(&txid(&refused).to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    // A bump whose answer is lost counts until a sync finds the server never got it.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let lost = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(12))
+        .await
+        .unwrap();
+    assert!(matches!(lost, OnchainSendResult::Unknown { .. }));
+    assert!(listed(&wallet).await.contains(&txid(&lost).to_string()));
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,unknown:rbf:1");
+    // While it is open the original is not among the wallet's transactions, so it cannot
+    // be bumped a second time. The replacement can be sent again.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(14))
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await, after_send);
+    assert!(listed(&wallet).await.contains(&original.to_string()));
+    assert!(!listed(&wallet).await.contains(&txid(&lost).to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    // And then it can.
+    let result = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(14))
+        .await
+        .unwrap();
+    accepted(&result);
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+}
+
+#[tokio::test]
+async fn a_payment_sent_before_the_primary_type_changed_can_be_bumped() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let original_tx = chain.last_broadcast();
+    wallet
+        .clone()
+        .set_primary_address_type(Taproot)
+        .await
+        .unwrap();
+
+    let result = wallet
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), rate(10))
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(inputs(&tx), inputs(&original_tx));
+    assert_eq!(tx.output.len(), 2);
+    assert_eq!(
+        balance(&wallet).await.total_sats,
+        60_000 - fee_of(&chain, &tx)
+    );
+}
+
+// ── Child pays for parent ───────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_child_spends_the_wallets_outputs_of_a_pending_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let parent_tx = chain.last_broadcast();
+    let parent_fee = fee_of(&chain, &parent_tx);
+    let change_vout = parent_tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey != recipient_script())
+        .unwrap() as u32;
+
+    // The child's rate is worked out from the server's estimate, asked for now.
+    assert_eq!(chain.fee_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_cpfp_fee_rate(parent.to_string(), true)
+            .await,
+        Err(OnchainWalletError::FeeEstimateUnavailable)
+    );
+    chain
+        .fee_estimates
+        .lock()
+        .unwrap()
+        .extend([(2, 0.0002), (6, 0.00008)]);
+    let urgent = wallet
+        .clone()
+        .calculate_cpfp_fee_rate(parent.to_string(), true)
+        .await
+        .unwrap();
+    let relaxed = wallet
+        .clone()
+        .calculate_cpfp_fee_rate(parent.to_string(), false)
+        .await
+        .unwrap();
+    assert!(urgent.sat_per_kwu > 5_000, "{urgent:?}");
+    assert!(
+        relaxed.sat_per_kwu > 2_000 && relaxed < urgent,
+        "{relaxed:?}"
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_cpfp_fee_rate_for_target(parent.to_string(), rate(20))
+            .await,
+        Ok(urgent)
+    );
+
+    let result = wallet
+        .clone()
+        .accelerate_by_cpfp(parent.to_string(), None, None)
+        .await
+        .unwrap();
+    let child = accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(
+        inputs(&tx),
+        HashSet::from([OutPoint::new(parent, change_vout)])
+    );
+    assert_eq!(tx.output.len(), 1);
+    let fee = fee_of(&chain, &tx);
+    // Parent and child together pay the 2-block estimate of 20 sat/vB.
+    let package = (parent_fee + fee) * 1000 / (parent_tx.weight().to_wu() + tx.weight().to_wu());
+    assert!((5_000..=5_200).contains(&package), "{package}");
+
+    // The child pays into the wallet's own change.
+    let balance = balance(&wallet).await;
+    assert_eq!(balance.total_sats, 60_000 - parent_fee - fee);
+    assert_eq!(balance.spendable_sats, balance.total_sats);
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,accepted:cpfp:1");
+    assert!(listed(&wallet).await.contains(&child.to_string()));
+
+    // Nothing is left of the parent to spend.
+    assert_eq!(
+        wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(rate(30)), None)
+            .await,
+        Err(OnchainWalletError::NoSpendableOutputs)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_cpfp_fee_rate(parent.to_string(), true)
+            .await,
+        Err(OnchainWalletError::NoSpendableOutputs)
+    );
+}
+
+#[tokio::test]
+async fn a_child_can_speed_up_an_incoming_payment_and_pay_elsewhere() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    let parent = chain.receive(&address, 50_000);
+    wallet.clone().sync().await.unwrap();
+    // The wallet does not spend this coin on its own, but speeds it up when asked.
+    assert_eq!(balance(&wallet).await.spendable_sats, 0);
+
+    let cpfp = |txid: String, fee_rate: Option<OnchainFeeRate>, destination: Option<String>| {
+        wallet
+            .clone()
+            .accelerate_by_cpfp(txid, fee_rate, destination)
+    };
+    assert!(matches!(
+        cpfp("zz".into(), Some(rate(10)), None).await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert_eq!(
+        cpfp(
+            Txid::from_byte_array([4; 32]).to_string(),
+            Some(rate(10)),
+            None
+        )
+        .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert_eq!(
+        cpfp(parent.to_string(), Some(rate(10)), Some("nope".into())).await,
+        Err(OnchainWalletError::InvalidAddress)
+    );
+    assert_eq!(
+        cpfp(
+            parent.to_string(),
+            Some(OnchainFeeRate { sat_per_kwu: 1 }),
+            None
+        )
+        .await,
+        Err(OnchainWalletError::FeeRateTooLow {
+            min_sat_per_kwu: 250
+        })
+    );
+    // A fee the output cannot pay.
+    assert_eq!(
+        cpfp(parent.to_string(), Some(rate(2_000)), None).await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 0);
+
+    let result = cpfp(parent.to_string(), Some(rate(10)), Some(recipient()))
+        .await
+        .unwrap();
+    accepted(&result);
+    let tx = chain.last_broadcast();
+    assert_eq!(inputs(&tx), HashSet::from([OutPoint::new(parent, 0)]));
+    assert_eq!(tx.output.len(), 1);
+    assert_eq!(tx.output[0].script_pubkey, recipient_script());
+    let paid = rate_paid(&chain, &tx);
+    assert!((2_500..=2_600).contains(&paid), "{paid}");
+    assert_eq!(balance(&wallet).await.total_sats, 0);
+
+    chain.confirm(parent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        cpfp(parent.to_string(), Some(rate(10)), None).await,
+        Err(OnchainWalletError::TransactionAlreadyConfirmed)
+    );
+}
+
+#[tokio::test]
+async fn two_children_built_at_once_do_not_share_an_output_or_an_address() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let first = wallet.clone().new_address().await.unwrap();
+    let second = wallet.clone().new_address().await.unwrap();
+    let parent_a = chain.receive(&first, 50_000);
+    let parent_b = chain.receive(&second, 50_000);
+    wallet.clone().sync().await.unwrap();
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose, FakeBroadcast::Lose]);
+    let (a, b) = tokio::join!(
+        wallet
+            .clone()
+            .accelerate_by_cpfp(parent_a.to_string(), Some(rate(5)), None),
+        wallet
+            .clone()
+            .accelerate_by_cpfp(parent_b.to_string(), Some(rate(5)), None),
+    );
+    a.unwrap();
+    b.unwrap();
+    let broadcasts = chain.broadcasts.lock().unwrap().clone();
+    assert_eq!(broadcasts.len(), 2);
+    assert_ne!(
+        broadcasts[0].output[0].script_pubkey,
+        broadcasts[1].output[0].script_pubkey
+    );
+    assert!(inputs(&broadcasts[0]).is_disjoint(&inputs(&broadcasts[1])));
+}
+
+// ── Fee estimates ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn fee_estimates_are_fetched_only_when_asked_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    // Opening, syncing and sending never ask for an estimate.
+    assert_eq!(chain.fee_calls.load(Ordering::SeqCst), 0);
+
+    chain.fee_estimates.lock().unwrap().extend([
+        (1, 0.0005),
+        (3, 0.00012345),
+        (6, 0.000001),
+        (144, 2.0),
+    ]);
+    let estimates = wallet
+        .clone()
+        .estimate_fee_rates(vec![1, 3, 6, 25, 144])
+        .await
+        .unwrap();
+    let rates: Vec<(u32, Option<u64>)> = estimates
+        .iter()
+        .map(|estimate| {
+            (
+                estimate.target_blocks,
+                estimate.fee_rate.map(|fee_rate| fee_rate.sat_per_kwu),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rates,
+        vec![
+            (1, Some(12_500)),
+            (3, Some(3_087)),
+            // Below what nodes relay: raised to 1 sat/vB.
+            (6, Some(250)),
+            // The server has none.
+            (25, None),
+            // 200,000 sat/vB is no estimate to act on.
+            (144, None),
+        ]
+    );
+    assert_eq!(chain.fee_calls.load(Ordering::SeqCst), 1);
+
+    for targets in [vec![], vec![0], vec![1009], vec![1; 33]] {
+        assert!(matches!(
+            wallet.clone().estimate_fee_rates(targets).await,
+            Err(OnchainWalletError::InvalidInput { .. })
+        ));
+    }
+    assert_eq!(chain.fee_calls.load(Ordering::SeqCst), 1);
+
+    *chain.fee_failure.lock().unwrap() = Some(OnchainWalletError::Timeout);
+    let connects = chain.connects.load(Ordering::SeqCst);
+    assert_eq!(
+        wallet.clone().estimate_fee_rates(vec![1]).await,
+        Err(OnchainWalletError::Timeout)
+    );
+    // The connection that timed out is not used again.
+    *chain.fee_failure.lock().unwrap() = None;
+    wallet.clone().estimate_fee_rates(vec![1]).await.unwrap();
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn fee_estimates_and_quotes_do_not_wait_for_a_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    chain.fee_estimates.lock().unwrap().insert(1, 0.0001);
+
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *chain.pause.lock().unwrap() = Some((started_tx, release_rx));
+    let sync = tokio::spawn(wallet.clone().sync());
+    wait_for(started_rx).await;
+
+    let work = async {
+        wallet.clone().estimate_fee_rates(vec![1]).await.unwrap();
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap();
+        wallet
+            .clone()
+            .select_utxos_with_algorithm(
+                40_000,
+                rate(2),
+                OnchainCoinSelectionAlgorithm::BranchAndBound,
+                None,
+            )
+            .await
+            .unwrap();
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap()
+    };
+    let result = tokio::time::timeout(WAIT, work)
+        .await
+        .expect("the calls waited for the sync");
+    let sent = accepted(&result);
+
+    release_tx.send(()).unwrap();
+    sync.await.unwrap().unwrap();
+    // The sync asked before the send and is applied after it: the send stays.
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+}
+
+// ── The check before a broadcast ────────────────────────────────────────
+
+fn foreign_script() -> ScriptBuf {
+    ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::from_byte_array([0xcd; 20]))
+}
+
+fn refusal(result: Result<(u64, u64), OnchainWalletError>) -> String {
+    match result {
+        Err(OnchainWalletError::TransactionVerificationFailed { reason }) => reason,
+        other => panic!("not refused by the check: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_payment_that_differs_from_the_request_is_not_broadcast() {
+    use super::super::wallet::send_for_test::VerifyForTest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 70_000]).await;
+    let coins = spendable(&wallet).await;
+    let big = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+    let other = coins.iter().find(|coin| coin.value_sats == 70_000).unwrap();
+    let other = OutPoint::new(other.txid.parse().unwrap(), other.vout);
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), Some(vec![outpoint(big)]))
+        .await
+        .unwrap();
+    let tx = chain.last_broadcast();
+    let fee = fee_of(&chain, &tx);
+    let pay = tx
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == recipient_script())
+        .unwrap();
+    let change = 1 - pay;
+    let request = |chosen: Option<Vec<OutPoint>>| VerifyForTest::Payment {
+        recipient: recipient_script(),
+        amount: 40_000,
+        chosen,
+    };
+    let check = |tx: &Transaction| wallet.verify_for_test(tx, rate(2), &request(None));
+    let altered = |alter: &dyn Fn(&mut Transaction)| {
+        let mut altered = tx.clone();
+        alter(&mut altered);
+        refusal(check(&altered))
+    };
+
+    // The transaction as built passes, with and without its chosen input named.
+    assert_eq!(check(&tx), Ok((fee, 40_000)));
+    let chosen = Some(tx.input.iter().map(|input| input.previous_output).collect());
+    assert_eq!(
+        wallet.verify_for_test(&tx, rate(2), &request(chosen)),
+        Ok((fee, 40_000))
+    );
+
+    assert_eq!(
+        altered(&|tx| tx.version = bitcoin::transaction::Version::ONE),
+        "unexpected version"
+    );
+    assert_eq!(
+        altered(&|tx| tx.lock_time = bitcoin::absolute::LockTime::from_consensus(900_000)),
+        "lock time is past the chain tip"
+    );
+    assert_eq!(
+        altered(&|tx| tx.lock_time = bitcoin::absolute::LockTime::from_consensus(1_700_000_000)),
+        "lock time is past the chain tip"
+    );
+    assert_eq!(
+        altered(&|tx| tx.input.push(tx.input[0].clone())),
+        "an input is spent twice"
+    );
+    assert_eq!(
+        altered(&|tx| tx.input[0].previous_output.vout = 7),
+        "an input is not a known output"
+    );
+    assert_eq!(
+        altered(&|tx| tx.input[0].witness.clear()),
+        "an input is not signed"
+    );
+    assert_eq!(
+        altered(&|tx| tx.input[0].sequence = Sequence::MAX),
+        "an input does not signal replace-by-fee"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[change].value = bitcoin::Amount::from_sat(100)),
+        "an output is below the dust limit"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[change].value = bitcoin::Amount::from_sat(5_000_000)),
+        "outputs exceed inputs"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[pay].value += bitcoin::Amount::from_sat(1)),
+        "the payment output is missing or has another amount"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[pay].script_pubkey = foreign_script()),
+        "the payment output is missing or has another amount"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[change].script_pubkey = foreign_script()),
+        "an extra output is not this wallet's change"
+    );
+    assert_eq!(
+        altered(&|tx| {
+            let mut extra = tx.output[change].clone();
+            extra.value = bitcoin::Amount::from_sat(1_000);
+            tx.output[change].value -= bitcoin::Amount::from_sat(1_000);
+            tx.output.push(extra);
+        }),
+        "unexpected outputs"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[change].value -= bitcoin::Amount::from_sat(5_000)),
+        "the fee is above the rate asked for"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[change].value += bitcoin::Amount::from_sat(100)),
+        "the fee is below the rate asked for"
+    );
+    // Built at another rate than the one asked for.
+    assert_eq!(
+        refusal(wallet.verify_for_test(&tx, rate(9), &request(None))),
+        "the fee is below the rate asked for"
+    );
+    assert_eq!(
+        refusal(wallet.verify_for_test(&tx, rate(2), &request(Some(vec![other])))),
+        "the inputs are not the chosen outputs"
+    );
+    let another_amount = VerifyForTest::Payment {
+        recipient: recipient_script(),
+        amount: 39_999,
+        chosen: None,
+    };
+    assert_eq!(
+        refusal(wallet.verify_for_test(&tx, rate(2), &another_amount)),
+        "the payment output is missing or has another amount"
+    );
+}
+
+#[tokio::test]
+async fn a_drain_or_a_replacement_that_differs_from_the_request_is_not_broadcast() {
+    use super::super::wallet::send_for_test::VerifyForTest;
+
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 70_000]).await;
+    let coins = spendable(&wallet).await;
+    let big = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+
+    // A payment and its fee bump.
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), Some(vec![outpoint(big)]))
+            .await
+            .unwrap(),
+    );
+    let original_tx = chain.last_broadcast();
+    let original_fee = fee_of(&chain, &original_tx);
+    accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(10))
+            .await
+            .unwrap(),
+    );
+    let bump = chain.last_broadcast();
+    let bump_fee = fee_of(&chain, &bump);
+    let request = VerifyForTest::Replacement {
+        original: original_tx.clone(),
+        original_fee,
+    };
+    assert_eq!(
+        wallet.verify_for_test(&bump, rate(10), &request),
+        Ok((bump_fee, 40_000))
+    );
+    let pay = bump
+        .output
+        .iter()
+        .position(|output| output.script_pubkey == recipient_script())
+        .unwrap();
+    let altered = |alter: &dyn Fn(&mut Transaction)| {
+        let mut altered = bump.clone();
+        alter(&mut altered);
+        refusal(wallet.verify_for_test(&altered, rate(10), &request))
+    };
+    assert_eq!(
+        altered(&|tx| tx.output[pay].value -= bitcoin::Amount::from_sat(1_000)),
+        "the replacement changes a payment"
+    );
+    assert_eq!(
+        altered(&|tx| tx.output[pay].script_pubkey = foreign_script()),
+        "the replacement changes a payment"
+    );
+    let spare = coins.iter().find(|coin| coin.value_sats == 70_000).unwrap();
+    let spare = OutPoint::new(spare.txid.parse().unwrap(), spare.vout);
+    assert_eq!(
+        altered(&|tx| {
+            tx.input[0].previous_output = spare;
+            tx.output[1 - pay].value -= bitcoin::Amount::from_sat(30_000);
+        }),
+        "the replacement does not spend an original input"
+    );
+    // A "replacement" that pays no more than the original does.
+    let no_raise = VerifyForTest::Replacement {
+        original: original_tx.clone(),
+        original_fee: bump_fee,
+    };
+    assert!(wallet.verify_for_test(&bump, rate(10), &no_raise).is_err());
+
+    // Everything the wallet has, in one output.
+    let chain = FakeChain::new();
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = funded(dir.path(), &chain, &[100_000, 70_000]).await;
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    wallet
+        .clone()
+        .send_all_to_address(recipient(), rate(2))
+        .await
+        .unwrap();
+    let drain = chain.last_broadcast();
+    let fee = fee_of(&chain, &drain);
+    let all: Vec<OutPoint> = drain
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .collect();
+    let request = |destination: ScriptBuf, inputs: Vec<OutPoint>| VerifyForTest::Drain {
+        destination,
+        inputs,
+    };
+    assert_eq!(
+        wallet.verify_for_test(&drain, rate(2), &request(recipient_script(), all.clone())),
+        Ok((fee, 170_000 - fee))
+    );
+    assert_eq!(
+        refusal(wallet.verify_for_test(&drain, rate(2), &request(foreign_script(), all.clone()))),
+        "a drain must have one output, to its destination"
+    );
+    assert_eq!(
+        refusal(wallet.verify_for_test(
+            &drain,
+            rate(2),
+            &request(recipient_script(), vec![all[0]])
+        )),
+        "the inputs are not the ones to drain"
+    );
+    let mut split = drain.clone();
+    split.output[0].value -= bitcoin::Amount::from_sat(20_000);
+    split.output.push(bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(20_000),
+        script_pubkey: foreign_script(),
+    });
+    assert_eq!(
+        refusal(wallet.verify_for_test(&split, rate(2), &request(recipient_script(), all.clone()))),
+        "a drain must have one output, to its destination"
+    );
+    let mut short = drain.clone();
+    short.output[0].value -= bitcoin::Amount::from_sat(20_000);
+    assert_eq!(
+        refusal(wallet.verify_for_test(&short, rate(2), &request(recipient_script(), all))),
+        "the fee is above the rate asked for"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_transaction_too_large_to_relay_is_refused() {
+    // 1,800 inputs cannot fit whatever their type, and 700 legacy inputs of 592 weight
+    // units each are past the 400,000 a node relays.
+    for (address_type, coins) in [(NativeSegwit, 1_800), (Legacy, 700)] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = open_with(
+            dir.path(),
+            &chain,
+            MNEMONIC,
+            Network::Regtest,
+            config(address_type),
+        )
+        .unwrap();
+        let address = wallet.clone().new_address().await.unwrap();
+        let funding = chain.receive_outputs(&address, &vec![2_000; coins]);
+        chain.confirm(funding);
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(balance(&wallet).await.spendable_sats, 2_000 * coins as u64);
+
+        assert_eq!(
+            wallet
+                .clone()
+                .send_all_to_address(recipient(), rate(1))
+                .await,
+            Err(OnchainWalletError::TransactionTooLarge)
+        );
+        // The quote fails as the send does.
+        assert_eq!(
+            wallet
+                .clone()
+                .calculate_send_all_fee(recipient(), rate(1))
+                .await,
+            Err(OnchainWalletError::TransactionTooLarge)
+        );
+        assert_eq!(wallet.held_for_test(), (0, 0));
+        assert_eq!(chain.broadcast_count(), 0);
+
+        // A payment that needs fewer coins goes out.
+        if address_type == Legacy {
+            let result = wallet
+                .clone()
+                .send_to_address(recipient(), 50_000, rate(1), None)
+                .await
+                .unwrap();
+            accepted(&result);
+        }
+    }
+}
+
+// ── Pure functions ──────────────────────────────────────────────────────
+
+mod properties {
+    use proptest::prelude::*;
+
+    use super::super::super::wallet::send_for_test::{
+        cpfp_child_rate, rate_from_btc_per_kvb, MAX_FEE_RATE_SAT_PER_KWU, MIN_FEE_RATE_SAT_PER_KWU,
+    };
+    use super::*;
+
+    proptest! {
+        #[test]
+        fn a_cpfp_child_brings_the_package_to_the_target(
+            parent_fee in 0u64..5_000_000,
+            parent_weight in 200u64..400_000,
+            child_weight in 200u64..400_000,
+            target in 250u64..1_250_000,
+        ) {
+            let child = cpfp_child_rate(parent_fee, parent_weight, child_weight, target);
+            prop_assert!(child >= target);
+            let child_fee = (u128::from(child) * u128::from(child_weight)).div_ceil(1000);
+            let package_fee = u128::from(parent_fee) + child_fee;
+            let package_weight = u128::from(parent_weight) + u128::from(child_weight);
+            prop_assert!(package_fee * 1000 >= u128::from(target) * package_weight);
+            // And not more than a rounding step above what that takes.
+            if u128::from(parent_fee) * 1000 < u128::from(target) * u128::from(parent_weight) {
+                let needed = (u128::from(target) * package_weight).div_ceil(1000)
+                    - u128::from(parent_fee);
+                prop_assert!(child_fee <= needed + u128::from(child_weight) / 1000 + 2);
+            }
+        }
+
+        #[test]
+        fn a_server_estimate_never_becomes_an_absurd_rate(estimate in proptest::num::f64::ANY) {
+            if let Some(fee_rate) = rate_from_btc_per_kvb(estimate) {
+                prop_assert!(fee_rate.sat_per_kwu >= MIN_FEE_RATE_SAT_PER_KWU);
+                prop_assert!(fee_rate.sat_per_kwu <= MAX_FEE_RATE_SAT_PER_KWU);
+                prop_assert!(estimate > 0.0);
+            }
+        }
+
+        #[test]
+        fn a_usual_estimate_converts_exactly(sat_per_vb in 1u64..5_000) {
+            let estimate = sat_per_vb as f64 / 100_000.0;
+            let fee_rate = rate_from_btc_per_kvb(estimate).unwrap();
+            let expected = sat_per_vb * 250;
+            prop_assert!(fee_rate.sat_per_kwu >= expected && fee_rate.sat_per_kwu <= expected + 1);
+        }
+    }
+
+    /// One wallet with random coins: what `calculate_total_fee` quotes is what a send
+    /// built right after pays, the transaction pays the rate asked for, the wallet's
+    /// balance moves by exactly amount and fee, and a send fails only when the coins
+    /// cannot pay.
+    fn check_send(coins: Vec<u64>, amount: u64, sat_per_vb: u64, choose: Option<Vec<bool>>) {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let chain = FakeChain::new();
+            let wallet = funded(dir.path(), &chain, &coins).await;
+            let all = spendable(&wallet).await;
+            let chosen: Option<Vec<OnchainOutPoint>> = choose.map(|flags| {
+                all.iter()
+                    .zip(flags.iter().cycle())
+                    .filter(|(_, flag)| **flag)
+                    .map(|(coin, _)| outpoint(coin))
+                    .collect()
+            });
+            let chosen = chosen.filter(|chosen| !chosen.is_empty());
+            let available: u64 = match &chosen {
+                Some(chosen) => all
+                    .iter()
+                    .filter(|coin| chosen.contains(&outpoint(coin)))
+                    .map(|coin| coin.value_sats)
+                    .sum(),
+                None => coins.iter().sum(),
+            };
+            let total: u64 = coins.iter().sum();
+
+            let quote = wallet
+                .clone()
+                .calculate_total_fee(recipient(), amount, rate(sat_per_vb), chosen.clone())
+                .await;
+            assert_eq!(wallet.held_for_test(), (0, 0));
+            let sent = wallet
+                .clone()
+                .send_to_address(recipient(), amount, rate(sat_per_vb), chosen.clone())
+                .await;
+            assert_eq!(wallet.held_for_test(), (0, 0));
+
+            match sent {
+                Ok(result) => {
+                    accepted(&result);
+                    let tx = chain.last_broadcast();
+                    let fee = fee_of(&chain, &tx);
+                    // Selection draws at random among the coins that fit, so only a send
+                    // of named coins is sure to cost what was quoted.
+                    match &chosen {
+                        Some(_) => assert_eq!(quote, Ok(fee)),
+                        None => assert!(quote.is_ok(), "{quote:?}"),
+                    }
+                    let payment = tx
+                        .output
+                        .iter()
+                        .filter(|output| output.script_pubkey == recipient_script())
+                        .collect::<Vec<_>>();
+                    assert_eq!(payment.len(), 1);
+                    assert_eq!(payment[0].value.to_sat(), amount);
+                    assert!(tx.output.len() <= 2);
+                    // At least the rate asked for; above it only by a change too small
+                    // to make.
+                    let weight = tx.weight().to_wu();
+                    assert!(fee * 1000 >= sat_per_vb * 250 * weight * 95 / 100);
+                    let ceiling = sat_per_vb * 250 * (weight + 16 * tx.input.len() as u64 + 16)
+                        / 1000
+                        + 546
+                        + sat_per_vb * 43
+                        + 3;
+                    assert!(fee <= ceiling, "fee {fee} above {ceiling}");
+                    if let Some(chosen) = &chosen {
+                        assert_eq!(tx.input.len(), chosen.len());
+                    }
+                    assert_eq!(balance(&wallet).await.total_sats, total - amount - fee);
+                }
+                Err(error) => {
+                    assert_eq!(error, OnchainWalletError::InsufficientFunds);
+                    // A quote can still succeed as a "send everything" when the amount
+                    // is within the balance; otherwise it fails the same way.
+                    if amount > total || chosen.is_some() {
+                        assert_eq!(quote, Err(OnchainWalletError::InsufficientFunds));
+                    }
+                    // The coins really cannot pay: not even all of them cover the amount
+                    // and the fee of spending the ones worth spending.
+                    let input_fee = sat_per_vb * 68;
+                    let worth: u64 = match &chosen {
+                        Some(_) => available.saturating_sub(input_fee),
+                        None => coins
+                            .iter()
+                            .filter(|coin| **coin > input_fee)
+                            .map(|coin| coin - input_fee)
+                            .sum(),
+                    };
+                    let base_fee = sat_per_vb * 42;
+                    assert!(
+                        worth < amount + base_fee + 600,
+                        "{worth} could pay {amount} at {sat_per_vb} sat/vB"
+                    );
+                    assert_eq!(chain.broadcast_count(), 0);
+                    assert_eq!(balance(&wallet).await.total_sats, total);
+                }
+            }
+        });
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig { cases: 24, ..ProptestConfig::default() })]
+
+        #[test]
+        fn a_send_pays_what_was_quoted_or_fails_for_lack_of_funds(
+            coins in proptest::collection::vec(600u64..120_000, 1..9),
+            amount in 294u64..300_000,
+            sat_per_vb in 1u64..150,
+        ) {
+            check_send(coins, amount, sat_per_vb, None);
+        }
+
+        #[test]
+        fn a_send_of_chosen_coins_spends_exactly_those(
+            coins in proptest::collection::vec(600u64..120_000, 1..7),
+            amount in 294u64..200_000,
+            sat_per_vb in 1u64..80,
+            choose in proptest::collection::vec(any::<bool>(), 1..7),
+        ) {
+            check_send(coins, amount, sat_per_vb, Some(choose));
+        }
+    }
+}
