@@ -18,23 +18,23 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use bdk_chain::ChainPosition;
-use bdk_wallet::error::CreateTxError;
 use bdk_wallet::{KeychainKind, LocalOutput};
 use bdk_wallet_aggregate::CoinSelectionAlgorithm;
-use bitcoin::psbt::Psbt;
-use bitcoin::{Address, Amount, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid, Weight};
+use bitcoin::{Address, Amount, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 
 use super::super::electrum::{needs_reconnect, BroadcastReply, ChainSource};
 use super::super::errors::OnchainWalletError;
 use super::super::store::{BroadcastRow, BroadcastWrite};
 use super::super::types::{
     OnchainBroadcastKind, OnchainBroadcastState, OnchainCoinSelectionAlgorithm, OnchainFeeEstimate,
-    OnchainFeeRate, OnchainOutPoint, OnchainPendingBroadcast, OnchainSendResult,
-    OnchainWalletAccount, OnchainWalletUtxo,
+    OnchainFeeRate, OnchainOutPoint, OnchainPendingBroadcast, OnchainSendAllQuote,
+    OnchainSendResult, OnchainWalletAccount, OnchainWalletUtxo,
 };
+use super::build::{self, fee_at, Coin, FeeRule, Plan, Remainder, Short};
+use super::coins::{CoinClass, Counted};
 use super::{
     now_secs, output_total, transaction_fee, Aggregate, OnchainWallet, WalletState,
-    MAX_WALLET_OUTPUT_SATS,
+    MAX_DERIVATION_INDEX, MAX_WALLET_OUTPUT_SATS,
 };
 use crate::ffi_guard::{catch_panic, lock_or_recover};
 
@@ -50,20 +50,14 @@ pub(super) const DEFAULT_PREPARED_TTL_SECS: u64 = 600;
 /// How long after a broadcast a server's "not in my history" is not believed: its index may
 /// be behind its mempool.
 pub(super) const DEFAULT_EVICTION_GRACE_SECS: u64 = 30;
-/// A coinbase output can be spent in the block 100 after its own.
-const COINBASE_MATURITY: u32 = 100;
-/// A pay-to-taproot key spend: 41 bytes of input and a 66 byte witness.
-const MIN_SIGNED_INPUT_WEIGHT: u64 = 230;
+/// How many unconfirmed ancestors of a parent a CPFP rate looks at. Nodes relay at most 25.
+const MAX_PACKAGE_ANCESTORS: usize = 25;
 const MAX_FEE_TARGETS: usize = 32;
 /// The longest confirmation target bitcoind estimates for.
 const MAX_FEE_TARGET_BLOCKS: u32 = 1008;
 /// The confirmation targets behind `calculate_cpfp_fee_rate`.
 const CPFP_URGENT_TARGET_BLOCKS: u16 = 2;
 const CPFP_NORMAL_TARGET_BLOCKS: u16 = 6;
-/// The largest dust threshold of a change output this wallet makes (P2PKH).
-const MAX_CHANGE_DUST_SATS: u64 = 546;
-/// A change output is at most this heavy (P2TR, 43 bytes).
-const MAX_CHANGE_OUTPUT_WEIGHT: u64 = 172;
 
 /// A transaction that was built and signed and holds its coins until it is broadcast,
 /// cancelled or expired. It is in memory only: nothing of it was sent, so a restart may
@@ -74,6 +68,8 @@ struct Prepared {
     kind: OnchainBroadcastKind,
     replaces: Option<Txid>,
     fee_sats: u64,
+    /// The change address the transaction takes, kept from other sends while it is held.
+    change: Option<(OnchainWalletAccount, u32)>,
     created_at: u64,
     /// Set while a broadcast of it runs, so it neither expires nor is cancelled under it.
     dispatching: bool,
@@ -83,7 +79,9 @@ struct Prepared {
 pub(super) struct SendBook {
     next_id: u64,
     prepared: HashMap<u64, Prepared>,
-    /// Coins held by a built transaction that the wallets do not know yet, by its id.
+    /// Coins held by a built transaction that the wallets do not know yet, by its id. A fee
+    /// bump holds only the coins it adds: the others are spent by the transaction it
+    /// replaces, and holding them would let one prepared bump block the next.
     reserved: HashMap<OutPoint, u64>,
     /// The stored broadcasts, as they are in the store or will be after the next write.
     broadcasts: HashMap<Txid, BroadcastRow>,
@@ -238,12 +236,6 @@ fn fee_rate(rate: OnchainFeeRate) -> Result<FeeRate, OnchainWalletError> {
     Ok(FeeRate::from_sat_per_kwu(rate.sat_per_kwu))
 }
 
-/// The fee of `weight` units at `rate`, rounded up.
-fn fee_at(rate: FeeRate, weight: u64) -> u64 {
-    let fee = u128::from(rate.to_sat_per_kwu()) * u128::from(weight);
-    u64::try_from(fee.div_ceil(1000)).unwrap_or(u64::MAX)
-}
-
 /// The rate `fee` pays for `weight` units, rounded down. `weight` of a transaction is never
 /// zero; a zero is answered with zero.
 fn rate_of(fee: u64, weight: u64) -> u64 {
@@ -319,60 +311,102 @@ pub(in super::super) fn cpfp_child_rate(
     u64::try_from((child_fee * 1000).div_ceil(u128::from(child_weight))).unwrap_or(u64::MAX)
 }
 
-/// What a signed transaction is checked against before it may be broadcast.
-enum Expect<'a> {
-    /// One payment of `amount` to `recipient`, from `chosen` exactly when given.
-    Payment {
-        recipient: &'a ScriptBuf,
-        amount: u64,
-        chosen: Option<&'a [OutPoint]>,
-    },
-    /// Every input's value, less the fee, to `destination`.
-    Drain {
-        destination: &'a ScriptBuf,
-        inputs: &'a [OutPoint],
-    },
-    /// The same payments as `original`, for a higher fee.
-    Replacement {
-        original: &'a Transaction,
-        original_fee: u64,
-    },
+/// What a signed transaction is checked against before it may be broadcast: the layout it
+/// was signed from.
+struct Expect<'a> {
+    /// The outputs the caller asked for, each once.
+    payments: &'a [TxOut],
+    /// The inputs, all of them and no other.
+    inputs: &'a [OutPoint],
+    /// The only other output there may be.
+    remainder: &'a ScriptBuf,
+    /// Whether the remainder output must be there (a send of everything, a child) or may be
+    /// left out when it would be dust (change).
+    remainder_required: bool,
+    /// Whether the remainder must pay this wallet (change) or pays where the caller said.
+    remainder_ours: bool,
+    rate: FeeRate,
+    /// The fee of the transaction this one replaces.
+    replaced_fee: Option<u64>,
 }
 
 /// [`Expect`] with owned parts, for the tests.
 #[cfg(test)]
-pub(in super::super) enum VerifyForTest {
-    Payment {
-        recipient: ScriptBuf,
-        amount: u64,
-        chosen: Option<Vec<OutPoint>>,
-    },
-    Drain {
-        destination: ScriptBuf,
-        inputs: Vec<OutPoint>,
-    },
-    Replacement {
-        original: Transaction,
-        original_fee: u64,
-    },
+pub(in super::super) struct VerifyForTest {
+    pub payments: Vec<TxOut>,
+    pub inputs: Vec<OutPoint>,
+    pub remainder: ScriptBuf,
+    pub remainder_required: bool,
+    pub remainder_ours: bool,
+    pub replaced_fee: Option<u64>,
+}
+
+/// Coins a send of everything did not spend, because each costs more in fee than it holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LeftOut {
+    count: u32,
+    sats: u64,
+}
+
+/// A transaction laid out from one list of inputs. A fee quote reads it; a send signs it
+/// and checks the signed transaction against it.
+struct Draft {
+    inputs: Vec<Coin>,
+    payments: Vec<TxOut>,
+    plan: Plan,
+    remainder: ScriptBuf,
+    remainder_required: bool,
+    remainder_ours: bool,
+    rate: FeeRate,
+    kind: OnchainBroadcastKind,
+    /// The transaction this one replaces, with its fee.
+    replaces: Option<(Txid, u64)>,
+    /// The inputs no other transaction spends yet, which are held for this one.
+    held: Vec<OutPoint>,
+    /// The change address the transaction takes, revealed when it is recorded.
+    change: Option<(OnchainWalletAccount, u32)>,
+    left_out: LeftOut,
+}
+
+impl Draft {
+    /// What goes to the recipient: the payments, or all that is left after the fee.
+    fn recipient_amount(&self) -> u64 {
+        if self.payments.is_empty() {
+            self.plan.remainder.map_or(0, |(_, value)| value)
+        } else {
+            self.payments
+                .iter()
+                .map(|payment| payment.value.to_sat())
+                .fold(0, u64::saturating_add)
+        }
+    }
+
+    fn check_weight(&self) -> Result<(), OnchainWalletError> {
+        if self.plan.weight > MAX_STANDARD_TX_WEIGHT {
+            return Err(OnchainWalletError::TransactionTooLarge);
+        }
+        Ok(())
+    }
 }
 
 /// A built and signed transaction that passed [`verify_built`].
 struct Built {
     tx: Transaction,
     fee_sats: u64,
-    /// What goes to the recipient: the amount, or for a drain what is left after the fee.
     recipient_amount_sats: u64,
     kind: OnchainBroadcastKind,
     replaces: Option<Txid>,
+    held: Vec<OutPoint>,
+    change: Option<(OnchainWalletAccount, u32)>,
+    left_out: LeftOut,
 }
 
-/// Checks the signed transaction against the request. BDK and the aggregate crate built it;
-/// this reads the result on its own, so a bug there fails here instead of on the chain.
+/// Checks the signed transaction against the layout it was signed from, reading it on its
+/// own: a bug in laying out or signing fails here instead of on the chain. Returns the fee
+/// and what the recipient gets.
 fn verify_built(
     aggregate: &Aggregate,
     tx: &Transaction,
-    rate: FeeRate,
     expect: &Expect<'_>,
 ) -> Result<(u64, u64), OnchainWalletError> {
     let fail = OnchainWalletError::verification;
@@ -388,14 +422,8 @@ fn verify_built(
     }
     // A lock time past the tip would keep the transaction out of the next block. The
     // accounts can be at different heights (one added since the last sync is at 0), and the
-    // transaction carries the height of the one that built it.
-    let tip_height = aggregate
-        .wallets()
-        .values()
-        .map(|wallet| wallet.latest_checkpoint().height())
-        .max()
-        .unwrap_or(0);
-    if !tx.lock_time.is_block_height() || tx.lock_time.to_consensus_u32() > tip_height {
+    // transaction carries the height of the highest.
+    if !tx.lock_time.is_block_height() || tx.lock_time.to_consensus_u32() > tip_height(aggregate) {
         return Err(fail("lock time is past the chain tip"));
     }
 
@@ -421,6 +449,12 @@ fn verify_built(
             .checked_add(prevout.value.to_sat())
             .ok_or_else(|| fail("input values overflow"))?;
     }
+    let expected: HashSet<OutPoint> = expect.inputs.iter().copied().collect();
+    if expected != spent || expect.inputs.len() != tx.input.len() {
+        return Err(fail(
+            "the inputs are not the ones the transaction was laid out with",
+        ));
+    }
 
     let mut output_total = 0u64;
     for output in &tx.output {
@@ -435,131 +469,124 @@ fn verify_built(
         .checked_sub(output_total)
         .ok_or_else(|| fail("outputs exceed inputs"))?;
 
-    // Outputs the request names must be there once each; any other must be change of ours.
+    // Each payment must be there once; what is left over can only be the remainder.
     let mut unmatched: Vec<&TxOut> = tx.output.iter().collect();
-    let mut take = |script: &ScriptBuf, value: u64| -> bool {
-        match unmatched
+    let mut paid = 0u64;
+    for payment in expect.payments {
+        let position = unmatched
             .iter()
-            .position(|output| output.script_pubkey == *script && output.value.to_sat() == value)
-        {
-            Some(position) => {
-                unmatched.swap_remove(position);
-                true
-            }
-            None => false,
-        }
-    };
-    let mut may_drop_change = true;
-    let mut max_change_outputs = 1;
-    let mut replaced_fee = None;
-    let recipient_amount = match expect {
-        Expect::Payment {
-            recipient,
-            amount,
-            chosen,
-        } => {
-            if !take(recipient, *amount) {
-                return Err(fail("the payment output is missing or has another amount"));
-            }
-            if let Some(chosen) = chosen {
-                let chosen: HashSet<OutPoint> = chosen.iter().copied().collect();
-                if chosen != spent {
-                    return Err(fail("the inputs are not the chosen outputs"));
-                }
-            }
-            *amount
-        }
-        Expect::Drain {
-            destination,
-            inputs,
-        } => {
-            let inputs: HashSet<OutPoint> = inputs.iter().copied().collect();
-            if inputs != spent {
-                return Err(fail("the inputs are not the ones to drain"));
-            }
-            if tx.output.len() != 1 || tx.output[0].script_pubkey != **destination {
-                return Err(fail("a drain must have one output, to its destination"));
-            }
-            may_drop_change = false;
-            max_change_outputs = 0;
-            let value = tx.output[0].value.to_sat();
-            take(destination, value);
-            value
-        }
-        Expect::Replacement {
-            original,
-            original_fee,
-        } => {
-            for input in &original.input {
-                if !spent.contains(&input.previous_output) {
-                    return Err(fail("the replacement does not spend an original input"));
-                }
-            }
-            let mut paid = 0u64;
-            let mut original_change = 0;
-            for output in &original.output {
-                if is_our_change(aggregate, &output.script_pubkey) {
-                    original_change += 1;
-                    continue;
-                }
-                if !take(&output.script_pubkey, output.value.to_sat()) {
-                    return Err(fail("the replacement changes a payment"));
-                }
-                paid = paid.saturating_add(output.value.to_sat());
-            }
-            max_change_outputs = original_change.max(1);
-            replaced_fee = Some(*original_fee);
-            paid
-        }
-    };
-    if unmatched.len() > max_change_outputs {
-        return Err(fail("unexpected outputs"));
+            .position(|output| *output == payment)
+            .ok_or_else(|| fail("a payment output is missing or has another amount"))?;
+        unmatched.swap_remove(position);
+        paid = paid.saturating_add(payment.value.to_sat());
     }
-    if unmatched
-        .iter()
-        .any(|output| !is_our_change(aggregate, &output.script_pubkey))
-    {
-        return Err(fail("an extra output is not this wallet's change"));
+    let remainder = match unmatched.as_slice() {
+        [] => None,
+        [output] => Some(*output),
+        _ => return Err(fail("unexpected outputs")),
+    };
+    if let Some(output) = remainder {
+        if output.script_pubkey != *expect.remainder {
+            return Err(fail(
+                "an extra output does not pay where the remainder goes",
+            ));
+        }
+        if expect.remainder_ours && !is_ours(aggregate, &output.script_pubkey) {
+            return Err(fail("an extra output is not this wallet's"));
+        }
+    } else if expect.remainder_required {
+        return Err(fail("the output for the remainder is missing"));
     }
 
     // The fee: no less than the rate asked for and than nodes relay, and no more than the
     // rate plus what a change output too small to make leaves to the miner.
     let vsize = weight.div_ceil(4);
-    let mut floor = (u128::from(fee_at(rate, weight)) * 95 / 100) as u64;
-    floor = floor.max(vsize);
-    // Signatures can come out a few bytes under the size the fee was computed for.
-    let padded = weight + 16 * tx.input.len() as u64 + 16;
-    let mut ceiling = fee_at(rate, padded).saturating_add(2);
-    if let Some(original_fee) = replaced_fee {
-        // A replacement pays for its own relay on top of what it replaces.
-        floor = floor.max(original_fee.saturating_add(vsize));
-        ceiling = ceiling.max(
-            original_fee
-                .saturating_add(padded.div_ceil(4))
-                .saturating_add(2),
-        );
-    }
-    if may_drop_change {
-        ceiling = ceiling
-            .saturating_add(MAX_CHANGE_DUST_SATS)
-            .saturating_add(fee_at(rate, MAX_CHANGE_OUTPUT_WEIGHT));
-    }
-    if fee < floor {
+    if u128::from(fee) * 1000 < u128::from(expect.rate.to_sat_per_kwu()) * u128::from(weight)
+        || fee < vsize
+    {
         return Err(fail("the fee is below the rate asked for"));
+    }
+    // The fee was set for signatures of the largest size; real ones are a little smaller.
+    let padded = weight + 16 * tx.input.len() as u64 + 16;
+    let rule = FeeRule {
+        rate: expect.rate,
+        replaced_fee: expect.replaced_fee,
+    };
+    if let Some(replaced_fee) = expect.replaced_fee {
+        // A replacement pays for its own relay on top of what it replaces.
+        if fee < replaced_fee.saturating_add(vsize) {
+            return Err(fail("the fee is below what a replacement must pay"));
+        }
+    }
+    let mut ceiling = rule.fee_for(padded).saturating_add(2);
+    if remainder.is_none() {
+        let dropped = TxOut {
+            value: Amount::ZERO,
+            script_pubkey: expect.remainder.clone(),
+        };
+        ceiling = ceiling
+            .saturating_add(expect.remainder.minimal_non_dust().to_sat())
+            .saturating_add(fee_at(expect.rate, dropped.weight().to_wu()));
     }
     if fee > ceiling {
         return Err(fail("the fee is above the rate asked for"));
     }
+    let recipient_amount = match remainder {
+        Some(output) if expect.payments.is_empty() => output.value.to_sat(),
+        _ => paid,
+    };
     Ok((fee, recipient_amount))
 }
 
-fn map_create_error(error: CreateTxError) -> OnchainWalletError {
-    match error {
-        CreateTxError::CoinSelection(_) => OnchainWalletError::InsufficientFunds,
-        CreateTxError::OutputBelowDustLimit(_) => OnchainWalletError::InsufficientFunds,
-        // The other errors can print descriptors or outpoints, so only their kind is kept.
-        _ => OnchainWalletError::internal("the transaction could not be built"),
+fn send_result(txid: Txid, fee_sats: Option<u64>, reply: BroadcastReply) -> OnchainSendResult {
+    let txid = txid.to_string();
+    match reply {
+        BroadcastReply::Accepted => OnchainSendResult::Accepted { txid, fee_sats },
+        BroadcastReply::Rejected(reason) => OnchainSendResult::Rejected { txid, reason },
+        BroadcastReply::Unknown => OnchainSendResult::Unknown { txid, fee_sats },
     }
+}
+
+/// The tip-most pending transaction of this wallet that spends, directly or through
+/// others, an output of `tx`.
+fn last_descendant(aggregate: &Aggregate, tx: &Transaction) -> Option<Txid> {
+    let mut found = None;
+    let mut seen = HashSet::new();
+    let mut queue = vec![(tx.compute_txid(), tx.output.len())];
+    while let Some((txid, outputs)) = queue.pop() {
+        for vout in 0..outputs {
+            let outpoint = OutPoint::new(txid, u32::try_from(vout).unwrap_or(u32::MAX));
+            for wallet in aggregate.wallets().values() {
+                for spender in wallet.tx_graph().outspends(outpoint) {
+                    if seen.contains(spender) {
+                        continue;
+                    }
+                    let Some(child) = aggregate.find_tx(*spender) else {
+                        continue;
+                    };
+                    if matches!(
+                        tx_state(aggregate, &child),
+                        TxState::Pending | TxState::Confirmed
+                    ) {
+                        seen.insert(*spender);
+                        found = Some(*spender);
+                        queue.push((*spender, child.output.len()));
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// The height of the account that is furthest along.
+fn tip_height(aggregate: &Aggregate) -> u32 {
+    aggregate
+        .wallets()
+        .values()
+        .map(|wallet| wallet.latest_checkpoint().height())
+        .max()
+        .unwrap_or(0)
 }
 
 impl OnchainWallet {
@@ -583,25 +610,19 @@ impl OnchainWallet {
         }
     }
 
-    /// Forgets a prepared send: its coins are free and its change address is used again.
+    /// Forgets a prepared send: its coins are free, and its change address goes to the
+    /// next send, since no wallet heard of it.
     fn discard_prepared(state: &mut WalletState, id: u64) {
-        if let Some(prepared) = state.sends.prepared.remove(&id) {
-            Self::cancel_built(state, &prepared.tx);
-        }
+        state.sends.prepared.remove(&id);
         state.sends.release(id);
     }
 
-    /// Lets the next transaction use the change address `tx` took.
-    fn cancel_built(state: &mut WalletState, tx: &Transaction) {
-        for wallet in state.aggregate.wallets_mut().values_mut() {
-            wallet.cancel_tx(tx);
-        }
-    }
-
-    /// The coins a send may spend, as ldk-node counts the spendable balance: confirmed and
-    /// mature, plus the wallet's own unconfirmed change, plus other unconfirmed coins when
-    /// the wallet was opened to count them. Coins a built transaction holds are left out.
+    /// The coins a send may spend, which are the ones the spendable balance counts:
+    /// confirmed and mature, plus unconfirmed ones of transactions only this wallet could
+    /// have made, plus other unconfirmed coins when the wallet was opened to count them.
+    /// Coins a built transaction holds are left out.
     fn spendable_coins(&self, state: &WalletState) -> Vec<(OnchainWalletAccount, LocalOutput)> {
+        let counted = Counted::new(&state.aggregate);
         let mut coins = Vec::new();
         for account in state.loaded_accounts() {
             let Some(wallet) = state.aggregate.wallet(&account) else {
@@ -612,19 +633,10 @@ impl OnchainWallet {
                 if output.is_spent || state.sends.reserved.contains_key(&output.outpoint) {
                     continue;
                 }
-                let spendable = match &output.chain_position {
-                    ChainPosition::Confirmed { anchor, .. } => {
-                        let coinbase = wallet
-                            .tx_graph()
-                            .get_tx(output.outpoint.txid)
-                            .is_some_and(|tx| tx.is_coinbase());
-                        let age = tip_height.saturating_sub(anchor.block_id.height);
-                        !coinbase || age.saturating_add(1) >= COINBASE_MATURITY
-                    }
-                    ChainPosition::Unconfirmed { .. } => {
-                        output.keychain == KeychainKind::Internal
-                            || self.include_untrusted_pending_in_spendable
-                    }
+                let spendable = match counted.classify(tip_height, &output) {
+                    CoinClass::Confirmed | CoinClass::TrustedPending => true,
+                    CoinClass::UntrustedPending => self.include_untrusted_pending_in_spendable,
+                    CoinClass::Immature => false,
                 };
                 if spendable {
                     coins.push((account, output));
@@ -632,25 +644,6 @@ impl OnchainWallet {
             }
         }
         coins
-    }
-
-    /// Every unspent output that [`Self::spendable_coins`] leaves out.
-    fn unspendable_outpoints(&self, state: &WalletState) -> HashSet<OutPoint> {
-        let spendable: HashSet<OutPoint> = self
-            .spendable_coins(state)
-            .into_iter()
-            .map(|(_, output)| output.outpoint)
-            .collect();
-        let mut excluded: HashSet<OutPoint> = state.sends.reserved.keys().copied().collect();
-        for wallet in state.aggregate.wallets().values() {
-            excluded.extend(
-                wallet
-                    .list_unspent()
-                    .map(|output| output.outpoint)
-                    .filter(|outpoint| !spendable.contains(outpoint)),
-            );
-        }
-        excluded
     }
 
     fn utxo(&self, account: OnchainWalletAccount, output: &LocalOutput) -> OnchainWalletUtxo {
@@ -700,44 +693,129 @@ impl OnchainWallet {
 
     // ── Building ────────────────────────────────────────────────────────
 
-    /// Picks the coins of a payment: the chosen ones when given, else by Branch and Bound
-    /// over everything spendable.
-    fn payment_inputs(
-        &self,
+    /// The most the signature of an output on `keychain` of `account` weighs.
+    fn satisfaction_wu(
         state: &WalletState,
-        recipient: &ScriptBuf,
-        amount_sats: u64,
-        rate: FeeRate,
-        chosen: Option<&[OutPoint]>,
-    ) -> Result<Vec<OutPoint>, OnchainWalletError> {
-        let coins: Vec<LocalOutput> = self
-            .spendable_coins(state)
-            .into_iter()
-            .map(|(_, output)| output)
+        account: OnchainWalletAccount,
+        keychain: KeychainKind,
+        script: &ScriptBuf,
+    ) -> u64 {
+        state
+            .aggregate
+            .wallet(&account)
+            .and_then(|wallet| {
+                wallet
+                    .public_descriptor(keychain)
+                    .max_weight_to_satisfy()
+                    .ok()
+            })
+            .unwrap_or_else(|| bdk_wallet_aggregate::utxo::calculate_utxo_weight(script))
+            .to_wu()
+    }
+
+    fn coin(state: &WalletState, account: OnchainWalletAccount, output: &LocalOutput) -> Coin {
+        Coin {
+            outpoint: output.outpoint,
+            txout: output.txout.clone(),
+            satisfaction_wu: Self::satisfaction_wu(
+                state,
+                account,
+                output.keychain,
+                &output.txout.script_pubkey,
+            ),
+        }
+    }
+
+    /// The coin at `outpoint`, spent or not, when one of the accounts owns it.
+    fn coin_at(state: &WalletState, outpoint: OutPoint) -> Option<Coin> {
+        let txout = known_txout(&state.aggregate, outpoint)?;
+        let (account, keychain) =
+            state
+                .aggregate
+                .wallets()
+                .iter()
+                .find_map(|(account, wallet)| {
+                    wallet
+                        .derivation_of_spk(txout.script_pubkey.clone())
+                        .map(|(keychain, _)| (*account, keychain))
+                })?;
+        let satisfaction_wu = Self::satisfaction_wu(state, account, keychain, &txout.script_pubkey);
+        Some(Coin {
+            outpoint,
+            txout,
+            satisfaction_wu,
+        })
+    }
+
+    /// The change address of the next transaction: the lowest index of the primary
+    /// account's change keychain that no transaction pays which is confirmed, pending, held
+    /// or handed to a server with no settled outcome. A send that was refused or cancelled
+    /// took no index, so any number of them leaves no gap a restore from the seed would
+    /// stop at. An index a transaction that may be in the network pays is never given again.
+    fn next_change(&self, state: &WalletState) -> (ScriptBuf, OnchainWalletAccount, u32) {
+        let account = state.primary_account();
+        let wallet = state.aggregate.primary_wallet();
+        let mut used: HashSet<u32> = wallet
+            .list_output()
+            .filter(|output| output.keychain == KeychainKind::Internal)
+            .map(|output| output.derivation_index)
             .collect();
-        if let Some(chosen) = chosen {
-            if chosen.is_empty() {
-                return Err(OnchainWalletError::invalid_input(
-                    "no output is chosen to spend",
-                ));
+        let mut pays = |tx: &Transaction| {
+            for output in &tx.output {
+                if let Some((KeychainKind::Internal, index)) =
+                    wallet.derivation_of_spk(output.script_pubkey.clone())
+                {
+                    used.insert(index);
+                }
             }
-            let spendable: HashSet<OutPoint> = coins.iter().map(|coin| coin.outpoint).collect();
-            if chosen.iter().any(|outpoint| !spendable.contains(outpoint)) {
-                return Err(OnchainWalletError::UtxoNotSpendable);
-            }
-            return Ok(chosen.to_vec());
+        };
+        for row in state.sends.broadcasts.values() {
+            pays(&row.tx);
         }
-        if coins.is_empty() {
-            return Err(OnchainWalletError::InsufficientFunds);
+        for prepared in state.sends.prepared.values() {
+            pays(&prepared.tx);
         }
-        Self::select(
-            state,
-            coins,
-            recipient,
-            amount_sats,
-            rate,
-            CoinSelectionAlgorithm::BranchAndBound,
-        )
+        // A held transaction's index can be past what the wallet has derived so far.
+        used.extend(
+            state
+                .sends
+                .prepared
+                .values()
+                .filter_map(|prepared| prepared.change)
+                .filter(|(holder, _)| *holder == account)
+                .map(|(_, index)| index),
+        );
+        let index = (0..=MAX_DERIVATION_INDEX)
+            .find(|index| !used.contains(index))
+            .unwrap_or(0);
+        let script = wallet
+            .peek_address(KeychainKind::Internal, index)
+            .address
+            .script_pubkey();
+        (script, account, index)
+    }
+
+    /// The coins among the spendable ones that `chosen` names, in its order.
+    fn chosen_coins(
+        state: &WalletState,
+        spendable: &[(OnchainWalletAccount, LocalOutput)],
+        chosen: &[OutPoint],
+    ) -> Result<Vec<Coin>, OnchainWalletError> {
+        if chosen.is_empty() {
+            return Err(OnchainWalletError::invalid_input(
+                "no output is chosen to spend",
+            ));
+        }
+        chosen
+            .iter()
+            .map(|outpoint| {
+                spendable
+                    .iter()
+                    .find(|(_, output)| output.outpoint == *outpoint)
+                    .map(|(account, output)| Self::coin(state, *account, output))
+                    .ok_or(OnchainWalletError::UtxoNotSpendable)
+            })
+            .collect()
     }
 
     fn select(
@@ -774,187 +852,157 @@ impl OnchainWallet {
             })
     }
 
-    /// Builds the unsigned payment on the primary wallet, which also owns the change.
-    fn payment_psbt(
-        state: &mut WalletState,
-        recipient: &ScriptBuf,
-        amount_sats: u64,
-        rate: FeeRate,
-        inputs: &[OutPoint],
-    ) -> Result<Psbt, OnchainWalletError> {
-        let infos = state
-            .aggregate
-            .prepare_outpoints_for_psbt(inputs)
-            .map_err(|_| OnchainWalletError::UtxoNotSpendable)?;
-        let mut builder = state.aggregate.primary_wallet_mut().build_tx();
-        builder
-            .add_recipient(recipient.clone(), Amount::from_sat(amount_sats))
-            .fee_rate(rate);
-        bdk_wallet_aggregate::utxo::add_utxos_to_tx_builder(&mut builder, &infos)
-            .map_err(|_| OnchainWalletError::UtxoNotSpendable)?;
-        builder.manually_selected_only();
-        builder.finish().map_err(map_create_error)
-    }
-
-    /// Builds an unsigned transaction that sends all of `inputs`, less the fee, to
-    /// `destination`.
-    fn drain_psbt(
-        state: &mut WalletState,
-        destination: &ScriptBuf,
-        rate: FeeRate,
-        inputs: &[OutPoint],
-    ) -> Result<Psbt, OnchainWalletError> {
-        if inputs.is_empty() {
-            return Err(OnchainWalletError::NoSpendableOutputs);
-        }
-        // Building over thousands of inputs takes long. No signed input is lighter than
-        // this, so such a transaction is refused before it is built.
-        if (inputs.len() as u64).saturating_mul(MIN_SIGNED_INPUT_WEIGHT) > MAX_STANDARD_TX_WEIGHT {
-            return Err(OnchainWalletError::TransactionTooLarge);
-        }
-        let infos = state
-            .aggregate
-            .prepare_outpoints_for_psbt(inputs)
-            .map_err(|_| OnchainWalletError::UtxoNotSpendable)?;
-        let mut builder = state.aggregate.primary_wallet_mut().build_tx();
-        builder.drain_to(destination.clone()).fee_rate(rate);
-        bdk_wallet_aggregate::utxo::add_utxos_to_tx_builder(&mut builder, &infos)
-            .map_err(|_| OnchainWalletError::UtxoNotSpendable)?;
-        builder.manually_selected_only();
-        builder.finish().map_err(map_create_error)
-    }
-
-    /// Refuses a transaction that will be too heavy to relay, before its inputs are signed.
-    /// The signed weight is read from the fee, which was set for it at `rate`. A change too
-    /// small to make adds to the fee, so this can refuse a transaction a little under the
-    /// limit, and never passes one over it.
-    fn check_planned_weight(
-        state: &WalletState,
-        psbt: &Psbt,
-        rate: FeeRate,
-    ) -> Result<(), OnchainWalletError> {
-        let unsigned = psbt.unsigned_tx.weight().to_wu();
-        let planned = state
-            .aggregate
-            .calculate_fee_from_psbt(psbt)
-            .ok()
-            .zip(Some(rate.to_sat_per_kwu()).filter(|rate| *rate > 0))
-            .map_or(0, |(fee, rate)| {
-                u64::try_from(u128::from(fee) * 1000 / u128::from(rate)).unwrap_or(u64::MAX)
-            });
-        if unsigned.max(planned) > MAX_STANDARD_TX_WEIGHT {
-            return Err(OnchainWalletError::TransactionTooLarge);
-        }
-        Ok(())
-    }
-
-    /// Signs and checks a built transaction. On failure its change address is given back.
-    fn sign_and_verify(
-        state: &mut WalletState,
-        psbt: Psbt,
-        rate: FeeRate,
-        expect: &Expect<'_>,
-        kind: OnchainBroadcastKind,
-    ) -> Result<Built, OnchainWalletError> {
-        let unsigned = psbt.unsigned_tx.clone();
-        let signed = Self::check_planned_weight(state, &psbt, rate).and_then(|()| {
-            state
-                .aggregate
-                .sign_psbt_all(psbt)
-                .map_err(|_| OnchainWalletError::SigningFailed)
-        });
-        let built = signed.and_then(|tx| {
-            let (fee_sats, recipient_amount_sats) =
-                verify_built(&state.aggregate, &tx, rate, expect)?;
-            Ok(Built {
-                tx,
-                fee_sats,
-                recipient_amount_sats,
-                kind,
-                replaces: None,
-            })
-        });
-        if built.is_err() {
-            Self::cancel_built(state, &unsigned);
-        }
-        built
-    }
-
-    fn build_payment(
+    /// Lays out a payment of `amount_sats` to `recipient`: from the chosen coins exactly
+    /// when given, else from coins picked by Branch and Bound among those worth spending.
+    fn draft_payment(
         &self,
-        state: &mut WalletState,
+        state: &WalletState,
         recipient: &ScriptBuf,
         amount_sats: u64,
         rate: FeeRate,
         chosen: Option<&[OutPoint]>,
-    ) -> Result<Built, OnchainWalletError> {
-        let inputs = self.payment_inputs(state, recipient, amount_sats, rate, chosen)?;
-        let psbt = Self::payment_psbt(state, recipient, amount_sats, rate, &inputs)?;
-        Self::sign_and_verify(
-            state,
-            psbt,
+    ) -> Result<Draft, OnchainWalletError> {
+        let spendable = self.spendable_coins(state);
+        let payments = vec![TxOut {
+            value: Amount::from_sat(amount_sats),
+            script_pubkey: recipient.clone(),
+        }];
+        let (change_script, account, index) = self.next_change(state);
+        let rule = FeeRule {
             rate,
-            &Expect::Payment {
-                recipient,
-                amount: amount_sats,
-                chosen,
-            },
-            OnchainBroadcastKind::Send,
-        )
+            replaced_fee: None,
+        };
+        // Where the change sits says nothing about which output it is.
+        let change_at = usize::from(rand::random::<bool>());
+        let layout = |inputs: &[Coin]| {
+            build::plan(
+                inputs,
+                &payments,
+                Remainder::Change(&change_script),
+                change_at,
+                rule,
+            )
+        };
+
+        let (inputs, plan) = match chosen {
+            Some(chosen) => {
+                let inputs = Self::chosen_coins(state, &spendable, chosen)?;
+                let plan = layout(&inputs).map_err(|_| OnchainWalletError::InsufficientFunds)?;
+                (inputs, plan)
+            }
+            None => {
+                let worth: Vec<(Coin, &LocalOutput)> = spendable
+                    .iter()
+                    .map(|(account, output)| (Self::coin(state, *account, output), output))
+                    .filter(|(coin, _)| coin.is_economical(rate))
+                    .collect();
+                if worth.is_empty() {
+                    return Err(OnchainWalletError::InsufficientFunds);
+                }
+                let selected: HashSet<OutPoint> = Self::select(
+                    state,
+                    worth.iter().map(|(_, output)| (*output).clone()).collect(),
+                    recipient,
+                    amount_sats,
+                    rate,
+                    CoinSelectionAlgorithm::BranchAndBound,
+                )?
+                .into_iter()
+                .collect();
+                let (mut inputs, mut spare): (Vec<Coin>, Vec<Coin>) = worth
+                    .into_iter()
+                    .map(|(coin, _)| coin)
+                    .partition(|coin| selected.contains(&coin.outpoint));
+                // The selection sizes the transaction a little differently. Where its coins
+                // fall short of this layout, the largest of the others are added.
+                spare.sort_by_key(|coin| (std::cmp::Reverse(coin.value()), coin.outpoint));
+                let mut spare = spare.into_iter();
+                let plan = loop {
+                    match layout(&inputs) {
+                        Ok(plan) => break plan,
+                        Err(Short) => {
+                            inputs.push(spare.next().ok_or(OnchainWalletError::InsufficientFunds)?)
+                        }
+                    }
+                };
+                (inputs, plan)
+            }
+        };
+        let held = inputs.iter().map(|coin| coin.outpoint).collect();
+        let change = plan.remainder.map(|_| (account, index));
+        Ok(Draft {
+            inputs,
+            payments,
+            plan,
+            remainder: change_script,
+            remainder_required: false,
+            remainder_ours: true,
+            rate,
+            kind: OnchainBroadcastKind::Send,
+            replaces: None,
+            held,
+            change,
+            left_out: LeftOut::default(),
+        })
     }
 
-    fn build_drain(
+    /// Lays out a send of everything to `destination`: every spendable coin, or the chosen
+    /// ones, that brings more than its own fee at `rate`. The others are left where they
+    /// are and counted in the draft.
+    fn draft_drain(
         &self,
-        state: &mut WalletState,
+        state: &WalletState,
         destination: &ScriptBuf,
         rate: FeeRate,
-    ) -> Result<Built, OnchainWalletError> {
-        let inputs: Vec<OutPoint> = self
-            .spendable_coins(state)
-            .into_iter()
-            .map(|(_, output)| output.outpoint)
-            .collect();
-        let psbt = Self::drain_psbt(state, destination, rate, &inputs)?;
-        Self::sign_and_verify(
-            state,
-            psbt,
-            rate,
-            &Expect::Drain {
-                destination,
-                inputs: &inputs,
+        chosen: Option<&[OutPoint]>,
+    ) -> Result<Draft, OnchainWalletError> {
+        let spendable = self.spendable_coins(state);
+        let mut coins: Vec<Coin> = match chosen {
+            Some(chosen) => Self::chosen_coins(state, &spendable, chosen)?,
+            None => spendable
+                .iter()
+                .map(|(account, output)| Self::coin(state, *account, output))
+                .collect(),
+        };
+        if coins.is_empty() {
+            return Err(OnchainWalletError::NoSpendableOutputs);
+        }
+        coins.sort_by_key(|coin| coin.outpoint);
+        let (inputs, uneconomical): (Vec<Coin>, Vec<Coin>) =
+            coins.into_iter().partition(|coin| coin.is_economical(rate));
+        let left_out = LeftOut {
+            count: u32::try_from(uneconomical.len()).unwrap_or(u32::MAX),
+            sats: uneconomical
+                .iter()
+                .map(Coin::value)
+                .fold(0, u64::saturating_add),
+        };
+        let plan = build::plan(
+            &inputs,
+            &[],
+            Remainder::Required(destination),
+            0,
+            FeeRule {
+                rate,
+                replaced_fee: None,
             },
-            OnchainBroadcastKind::SendAll,
         )
-    }
-
-    /// The fee of an unsigned transaction, which is then dropped.
-    fn psbt_fee(
-        state: &mut WalletState,
-        psbt: Psbt,
-        rate: FeeRate,
-    ) -> Result<u64, OnchainWalletError> {
-        let fee = state
-            .aggregate
-            .calculate_fee_from_psbt(&psbt)
-            .map_err(|error| OnchainWalletError::internal(error.to_string()));
-        Self::cancel_built(state, &psbt.unsigned_tx);
-        Self::check_planned_weight(state, &psbt, rate)?;
-        fee
-    }
-
-    fn send_all_fee(
-        &self,
-        state: &mut WalletState,
-        destination: &ScriptBuf,
-        rate: FeeRate,
-    ) -> Result<u64, OnchainWalletError> {
-        let inputs: Vec<OutPoint> = self
-            .spendable_coins(state)
-            .into_iter()
-            .map(|(_, output)| output.outpoint)
-            .collect();
-        let psbt = Self::drain_psbt(state, destination, rate, &inputs)?;
-        Self::psbt_fee(state, psbt, rate)
+        .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
+        let held = inputs.iter().map(|coin| coin.outpoint).collect();
+        Ok(Draft {
+            inputs,
+            payments: Vec::new(),
+            plan,
+            remainder: destination.clone(),
+            remainder_required: true,
+            remainder_ours: false,
+            rate,
+            kind: OnchainBroadcastKind::SendAll,
+            replaces: None,
+            held,
+            change: None,
+            left_out,
+        })
     }
 
     /// The pending transaction `txid` with its fee, for a fee bump of either kind.
@@ -970,224 +1018,338 @@ impl OnchainWallet {
             return Err(OnchainWalletError::TransactionAlreadyConfirmed);
         }
         let fee = transaction_fee(&state.aggregate, &tx)
-            .ok_or_else(|| OnchainWalletError::internal("the transaction's fee is not known"))?;
+            .ok_or(OnchainWalletError::TransactionFeeUnknown)?;
         Ok((tx, fee))
     }
 
-    fn build_replacement(
+    /// The output of `original` a replacement takes its higher fee from: the one on a
+    /// change keychain, the largest when a payment to one of the wallet's own change
+    /// addresses makes it two, or the only output when that is this wallet's.
+    fn reducible_output(state: &WalletState, original: &Transaction) -> Option<usize> {
+        let change = original
+            .output
+            .iter()
+            .enumerate()
+            .filter(|(_, output)| is_our_change(&state.aggregate, &output.script_pubkey))
+            .max_by_key(|(index, output)| (output.value, *index))
+            .map(|(index, _)| index);
+        change.or_else(|| match original.output.as_slice() {
+            [only] if is_ours(&state.aggregate, &only.script_pubkey) => Some(0),
+            _ => None,
+        })
+    }
+
+    /// Lays out the replacement of the pending transaction `txid` at `rate`: the same
+    /// inputs and payments, the fee taken from its change. When that does not reach, the
+    /// largest confirmed coins worth spending at `rate` are added, and a change output is
+    /// made for what they leave when the original had none.
+    fn draft_replacement(
         &self,
-        state: &mut WalletState,
+        state: &WalletState,
         txid: Txid,
         rate: FeeRate,
-    ) -> Result<Built, OnchainWalletError> {
-        use bdk_wallet_aggregate::Error;
+    ) -> Result<Draft, OnchainWalletError> {
         let (original, original_fee) = match Self::pending_transaction(state, txid) {
             // A transaction with an input of someone else's has no fee the wallet knows.
-            Err(OnchainWalletError::Internal { .. }) => {
+            Err(OnchainWalletError::TransactionFeeUnknown) => {
                 return Err(OnchainWalletError::TransactionNotOwned)
             }
             other => other?,
         };
+        let mut inputs = Vec::with_capacity(original.input.len());
         for input in &original.input {
-            let ours = known_txout(&state.aggregate, input.previous_output)
-                .is_some_and(|prevout| is_ours(&state.aggregate, &prevout.script_pubkey));
-            if !ours {
-                return Err(OnchainWalletError::TransactionNotOwned);
-            }
+            let coin = Self::coin_at(state, input.previous_output)
+                .ok_or(OnchainWalletError::TransactionNotOwned)?;
+            inputs.push(coin);
         }
         if !original.is_explicitly_rbf() {
             return Err(OnchainWalletError::TransactionNotReplaceable);
         }
-        // Replacing it would cancel whatever spends its outputs, a payment maybe.
-        if has_counted_spender(&state.aggregate, txid, original.output.len()) {
-            return Err(OnchainWalletError::TransactionNotReplaceable);
+        // Replacing it would cancel whatever spends its outputs, a payment maybe. The fee
+        // of the last transaction in that chain can be raised instead.
+        if let Some(descendant_txid) = last_descendant(&state.aggregate, &original) {
+            return Err(OnchainWalletError::TransactionHasDescendant {
+                descendant_txid: descendant_txid.to_string(),
+            });
         }
         // As BDK and the relay rules: at least 1 sat/vB above what it pays now.
-        let original_weight = original.weight().to_wu();
-        let min_sat_per_kwu = rate_of(original_fee, original_weight)
+        let min_sat_per_kwu = rate_of(original_fee, original.weight().to_wu())
             .saturating_add(MIN_FEE_RATE_SAT_PER_KWU)
             .saturating_add(1);
         if rate.to_sat_per_kwu() < min_sat_per_kwu {
             return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
         }
-        let has_change = original
+
+        let reducible = Self::reducible_output(state, &original);
+        let payments: Vec<TxOut> = original
             .output
             .iter()
-            .any(|output| is_our_change(&state.aggregate, &output.script_pubkey));
-
-        let excluded = self.unspendable_outpoints(state);
-        let (tx, _) = state
-            .aggregate
-            .build_rbf_excluding(txid, rate, &excluded)
-            .map_err(|error| match error {
-                Error::InsufficientFunds | Error::NoSpendableOutputs if !has_change => {
-                    OnchainWalletError::NoChangeOutput
-                }
-                Error::InsufficientFunds | Error::NoSpendableOutputs => {
-                    OnchainWalletError::InsufficientFunds
-                }
-                Error::InvalidFeeRate => {
-                    OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }
-                }
-                Error::TransactionNotFound => OnchainWalletError::TransactionNotFound,
-                Error::TransactionAlreadyConfirmed => {
-                    OnchainWalletError::TransactionAlreadyConfirmed
-                }
-                Error::OnchainTxSigningFailed => OnchainWalletError::SigningFailed,
-                _ => OnchainWalletError::internal("the replacement could not be built"),
-            })?;
-        let verified = verify_built(
-            &state.aggregate,
-            &tx,
-            rate,
-            &Expect::Replacement {
-                original: &original,
-                original_fee,
-            },
-        );
-        match verified {
-            Ok((fee_sats, recipient_amount_sats)) => Ok(Built {
-                tx,
-                fee_sats,
-                recipient_amount_sats,
-                kind: OnchainBroadcastKind::FeeBump,
-                replaces: Some(txid),
-            }),
-            Err(error) => {
-                Self::cancel_built(state, &tx);
-                Err(error)
+            .enumerate()
+            .filter(|(index, _)| Some(*index) != reducible)
+            .map(|(_, output)| output.clone())
+            .collect();
+        let (remainder, remainder_at, mut change) = match reducible {
+            Some(index) => (original.output[index].script_pubkey.clone(), index, None),
+            None => {
+                let (script, account, index) = self.next_change(state);
+                let at = rand::random::<usize>() % (payments.len() + 1);
+                (script, at, Some((account, index)))
             }
+        };
+        let rule = FeeRule {
+            rate,
+            replaced_fee: Some(original_fee),
+        };
+        // Relay rules let a replacement add confirmed coins only.
+        let mut spare: Vec<Coin> = self
+            .spendable_coins(state)
+            .iter()
+            .filter(|(_, output)| output.chain_position.is_confirmed())
+            .map(|(account, output)| Self::coin(state, *account, output))
+            .filter(|coin| coin.is_economical(rate))
+            .collect();
+        spare.sort_by_key(|coin| (std::cmp::Reverse(coin.value()), coin.outpoint));
+        let mut spare = spare.into_iter();
+        let mut held = Vec::new();
+        let plan = loop {
+            let remainder = if payments.is_empty() {
+                Remainder::Required(&remainder)
+            } else {
+                Remainder::Change(&remainder)
+            };
+            match build::plan(&inputs, &payments, remainder, remainder_at, rule) {
+                Ok(plan) => break plan,
+                Err(Short) => match spare.next() {
+                    Some(coin) => {
+                        held.push(coin.outpoint);
+                        inputs.push(coin);
+                    }
+                    None if reducible.is_some() => {
+                        return Err(OnchainWalletError::InsufficientFunds)
+                    }
+                    None => return Err(OnchainWalletError::NoChangeOutput),
+                },
+            }
+        };
+        if plan.remainder.is_none() {
+            change = None;
         }
+        Ok(Draft {
+            inputs,
+            remainder_required: payments.is_empty(),
+            payments,
+            plan,
+            remainder,
+            remainder_ours: true,
+            rate,
+            kind: OnchainBroadcastKind::FeeBump,
+            replaces: Some((txid, original_fee)),
+            held,
+            change,
+            left_out: LeftOut::default(),
+        })
     }
 
     /// The outputs of the pending transaction `parent` that a child can spend: this wallet's,
     /// unspent and not held. An incoming payment counts whether or not the wallet spends
     /// unconfirmed coins of others otherwise: speeding it up is what the caller asked for.
-    fn cpfp_inputs(state: &WalletState, parent: Txid) -> Vec<LocalOutput> {
-        let mut outputs = Vec::new();
-        for wallet in state.aggregate.wallets().values() {
-            outputs.extend(wallet.list_unspent().filter(|output| {
-                output.outpoint.txid == parent
-                    && !output.is_spent
-                    && !state.sends.reserved.contains_key(&output.outpoint)
-            }));
+    fn cpfp_inputs(state: &WalletState, parent: Txid) -> Vec<Coin> {
+        let mut coins = Vec::new();
+        for (account, wallet) in state.aggregate.wallets() {
+            coins.extend(
+                wallet
+                    .list_unspent()
+                    .filter(|output| {
+                        output.outpoint.txid == parent
+                            && !output.is_spent
+                            && !state.sends.reserved.contains_key(&output.outpoint)
+                    })
+                    .map(|output| Self::coin(state, *account, &output)),
+            );
         }
-        outputs.sort_by_key(|output| output.outpoint);
-        outputs.dedup_by_key(|output| output.outpoint);
-        outputs
+        coins.sort_by_key(|coin| coin.outpoint);
+        coins.dedup_by_key(|coin| coin.outpoint);
+        coins
     }
 
-    /// What a child spending `inputs` to `destination` weighs once signed, give or take a
-    /// few units.
-    fn child_weight(
+    /// Lays out a child that spends this wallet's outputs of the pending transaction
+    /// `parent` into one output, at `rate` for the child itself.
+    fn draft_child(
+        &self,
         state: &WalletState,
-        inputs: &[LocalOutput],
-        destination: &ScriptBuf,
-    ) -> Result<u64, OnchainWalletError> {
-        let infos = state
-            .aggregate
-            .prepare_utxos_for_psbt(inputs)
-            .map_err(|_| OnchainWalletError::UtxoNotSpendable)?;
-        let output = TxOut {
-            value: Amount::ZERO,
-            script_pubkey: destination.clone(),
-        };
-        // Version, lock time, the two counts and the segwit marker, then the output.
-        let mut weight = Weight::from_wu(42) + output.weight();
-        for info in &infos {
-            weight = weight + bitcoin::TxIn::default().segwit_weight() + info.weight;
-        }
-        Ok(weight.to_wu())
-    }
-
-    fn cpfp_destination(
-        &self,
-        state: &mut WalletState,
-        destination: Option<&ScriptBuf>,
-    ) -> ScriptBuf {
-        match destination {
-            Some(destination) => destination.clone(),
-            None => {
-                // Marked used so two children built at once get two addresses; cancelling
-                // the child unmarks it.
-                let wallet = state.aggregate.primary_wallet_mut();
-                let info = wallet.next_unused_address(KeychainKind::Internal);
-                wallet.mark_used(KeychainKind::Internal, info.index);
-                info.address.script_pubkey()
-            }
-        }
-    }
-
-    fn build_child(
-        &self,
-        state: &mut WalletState,
         parent: Txid,
         rate: FeeRate,
         destination: Option<&ScriptBuf>,
-    ) -> Result<Built, OnchainWalletError> {
-        Self::pending_transaction(state, parent)
-            .map(|_| ())
-            .or_else(|error| match error {
-                // The child needs the parent pending, not its fee.
-                OnchainWalletError::Internal { .. } => Ok(()),
-                other => Err(other),
-            })?;
+    ) -> Result<Draft, OnchainWalletError> {
+        match Self::pending_transaction(state, parent) {
+            // The child needs the parent pending, not its fee.
+            Ok(_) | Err(OnchainWalletError::TransactionFeeUnknown) => {}
+            Err(error) => return Err(error),
+        }
         let inputs = Self::cpfp_inputs(state, parent);
         if inputs.is_empty() {
             return Err(OnchainWalletError::NoSpendableOutputs);
         }
-        let outpoints: Vec<OutPoint> = inputs.iter().map(|output| output.outpoint).collect();
-        let destination = self.cpfp_destination(state, destination);
-        let psbt = match Self::drain_psbt(state, &destination, rate, &outpoints) {
-            Ok(psbt) => psbt,
-            Err(error) => {
-                Self::unmark_change(state, &destination);
-                return Err(error);
+        let (remainder, change) = match destination {
+            Some(destination) => (destination.clone(), None),
+            None => {
+                let (script, account, index) = self.next_change(state);
+                (script, Some((account, index)))
             }
         };
-        Self::sign_and_verify(
-            state,
-            psbt,
-            rate,
-            &Expect::Drain {
-                destination: &destination,
-                inputs: &outpoints,
+        let plan = build::plan(
+            &inputs,
+            &[],
+            Remainder::Required(&remainder),
+            0,
+            FeeRule {
+                rate,
+                replaced_fee: None,
             },
-            OnchainBroadcastKind::Cpfp,
         )
+        .map_err(|_| OnchainWalletError::InsufficientFunds)?;
+        let held = inputs.iter().map(|coin| coin.outpoint).collect();
+        Ok(Draft {
+            inputs,
+            payments: Vec::new(),
+            plan,
+            remainder_ours: change.is_some(),
+            remainder,
+            remainder_required: true,
+            rate,
+            kind: OnchainBroadcastKind::Cpfp,
+            replaces: None,
+            held,
+            change,
+            left_out: LeftOut::default(),
+        })
     }
 
-    /// Gives back a change address that was taken for a transaction that was not built.
-    fn unmark_change(state: &mut WalletState, script: &ScriptBuf) {
-        for wallet in state.aggregate.wallets_mut().values_mut() {
-            if let Some((keychain, index)) = wallet.derivation_of_spk(script.clone()) {
-                wallet.unmark_used(keychain, index);
+    /// Makes the account derive its change keychain up to the index a transaction takes.
+    fn derive_change(state: &mut WalletState, change: Option<(OnchainWalletAccount, u32)>) {
+        let Some((account, index)) = change else {
+            return;
+        };
+        if let Some(wallet) = state.aggregate.wallets_mut().get_mut(&account) {
+            let revealed = wallet.derivation_index(KeychainKind::Internal);
+            if revealed.is_none_or(|revealed| revealed < index) {
+                let _ = wallet
+                    .reveal_addresses_to(KeychainKind::Internal, index)
+                    .count();
             }
         }
     }
 
-    /// The child rate that brings `parent` and its child to `target` together.
+    /// Signs a draft and checks the signed transaction against it.
+    fn finish(state: &mut WalletState, draft: Draft) -> Result<Built, OnchainWalletError> {
+        draft.check_weight()?;
+        // With more sends held than the wallet derives addresses ahead, the change address
+        // is one it does not know yet.
+        let known = state
+            .aggregate
+            .wallets()
+            .values()
+            .any(|wallet| wallet.is_mine(draft.remainder.clone()));
+        if draft.change.is_some() && !known {
+            Self::derive_change(state, draft.change);
+        }
+        let unsigned = build::unsigned(&draft.inputs, &draft.plan, tip_height(&state.aggregate));
+        let tx = state
+            .aggregate
+            .sign_owned_inputs(unsigned)
+            .map_err(|_| OnchainWalletError::SigningFailed)?;
+        let outpoints: Vec<OutPoint> = draft.inputs.iter().map(|coin| coin.outpoint).collect();
+        let (fee_sats, recipient_amount_sats) = verify_built(
+            &state.aggregate,
+            &tx,
+            &Expect {
+                payments: &draft.payments,
+                inputs: &outpoints,
+                remainder: &draft.remainder,
+                remainder_required: draft.remainder_required,
+                remainder_ours: draft.remainder_ours,
+                rate: draft.rate,
+                replaced_fee: draft.replaces.map(|(_, fee)| fee),
+            },
+        )?;
+        Ok(Built {
+            tx,
+            fee_sats,
+            recipient_amount_sats,
+            kind: draft.kind,
+            replaces: draft.replaces.map(|(txid, _)| txid),
+            held: draft.held,
+            change: draft.change,
+            left_out: draft.left_out,
+        })
+    }
+
+    /// The fee and weight of `parent` and of its unconfirmed ancestors whose fees the
+    /// wallet knows: what a child has to lift. An ancestor paid by inputs the wallet does
+    /// not know is left out, with everything above it.
+    fn package(state: &WalletState, parent: &Transaction, parent_fee: u64) -> (u64, u64) {
+        let mut fee = parent_fee;
+        let mut weight = parent.weight().to_wu();
+        let mut seen: HashSet<Txid> = HashSet::from([parent.compute_txid()]);
+        let mut queue: Vec<Txid> = parent
+            .input
+            .iter()
+            .map(|input| input.previous_output.txid)
+            .collect();
+        while let Some(txid) = queue.pop() {
+            if seen.len() > MAX_PACKAGE_ANCESTORS || !seen.insert(txid) {
+                continue;
+            }
+            let Some(ancestor) = state.aggregate.find_tx(txid) else {
+                continue;
+            };
+            if tx_state(&state.aggregate, &ancestor) != TxState::Pending {
+                continue;
+            }
+            let Some(ancestor_fee) = transaction_fee(&state.aggregate, &ancestor) else {
+                continue;
+            };
+            fee = fee.saturating_add(ancestor_fee);
+            weight = weight.saturating_add(ancestor.weight().to_wu());
+            queue.extend(
+                ancestor
+                    .input
+                    .iter()
+                    .map(|input| input.previous_output.txid),
+            );
+        }
+        (fee, weight)
+    }
+
+    /// The child rate that brings `parent`, its known unconfirmed ancestors and the child
+    /// to `target` together. The child is sized for `destination`, or a change address.
     fn cpfp_rate_for_target(
         &self,
         state: &WalletState,
         parent: Txid,
         target: OnchainFeeRate,
+        destination: Option<&ScriptBuf>,
     ) -> Result<OnchainFeeRate, OnchainWalletError> {
         let (parent_tx, parent_fee) = Self::pending_transaction(state, parent)?;
         let inputs = Self::cpfp_inputs(state, parent);
         if inputs.is_empty() {
             return Err(OnchainWalletError::NoSpendableOutputs);
         }
-        let destination = state
-            .aggregate
-            .primary_wallet()
-            .peek_address(KeychainKind::Internal, 0)
-            .address
-            .script_pubkey();
-        let child_weight = Self::child_weight(state, &inputs, &destination)?;
+        let script = match destination {
+            Some(destination) => destination.clone(),
+            None => self.next_change(state).0,
+        };
+        let child_weight = build::signed_weight(
+            &inputs,
+            &[TxOut {
+                value: Amount::ZERO,
+                script_pubkey: script,
+            }],
+        );
+        let (package_fee, package_weight) = Self::package(state, &parent_tx, parent_fee);
         let sat_per_kwu = cpfp_child_rate(
-            parent_fee,
-            parent_tx.weight().to_wu(),
+            package_fee,
+            package_weight,
             child_weight,
             target.sat_per_kwu,
         )
@@ -1202,39 +1364,43 @@ impl OnchainWallet {
 
     // ── Holding coins ───────────────────────────────────────────────────
 
-    /// Holds the inputs of a built transaction, so no other send picks them, and keeps the
-    /// transaction until it is broadcast, cancelled or expired.
+    /// Holds the coins a built transaction takes, so no other send picks them, and keeps
+    /// the transaction until it is broadcast, cancelled or expired.
     fn hold(
         state: &mut WalletState,
         built: Built,
         one_shot: bool,
     ) -> Result<(u64, PreparedSummary), OnchainWalletError> {
-        let inputs: Vec<OutPoint> = built
-            .tx
-            .input
-            .iter()
-            .map(|input| input.previous_output)
-            .collect();
-        // Selection never offers a held coin. A second fee bump of one transaction would
-        // spend the same inputs as the first, and is refused here.
-        if inputs
+        // Selection never offers a held coin, so this only fails on a bug.
+        if built
+            .held
             .iter()
             .any(|outpoint| state.sends.reserved.contains_key(outpoint))
         {
-            Self::cancel_built(state, &built.tx);
             return Err(OnchainWalletError::UtxoNotSpendable);
         }
         let id = state.sends.next_id;
         state.sends.next_id += 1;
-        for outpoint in &inputs {
+        for outpoint in &built.held {
             state.sends.reserved.insert(*outpoint, id);
         }
         let txid = built.tx.compute_txid();
+        let weight_units = built.tx.weight().to_wu();
         let summary = PreparedSummary {
             txid,
-            inputs,
+            inputs: built
+                .tx
+                .input
+                .iter()
+                .map(|input| input.previous_output)
+                .collect(),
             recipient_amount_sats: built.recipient_amount_sats,
             mining_fee_sats: built.fee_sats,
+            weight_units,
+            fee_rate: OnchainFeeRate {
+                sat_per_kwu: rate_of(built.fee_sats, weight_units),
+            },
+            left_out: built.left_out,
         };
         state.sends.prepared.insert(
             id,
@@ -1244,6 +1410,7 @@ impl OnchainWallet {
                 kind: built.kind,
                 replaces: built.replaces,
                 fee_sats: built.fee_sats,
+                change: built.change,
                 created_at: now_secs(),
                 // A send that is broadcast right away has no time to expire in.
                 dispatching: one_shot,
@@ -1256,11 +1423,12 @@ impl OnchainWallet {
     fn prepare(
         &self,
         one_shot: bool,
-        build: impl FnOnce(&Self, &mut WalletState) -> Result<Built, OnchainWalletError>,
+        build: impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
     ) -> Result<(u64, PreparedSummary), OnchainWalletError> {
         self.with_state(|state| {
             self.purge_expired(state);
-            let built = build(self, state)?;
+            let draft = build(self, state)?;
+            let built = Self::finish(state, draft)?;
             Self::hold(state, built, one_shot)
         })
     }
@@ -1337,8 +1505,10 @@ impl OnchainWallet {
         last_seen
     }
 
-    /// Checks that a held transaction can still be sent: its coins are still held for it
-    /// and still unspent, or spent only by the transaction it replaces.
+    /// Checks that a held transaction can still be sent: the transaction it replaces is
+    /// still pending with nothing spending its outputs, and every other coin is still held
+    /// for it and unspent. Of several fee bumps prepared for one transaction, the first to
+    /// be broadcast passes; the others find their original replaced.
     fn check_sendable(
         state: &WalletState,
         id: u64,
@@ -1364,6 +1534,9 @@ impl OnchainWallet {
         };
         for input in &prepared.tx.input {
             let outpoint = input.previous_output;
+            if replaced.contains(&outpoint) {
+                continue;
+            }
             if state.sends.reserved.get(&outpoint) != Some(&id) {
                 return Err(OnchainWalletError::InputsAlreadySpent);
             }
@@ -1372,7 +1545,7 @@ impl OnchainWallet {
                 .wallets()
                 .values()
                 .any(|wallet| wallet.get_utxo(outpoint).is_some_and(|utxo| !utxo.is_spent));
-            if !unspent && !replaced.contains(&outpoint) {
+            if !unspent {
                 return Err(OnchainWalletError::InputsAlreadySpent);
             }
         }
@@ -1385,7 +1558,7 @@ impl OnchainWallet {
     fn record_before_broadcast(
         &self,
         id: u64,
-    ) -> Result<(Arc<Transaction>, Option<Txid>, u64), OnchainWalletError> {
+    ) -> Result<(Arc<Transaction>, Option<Txid>, u64, u64), OnchainWalletError> {
         self.with_state(|state| {
             let prepared = state
                 .sends
@@ -1395,12 +1568,14 @@ impl OnchainWallet {
             let recorded = Self::record(state, id, &prepared);
             // Recorded, its coins are spent in the wallets; refused, they are free again.
             state.sends.release(id);
-            if recorded.is_err() {
-                Self::cancel_built(state, &prepared.tx);
-            }
             let last_seen = recorded?;
             state.sends.in_flight.insert(prepared.txid);
-            Ok((Arc::clone(&prepared.tx), prepared.replaces, last_seen))
+            Ok((
+                Arc::clone(&prepared.tx),
+                prepared.replaces,
+                last_seen,
+                prepared.fee_sats,
+            ))
         })
     }
 
@@ -1430,6 +1605,8 @@ impl OnchainWallet {
             ));
         }
 
+        // The change address is the wallet's from here on, whatever the server says.
+        Self::derive_change(state, prepared.change);
         let now = now_secs();
         let last_seen = Self::last_seen_for(&state.aggregate, &prepared.tx, now);
         for wallet in state.aggregate.wallets_mut().values_mut() {
@@ -1481,21 +1658,11 @@ impl OnchainWallet {
         tx: &Transaction,
         replaces: Option<Txid>,
         last_seen: u64,
+        fee_sats: u64,
         reply: BroadcastReply,
     ) -> OnchainSendResult {
         let txid = tx.compute_txid();
-        let result = match reply {
-            BroadcastReply::Accepted => OnchainSendResult::Accepted {
-                txid: txid.to_string(),
-            },
-            BroadcastReply::Rejected(reason) => OnchainSendResult::Rejected {
-                txid: txid.to_string(),
-                reason,
-            },
-            BroadcastReply::Unknown => OnchainSendResult::Unknown {
-                txid: txid.to_string(),
-            },
-        };
+        let result = send_result(txid, Some(fee_sats), reply);
         let recorded = self.with_state(|state| {
             state.sends.in_flight.remove(&txid);
             let Some(mut row) = state.sends.broadcasts.get(&txid).cloned() else {
@@ -1620,23 +1787,23 @@ impl OnchainWallet {
             }
         };
 
-        let (tx, replaces, last_seen) = self
+        let (tx, replaces, last_seen, fee_sats) = self
             .record_before_broadcast(id)
             .map_err(|error| (error, false))?;
         let reply = self.hand_over(&source, generation, &tx);
-        Ok(self.record_after_broadcast(&tx, replaces, last_seen, reply))
+        Ok(self.record_after_broadcast(&tx, replaces, last_seen, fee_sats, reply))
     }
 
     fn send_now(
         &self,
-        build: impl FnOnce(&Self, &mut WalletState) -> Result<Built, OnchainWalletError>,
+        build: impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
     ) -> Result<OnchainSendResult, OnchainWalletError> {
         let (id, _) = self.prepare(true, build)?;
         self.dispatch(id, true).map_err(|(error, _)| error)
     }
 
     fn rebroadcast_blocking(&self, txid: Txid) -> Result<OnchainSendResult, OnchainWalletError> {
-        let tx = self.read_state(|state| {
+        let (tx, fee_sats) = self.read_state(|state| {
             let tx = match state.sends.broadcasts.get(&txid) {
                 Some(row) => row.tx.as_ref().clone(),
                 None => state
@@ -1644,8 +1811,9 @@ impl OnchainWallet {
                     .find_tx(txid)
                     .ok_or(OnchainWalletError::TransactionNotFound)?,
             };
+            let fee_sats = transaction_fee(&state.aggregate, &tx);
             match tx_state(&state.aggregate, &tx) {
-                TxState::Pending => Ok(tx),
+                TxState::Pending => Ok((tx, fee_sats)),
                 TxState::Confirmed => Err(OnchainWalletError::TransactionAlreadyConfirmed),
                 TxState::Conflicted { .. } => Err(OnchainWalletError::InputsAlreadySpent),
                 TxState::Evicted | TxState::NotKnown => {
@@ -1685,12 +1853,7 @@ impl OnchainWallet {
             log::warn!("onchain wallet: a rebroadcast's outcome was not stored");
             log::debug!("onchain wallet: outcome not stored: {error}");
         }
-        let txid = txid.to_string();
-        Ok(match reply {
-            BroadcastReply::Accepted => OnchainSendResult::Accepted { txid },
-            BroadcastReply::Rejected(reason) => OnchainSendResult::Rejected { txid, reason },
-            BroadcastReply::Unknown => OnchainSendResult::Unknown { txid },
-        })
+        Ok(send_result(txid, fee_sats, reply))
     }
 
     // ── Settling broadcasts in a sync ───────────────────────────────────
@@ -1836,11 +1999,8 @@ impl OnchainWallet {
         self.with_state(|state| {
             self.purge_expired(state);
             let fee = self
-                .payment_inputs(state, &recipient, amount_sats, rate, chosen.as_deref())
-                .and_then(|inputs| {
-                    Self::payment_psbt(state, &recipient, amount_sats, rate, &inputs)
-                })
-                .and_then(|psbt| Self::psbt_fee(state, psbt, rate));
+                .draft_payment(state, &recipient, amount_sats, rate, chosen.as_deref())
+                .and_then(|draft| draft.check_weight().map(|()| draft.plan.fee));
             match fee {
                 // As ldk-node: an amount the balance covers but not with its fee on top is
                 // a "send everything", and costs what that costs.
@@ -1853,23 +2013,34 @@ impl OnchainWallet {
                     if amount_sats > spendable {
                         return Err(OnchainWalletError::InsufficientFunds);
                     }
-                    self.send_all_fee(state, &recipient, rate)
+                    let draft = self.draft_drain(state, &recipient, rate, None)?;
+                    draft.check_weight()?;
+                    Ok(draft.plan.fee)
                 }
                 other => other,
             }
         })
     }
 
-    fn send_all_fee_blocking(
+    fn send_all_quote_blocking(
         &self,
         address: &str,
         rate: OnchainFeeRate,
-    ) -> Result<u64, OnchainWalletError> {
+        utxos: Option<Vec<OnchainOutPoint>>,
+    ) -> Result<OnchainSendAllQuote, OnchainWalletError> {
         let destination = self.parse_address(address)?;
         let rate = fee_rate(rate)?;
+        let chosen = utxos.as_deref().map(parse_outpoints).transpose()?;
         self.with_state(|state| {
             self.purge_expired(state);
-            self.send_all_fee(state, &destination, rate)
+            let draft = self.draft_drain(state, &destination, rate, chosen.as_deref())?;
+            draft.check_weight()?;
+            Ok(OnchainSendAllQuote {
+                fee_sats: draft.plan.fee,
+                recipient_amount_sats: draft.recipient_amount(),
+                left_out_inputs: draft.left_out.count,
+                left_out_sats: draft.left_out.sats,
+            })
         })
     }
 
@@ -1881,30 +2052,72 @@ impl OnchainWallet {
         rate: OnchainFeeRate,
         utxos: Option<Vec<OnchainOutPoint>>,
     ) -> Result<
-        impl FnOnce(&Self, &mut WalletState) -> Result<Built, OnchainWalletError>,
+        impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
         OnchainWalletError,
     > {
         let recipient = self.parse_address(address)?;
         Self::check_amount(&recipient, amount_sats)?;
         let rate = fee_rate(rate)?;
         let chosen = utxos.as_deref().map(parse_outpoints).transpose()?;
-        Ok(move |wallet: &Self, state: &mut WalletState| {
-            wallet.build_payment(state, &recipient, amount_sats, rate, chosen.as_deref())
+        Ok(move |wallet: &Self, state: &WalletState| {
+            wallet.draft_payment(state, &recipient, amount_sats, rate, chosen.as_deref())
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn drain_builder(
         &self,
         address: &str,
         rate: OnchainFeeRate,
+        utxos: Option<Vec<OnchainOutPoint>>,
     ) -> Result<
-        impl FnOnce(&Self, &mut WalletState) -> Result<Built, OnchainWalletError>,
+        impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
         OnchainWalletError,
     > {
         let destination = self.parse_address(address)?;
         let rate = fee_rate(rate)?;
-        Ok(move |wallet: &Self, state: &mut WalletState| {
-            wallet.build_drain(state, &destination, rate)
+        let chosen = utxos.as_deref().map(parse_outpoints).transpose()?;
+        Ok(move |wallet: &Self, state: &WalletState| {
+            wallet.draft_drain(state, &destination, rate, chosen.as_deref())
+        })
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn replacement_builder(
+        &self,
+        txid: &str,
+        rate: OnchainFeeRate,
+    ) -> Result<
+        impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
+        OnchainWalletError,
+    > {
+        let txid = parse_txid(txid)?;
+        let rate = fee_rate(rate)?;
+        Ok(move |wallet: &Self, state: &WalletState| wallet.draft_replacement(state, txid, rate))
+    }
+
+    /// Without a rate, asks the server for one, with no lock held.
+    #[allow(clippy::type_complexity)]
+    fn child_builder(
+        &self,
+        txid: &str,
+        rate: Option<OnchainFeeRate>,
+        destination_address: Option<&str>,
+    ) -> Result<
+        impl FnOnce(&Self, &WalletState) -> Result<Draft, OnchainWalletError>,
+        OnchainWalletError,
+    > {
+        let parent = parse_txid(txid)?;
+        let destination = destination_address
+            .map(|address| self.parse_address(address))
+            .transpose()?;
+        let rate = match rate {
+            Some(rate) => rate,
+            None => self.cpfp_rate_blocking(parent, true, destination.as_ref())?,
+        };
+        let rate = fee_rate(rate)?;
+        Ok(move |wallet: &Self, state: &WalletState| {
+            wallet.draft_child(state, parent, rate, destination.as_ref())
         })
     }
 
@@ -1938,6 +2151,7 @@ impl OnchainWallet {
         &self,
         parent: Txid,
         urgent: bool,
+        destination: Option<&ScriptBuf>,
     ) -> Result<OnchainFeeRate, OnchainWalletError> {
         // Checked before the server is asked, so a wrong txid fails without the network.
         self.read_state(|state| {
@@ -1958,7 +2172,7 @@ impl OnchainWallet {
             .next()
             .flatten()
             .ok_or(OnchainWalletError::FeeEstimateUnavailable)?;
-        self.read_state(|state| self.cpfp_rate_for_target(state, parent, target))
+        self.read_state(|state| self.cpfp_rate_for_target(state, parent, target, destination))
     }
 
     fn pending_broadcasts_blocking(
@@ -2015,32 +2229,26 @@ impl OnchainWallet {
         check: &VerifyForTest,
     ) -> Result<(u64, u64), OnchainWalletError> {
         let rate = fee_rate(rate)?;
-        let expect = match check {
-            VerifyForTest::Payment {
-                recipient,
-                amount,
-                chosen,
-            } => Expect::Payment {
-                recipient,
-                amount: *amount,
-                chosen: chosen.as_deref(),
-            },
-            VerifyForTest::Drain {
-                destination,
-                inputs,
-            } => Expect::Drain {
-                destination,
-                inputs,
-            },
-            VerifyForTest::Replacement {
-                original,
-                original_fee,
-            } => Expect::Replacement {
-                original,
-                original_fee: *original_fee,
-            },
+        let expect = Expect {
+            payments: &check.payments,
+            inputs: &check.inputs,
+            remainder: &check.remainder,
+            remainder_required: check.remainder_required,
+            remainder_ours: check.remainder_ours,
+            rate,
+            replaced_fee: check.replaced_fee,
         };
-        self.read_state(|state| verify_built(&state.aggregate, tx, rate, &expect))
+        self.read_state(|state| verify_built(&state.aggregate, tx, &expect))
+    }
+
+    /// The change address the next send would take, for tests.
+    #[cfg(test)]
+    pub(in super::super) fn next_change_for_test(&self) -> (ScriptBuf, u32) {
+        self.read_state(|state| {
+            let (script, _, index) = self.next_change(state);
+            Ok((script, index))
+        })
+        .unwrap()
     }
 
     /// Held coins and prepared sends, for tests that check nothing leaks.
@@ -2128,14 +2336,34 @@ impl OnchainWallet {
         .await
     }
 
-    /// The fee of sending every spendable coin to `address`.
+    /// The fee of sending every spendable coin to `address`, or every one of
+    /// `utxos_to_spend`. Coins that cost more in fee than they hold are not sent and not
+    /// paid for; [`Self::quote_send_all`] says how many those are.
     pub async fn calculate_send_all_fee(
         self: Arc<Self>,
         address: String,
         fee_rate: OnchainFeeRate,
+        utxos_to_spend: Option<Vec<OnchainOutPoint>>,
     ) -> Result<u64, OnchainWalletError> {
         self.call("onchain wallet send all fee", move |wallet| {
-            wallet.send_all_fee_blocking(&address, fee_rate)
+            wallet
+                .send_all_quote_blocking(&address, fee_rate, utxos_to_spend)
+                .map(|quote| quote.fee_sats)
+        })
+        .await
+    }
+
+    /// What sending every spendable coin to `address` comes to, or every one of
+    /// `utxos_to_spend`: the fee, what arrives, and the coins left where they are because
+    /// each costs more in fee at `fee_rate` than it holds. Nothing is held.
+    pub async fn quote_send_all(
+        self: Arc<Self>,
+        address: String,
+        fee_rate: OnchainFeeRate,
+        utxos_to_spend: Option<Vec<OnchainOutPoint>>,
+    ) -> Result<OnchainSendAllQuote, OnchainWalletError> {
+        self.call("onchain wallet send all quote", move |wallet| {
+            wallet.send_all_quote_blocking(&address, fee_rate, utxos_to_spend)
         })
         .await
     }
@@ -2156,14 +2384,17 @@ impl OnchainWallet {
         .await
     }
 
-    /// Sends every spendable coin to `address`, less the fee.
+    /// Sends every spendable coin to `address`, less the fee, or every one of
+    /// `utxos_to_spend`. A coin that costs more in fee at `fee_rate` than it holds stays in
+    /// the wallet; with nothing worth sending the call fails with `UneconomicalOutputs`.
     pub async fn send_all_to_address(
         self: Arc<Self>,
         address: String,
         fee_rate: OnchainFeeRate,
+        utxos_to_spend: Option<Vec<OnchainOutPoint>>,
     ) -> Result<OnchainSendResult, OnchainWalletError> {
         self.call("onchain wallet send all", move |wallet| {
-            let build = wallet.drain_builder(&address, fee_rate)?;
+            let build = wallet.drain_builder(&address, fee_rate, utxos_to_spend)?;
             wallet.send_now(build)
         })
         .await
@@ -2187,15 +2418,17 @@ impl OnchainWallet {
         .await
     }
 
-    /// [`Self::prepare_send_to_address`] for every spendable coin.
+    /// [`Self::prepare_send_to_address`] for every spendable coin, or every one of
+    /// `utxos_to_spend`. The result says how many coins were left out as not worth their fee.
     pub async fn prepare_send_all_to_address(
         self: Arc<Self>,
         address: String,
         fee_rate: OnchainFeeRate,
+        utxos_to_spend: Option<Vec<OnchainOutPoint>>,
     ) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
         let wallet = Arc::clone(&self);
         self.call("onchain wallet prepare send all", move |_| {
-            let build = wallet.drain_builder(&address, fee_rate)?;
+            let build = wallet.drain_builder(&address, fee_rate, utxos_to_spend)?;
             let (id, summary) = wallet.prepare(false, build)?;
             Ok(wallet.prepared_send(id, summary))
         })
@@ -2203,27 +2436,47 @@ impl OnchainWallet {
     }
 
     /// Replaces the pending transaction `txid` with one that pays `fee_rate` and the same
-    /// recipients. The higher fee comes out of its change, then out of other confirmed coins.
-    /// The result names the replacement.
+    /// recipients. The higher fee comes out of its change, then out of confirmed coins
+    /// that are worth their own fee at that rate; what those leave becomes change, also
+    /// when the original had none. A transaction whose only output is this wallet's pays
+    /// the fee out of that output. The result names the replacement.
+    ///
+    /// Fails with `TransactionHasDescendant` when a pending transaction of this wallet
+    /// spends an output of `txid`: replacing would cancel that one too.
     pub async fn bump_fee_by_rbf(
         self: Arc<Self>,
         txid: String,
         fee_rate: OnchainFeeRate,
     ) -> Result<OnchainSendResult, OnchainWalletError> {
         self.call("onchain wallet fee bump", move |wallet| {
-            let txid = parse_txid(&txid)?;
-            let rate = self::fee_rate(fee_rate)?;
-            wallet.send_now(move |wallet: &Self, state: &mut WalletState| {
-                wallet.build_replacement(state, txid, rate)
-            })
+            let build = wallet.replacement_builder(&txid, fee_rate)?;
+            wallet.send_now(build)
+        })
+        .await
+    }
+
+    /// [`Self::bump_fee_by_rbf`] without the broadcast, to show the replacement's fee
+    /// first. Until it is broadcast the original is untouched and can be bumped another
+    /// way; only coins the replacement adds are held. Of several prepared for one
+    /// transaction, one can be broadcast.
+    pub async fn prepare_bump_fee_by_rbf(
+        self: Arc<Self>,
+        txid: String,
+        fee_rate: OnchainFeeRate,
+    ) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
+        let wallet = Arc::clone(&self);
+        self.call("onchain wallet prepare fee bump", move |_| {
+            let build = wallet.replacement_builder(&txid, fee_rate)?;
+            let (id, summary) = wallet.prepare(false, build)?;
+            Ok(wallet.prepared_send(id, summary))
         })
         .await
     }
 
     /// Spends this wallet's outputs of the pending transaction `txid` in a child that pays
     /// `fee_rate`, so miners take both. Without a rate, the one
-    /// `calculate_cpfp_fee_rate(txid, true)` gives is used. The child pays to
-    /// `destination_address`, or to a change address of this wallet.
+    /// `calculate_cpfp_fee_rate(txid, true, destination_address)` gives is used. The child
+    /// pays to `destination_address`, or to a change address of this wallet.
     pub async fn accelerate_by_cpfp(
         self: Arc<Self>,
         txid: String,
@@ -2231,32 +2484,50 @@ impl OnchainWallet {
         destination_address: Option<String>,
     ) -> Result<OnchainSendResult, OnchainWalletError> {
         self.call("onchain wallet cpfp", move |wallet| {
-            let parent = parse_txid(&txid)?;
-            let destination = destination_address
-                .as_deref()
-                .map(|address| wallet.parse_address(address))
-                .transpose()?;
-            let rate = match fee_rate {
-                Some(rate) => rate,
-                None => wallet.cpfp_rate_blocking(parent, true)?,
-            };
-            let rate = self::fee_rate(rate)?;
-            wallet.send_now(move |wallet: &Self, state: &mut WalletState| {
-                wallet.build_child(state, parent, rate, destination.as_ref())
-            })
+            let build = wallet.child_builder(&txid, fee_rate, destination_address.as_deref())?;
+            wallet.send_now(build)
         })
         .await
     }
 
-    /// The fee rate a child of the pending transaction `parent_txid` needs so that both
-    /// together pay the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+    /// [`Self::accelerate_by_cpfp`] without the broadcast, to show the child's fee first.
+    /// The parent's outputs it spends are held.
+    pub async fn prepare_accelerate_by_cpfp(
+        self: Arc<Self>,
+        txid: String,
+        fee_rate: Option<OnchainFeeRate>,
+        destination_address: Option<String>,
+    ) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
+        let wallet = Arc::clone(&self);
+        self.call("onchain wallet prepare cpfp", move |_| {
+            let build = wallet.child_builder(&txid, fee_rate, destination_address.as_deref())?;
+            let (id, summary) = wallet.prepare(false, build)?;
+            Ok(wallet.prepared_send(id, summary))
+        })
+        .await
+    }
+
+    /// The fee rate a child of the pending transaction `parent_txid` needs so that the
+    /// package pays the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+    /// The package is the child, sized for `destination_address` or a change address, the
+    /// parent, and the parent's unconfirmed ancestors whose fees this wallet knows. An
+    /// ancestor paid from coins the wallet does not know is not counted, so the result can
+    /// be too low below an incoming payment that itself waits on a cheap parent.
+    ///
+    /// Fails with `TransactionFeeUnknown` when the parent's own fee is not known: pass a
+    /// rate to `accelerate_by_cpfp` then.
     pub async fn calculate_cpfp_fee_rate(
         self: Arc<Self>,
         parent_txid: String,
         urgent: bool,
+        destination_address: Option<String>,
     ) -> Result<OnchainFeeRate, OnchainWalletError> {
         self.call("onchain wallet cpfp fee rate", move |wallet| {
-            wallet.cpfp_rate_blocking(parse_txid(&parent_txid)?, urgent)
+            let destination = destination_address
+                .as_deref()
+                .map(|address| wallet.parse_address(address))
+                .transpose()?;
+            wallet.cpfp_rate_blocking(parse_txid(&parent_txid)?, urgent, destination.as_ref())
         })
         .await
     }
@@ -2266,11 +2537,18 @@ impl OnchainWallet {
         self: Arc<Self>,
         parent_txid: String,
         target_fee_rate: OnchainFeeRate,
+        destination_address: Option<String>,
     ) -> Result<OnchainFeeRate, OnchainWalletError> {
         self.call("onchain wallet cpfp fee rate", move |wallet| {
             let parent = parse_txid(&parent_txid)?;
             self::fee_rate(target_fee_rate)?;
-            wallet.read_state(|state| wallet.cpfp_rate_for_target(state, parent, target_fee_rate))
+            let destination = destination_address
+                .as_deref()
+                .map(|address| wallet.parse_address(address))
+                .transpose()?;
+            wallet.read_state(|state| {
+                wallet.cpfp_rate_for_target(state, parent, target_fee_rate, destination.as_ref())
+            })
         })
         .await
     }
@@ -2305,6 +2583,9 @@ struct PreparedSummary {
     inputs: Vec<OutPoint>,
     recipient_amount_sats: u64,
     mining_fee_sats: u64,
+    weight_units: u64,
+    fee_rate: OnchainFeeRate,
+    left_out: LeftOut,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2418,6 +2699,27 @@ impl PreparedOnchainSend {
 
     pub fn mining_fee_sats(&self) -> u64 {
         self.summary.mining_fee_sats
+    }
+
+    /// The fee rate the signed transaction pays: its fee over its weight.
+    pub fn fee_rate(&self) -> OnchainFeeRate {
+        self.summary.fee_rate
+    }
+
+    /// The weight of the signed transaction. Its virtual size is a quarter, rounded up.
+    pub fn weight_units(&self) -> u64 {
+        self.summary.weight_units
+    }
+
+    /// For a send of everything: how many coins stay in the wallet because each costs more
+    /// in fee than it holds. Zero for every other send.
+    pub fn left_out_inputs(&self) -> u32 {
+        self.summary.left_out.count
+    }
+
+    /// The value of the coins [`Self::left_out_inputs`] counts.
+    pub fn left_out_sats(&self) -> u64 {
+        self.summary.left_out.sats
     }
 
     /// Broadcasts the transaction. After `Err(Connection)` or `Err(Timeout)` it is still

@@ -118,7 +118,8 @@ pub struct OnchainAddressInfo {
 pub struct OnchainAddressTypeBalance {
     /// Confirmed, pending and immature outputs.
     pub total_sats: u64,
-    /// Confirmed outputs and the wallet's own unconfirmed change.
+    /// Confirmed outputs and unconfirmed ones of transactions only this wallet could have
+    /// made. A send spends exactly the outputs counted here.
     pub spendable_sats: u64,
 }
 
@@ -127,9 +128,12 @@ pub struct OnchainWalletBalance {
     pub total_sats: u64,
     pub spendable_sats: u64,
     pub confirmed_sats: u64,
-    /// Unconfirmed outputs of transactions the wallet made itself.
+    /// Unconfirmed outputs of transactions only this wallet could have made: every input
+    /// is the wallet's, back to confirmed coins. Change of a payment is the usual case.
     pub trusted_pending_sats: u64,
-    /// Unconfirmed outputs received from others.
+    /// Every other unconfirmed output, whichever address it pays to: its sender can still
+    /// replace it. The output of a child that speeds up an incoming payment counts here
+    /// too, since it falls with that payment.
     pub untrusted_pending_sats: u64,
     /// Coinbase outputs that are not yet mature.
     pub immature_sats: u64,
@@ -244,8 +248,10 @@ pub enum OnchainBroadcastRejection {
 /// What a broadcast came to. Named after ldk-node's `OnchainSendResult`.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum OnchainSendResult {
-    /// The server took the transaction, or already had it.
-    Accepted { txid: String },
+    /// The server took the transaction, or already had it. `fee_sats` is the fee it pays,
+    /// missing only when `rebroadcast_transaction` sent a transaction whose inputs this
+    /// wallet does not know.
+    Accepted { txid: String, fee_sats: Option<u64> },
     /// The server refused it. It is in no mempool through this wallet, its coins are
     /// spendable again, and it is no longer listed.
     Rejected {
@@ -256,7 +262,20 @@ pub enum OnchainSendResult {
     /// sense, so the transaction may or may not be in the network. It stays listed and its
     /// coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
     /// transaction again. Do not send the payment again while it is listed.
-    Unknown { txid: String },
+    Unknown { txid: String, fee_sats: Option<u64> },
+}
+
+/// What a send of everything comes to. Nothing is held for it.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnchainSendAllQuote {
+    pub fee_sats: u64,
+    /// What arrives at the address.
+    pub recipient_amount_sats: u64,
+    /// Coins that stay in the wallet: each costs more in fee at the quoted rate than it
+    /// holds, so sending it would lower what arrives.
+    pub left_out_inputs: u32,
+    /// The value of those coins. It stays in the balance.
+    pub left_out_sats: u64,
 }
 
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]

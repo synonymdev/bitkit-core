@@ -13,9 +13,10 @@ pub use types::{
     OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType, OnchainAddressTypeBalance,
     OnchainBroadcastKind, OnchainBroadcastRejection, OnchainBroadcastState,
     OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate, OnchainKeychainKind,
-    OnchainOutPoint, OnchainPendingBroadcast, OnchainSendResult, OnchainSyncKind,
-    OnchainSyncResult, OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance,
-    OnchainWalletConfig, OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo,
+    OnchainOutPoint, OnchainPendingBroadcast, OnchainSendAllQuote, OnchainSendResult,
+    OnchainSyncKind, OnchainSyncResult, OnchainWalletAccount, OnchainWalletAccountConfig,
+    OnchainWalletBalance, OnchainWalletConfig, OnchainWalletStatus, OnchainWalletTransaction,
+    OnchainWalletUtxo,
 };
 pub use wallet::{onchain_wallet_delete_store, OnchainWallet, PreparedOnchainSend};
 
