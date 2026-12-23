@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -35,6 +35,19 @@ type AccountWallet = PersistedWallet<AccountPersister>;
 /// Scripts past the last revealed one that an account at index 1 or above keeps watching.
 /// ldk-node uses its full-scan stop gap for this.
 const DERIVED_ACCOUNT_LOOKAHEAD: u32 = DEFAULT_STOP_GAP;
+/// The highest non-hardened BIP 32 child index.
+const MAX_DERIVATION_INDEX: u32 = (1 << 31) - 1;
+/// Scripts per keychain a full scan asks the server about before it gives up. A scan ends
+/// after `stop_gap` unused scripts in a row, so only a wallet with this many used addresses
+/// of one type, or a server that reports a payment at every script, gets here.
+const MAX_FULL_SCAN_SCRIPTS: u32 = 100_000;
+/// How far past the last revealed index one `reveal_receive_addresses_to*` call may go. Each
+/// revealed address is derived here, on every later open, and asked about in every sync.
+pub(super) const MAX_REVEAL_AHEAD: u32 = 10_000;
+/// The outputs of all transactions an account knows may add up to this much. BDK and
+/// rust-bitcoin add amounts with arithmetic that panics on overflow; below this bound no sum
+/// of them can overflow 64 bits. It is 1,000 times all bitcoin, so no real history is near it.
+const MAX_ACCOUNT_OUTPUT_SATS: u128 = 1_000 * 21_000_000 * 100_000_000;
 
 /// Runs `task` on the blocking pool of the crate's own Tokio runtime. A panic in it, or a
 /// runtime that cannot start, is an `Internal` error.
@@ -79,6 +92,10 @@ struct WalletState {
     derived_accounts: Vec<OnchainWalletAccount>,
     meta: HashMap<OnchainWalletAccount, AccountMeta>,
     next_instance: u64,
+    /// Counts what changes the scripts a sync asks about: a revealed address, an account
+    /// loaded or unloaded. A sync that took its requests at another count did not cover the
+    /// wallet as it is now.
+    changes: u64,
     store: Arc<Store>,
 }
 
@@ -106,14 +123,80 @@ struct PlannedSync {
     account: OnchainWalletAccount,
     instance: u64,
     request: AccountRequest,
+    /// Set when a full scan asked for more scripts than a wallet can have.
+    scan_limit_hit: Arc<AtomicBool>,
+}
+
+struct SyncPlan {
+    accounts: Vec<PlannedSync>,
+    /// The wallet's transactions, which the server need not send again.
+    cached_txs: Vec<Arc<Transaction>>,
+    /// `WalletState::changes` when the requests were taken.
+    changes: u64,
 }
 
 /// The last finished sync, for calls that waited for it.
 struct FinishedSync {
     sequence: u64,
     server_generation: u64,
-    accounts: Vec<(OnchainWalletAccount, u64)>,
+    /// `WalletState::changes` when the sync took its requests.
+    planned_changes: u64,
     result: OnchainSyncResult,
+}
+
+/// What ends a running sync early. Read without a lock, also from inside a scan.
+struct SyncSignals {
+    stopped: AtomicBool,
+    /// Mirrors `ServerState::generation`.
+    server_generation: AtomicU64,
+}
+
+/// One sync's view of [`SyncSignals`]: still wanted while the wallet runs and the server is
+/// the one the sync started with.
+#[derive(Clone)]
+struct SyncWanted {
+    signals: Arc<SyncSignals>,
+    server_generation: u64,
+}
+
+impl SyncWanted {
+    fn check(&self) -> Result<(), OnchainWalletError> {
+        if self.signals.stopped.load(Ordering::Acquire) {
+            return Err(OnchainWalletError::WalletStopped);
+        }
+        if self.signals.server_generation.load(Ordering::Acquire) != self.server_generation {
+            return Err(OnchainWalletError::SyncSuperseded);
+        }
+        Ok(())
+    }
+}
+
+/// The scripts of one keychain for a full scan. bdk_electrum asks for them one by one and
+/// stops when this ends, so ending it is how a scan is cut short between two requests: when
+/// the sync is no longer wanted, or when the server has reported payments at more scripts
+/// than any wallet has, which would otherwise keep the scan going for ever.
+struct ScanScripts<I> {
+    scripts: I,
+    handed_out: u32,
+    limit: u32,
+    limit_hit: Arc<AtomicBool>,
+    wanted: SyncWanted,
+}
+
+impl<I: Iterator<Item = (u32, bitcoin::ScriptBuf)>> Iterator for ScanScripts<I> {
+    type Item = (u32, bitcoin::ScriptBuf);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.wanted.check().is_err() {
+            return None;
+        }
+        if self.handed_out >= self.limit {
+            self.limit_hit.store(true, Ordering::Release);
+            return None;
+        }
+        self.handed_out += 1;
+        self.scripts.next()
+    }
 }
 
 /// An on-chain wallet on `bdk_wallet`, stored in one SQLite file.
@@ -135,6 +218,9 @@ pub struct OnchainWallet {
     sync_gate: Arc<tokio::sync::Mutex<()>>,
     finished_syncs: AtomicU64,
     last_sync: Mutex<Option<FinishedSync>>,
+    signals: Arc<SyncSignals>,
+    /// Scripts per keychain a full scan may ask the server about.
+    full_scan_script_limit: AtomicU32,
 }
 
 fn map_load_error(error: LoadWithPersistError<OnchainWalletError>) -> OnchainWalletError {
@@ -268,6 +354,65 @@ fn transaction_fee(aggregate: &Aggregate, tx: &Transaction) -> Option<u64> {
     inputs.checked_sub(outputs)
 }
 
+/// An incremental sync request: every revealed script of both keychains, and the scripts the
+/// wallet keeps derived past the last revealed one (BDK's lookahead, 25 for account 0).
+///
+/// The scripts ahead matter after a restore. The first full scan reveals up to the last
+/// *used* address, but the wallet this store replaces may have handed out later ones. A
+/// payment to one of those is found here, and applying it reveals up to it.
+fn incremental_request(wallet: &AccountWallet) -> SyncRequest<(KeychainKind, u32)> {
+    let index = wallet.spk_index();
+    let lookahead = index.lookahead();
+    let mut ahead = Vec::new();
+    for keychain in [KeychainKind::External, KeychainKind::Internal] {
+        let start = match wallet.derivation_index(keychain) {
+            Some(last) => match last.checked_add(1) {
+                Some(next) => next,
+                None => continue,
+            },
+            None => 0,
+        };
+        for derivation_index in (start..=MAX_DERIVATION_INDEX).take(lookahead as usize) {
+            // A script past the derived range is left out, not derived here.
+            if let Some(spk) = index.spk_at_index(keychain, derivation_index) {
+                ahead.push(((keychain, derivation_index), spk));
+            }
+        }
+    }
+    wallet
+        .start_sync_with_revealed_spks()
+        .spks_with_indexes(ahead)
+        .build()
+}
+
+/// Refuses an update that would take the account's outputs past [`MAX_ACCOUNT_OUTPUT_SATS`].
+/// Each output of an update is possible on its own (see [`validate_update`]); a server can
+/// still send thousands of them, and their sum would overflow in a later balance or fee.
+fn check_output_total(wallet: &AccountWallet, update: &Update) -> Result<(), OnchainWalletError> {
+    let graph = wallet.tx_graph();
+    let sats = |output: &bitcoin::TxOut| u128::from(output.value.to_sat());
+    let mut total: u128 = 0;
+    for tx in graph.full_txs() {
+        total += tx.output.iter().map(sats).sum::<u128>();
+    }
+    total += graph
+        .floating_txouts()
+        .map(|(_, output)| sats(output))
+        .sum::<u128>();
+    for tx in &update.tx_update.txs {
+        if graph.get_tx(tx.compute_txid()).is_none() {
+            total += tx.output.iter().map(sats).sum::<u128>();
+        }
+    }
+    total += update.tx_update.txouts.values().map(sats).sum::<u128>();
+    if total > MAX_ACCOUNT_OUTPUT_SATS {
+        return Err(OnchainWalletError::SyncFailed {
+            reason: "the server sent transactions worth more than all bitcoin".into(),
+        });
+    }
+    Ok(())
+}
+
 fn validate_account_index(account_index: u32) -> Result<(), OnchainWalletError> {
     if account_index == 0 || account_index > MAX_ONCHAIN_WALLET_ACCOUNT_INDEX {
         return Err(OnchainWalletError::InvalidIndex);
@@ -279,6 +424,7 @@ impl WalletState {
     fn register(&mut self, account: OnchainWalletAccount, row: AccountRow, created: bool) {
         let instance = self.next_instance;
         self.next_instance += 1;
+        self.changes += 1;
         self.meta.insert(
             account,
             AccountMeta {
@@ -381,6 +527,7 @@ impl OnchainWallet {
             derived_accounts,
             meta: HashMap::new(),
             next_instance: 0,
+            changes: 0,
             store,
         };
         for (account, row, created) in rows {
@@ -405,6 +552,11 @@ impl OnchainWallet {
             sync_gate: Arc::new(tokio::sync::Mutex::new(())),
             finished_syncs: AtomicU64::new(0),
             last_sync: Mutex::new(None),
+            signals: Arc::new(SyncSignals {
+                stopped: AtomicBool::new(false),
+                server_generation: AtomicU64::new(0),
+            }),
+            full_scan_script_limit: AtomicU32::new(MAX_FULL_SCAN_SCRIPTS),
         })
     }
 
@@ -506,6 +658,8 @@ impl OnchainWallet {
     ) -> Result<OnchainAddressInfo, OnchainWalletError> {
         self.with_state(|state| {
             let account = account.unwrap_or_else(|| state.primary_account());
+            // Counted before the attempt: a failed write still leaves the index revealed.
+            state.changes += 1;
             // The aggregate stores the new index before it returns. When the write fails the
             // address is not handed out; its index stays staged and goes out with the next
             // write, so it is skipped and never given to two payers.
@@ -543,6 +697,23 @@ impl OnchainWallet {
         index: u32,
     ) -> Result<(), OnchainWalletError> {
         self.with_state(|state| {
+            let wallet = state
+                .aggregate
+                .wallet(&account)
+                .ok_or(OnchainWalletError::AccountNotRegistered)?;
+            if index > MAX_DERIVATION_INDEX {
+                return Err(OnchainWalletError::InvalidIndex);
+            }
+            // Nothing revealed yet counts as one before index 0.
+            let max_index = match wallet.derivation_index(KeychainKind::External) {
+                Some(last) => last.saturating_add(MAX_REVEAL_AHEAD),
+                None => MAX_REVEAL_AHEAD - 1,
+            }
+            .min(MAX_DERIVATION_INDEX);
+            if index > max_index {
+                return Err(OnchainWalletError::RevealLimitExceeded { max_index });
+            }
+            state.changes += 1;
             state
                 .aggregate
                 .reveal_addresses_to(&account, index)
@@ -632,6 +803,7 @@ impl OnchainWallet {
             Err(error) => return Err(OnchainWalletError::internal(error.to_string())),
         }
         state.meta.remove(&account);
+        state.changes += 1;
         Ok(())
     }
 
@@ -885,12 +1057,18 @@ impl OnchainWallet {
                 server.url = url;
                 server.generation += 1;
                 server.source = None;
+                // A sync on the old server sees this at its next request.
+                self.signals
+                    .server_generation
+                    .store(server.generation, Ordering::Release);
             }
             Ok(())
         })
     }
 
     fn stop_blocking(&self) {
+        // A running sync sees this at its next request and ends.
+        self.signals.stopped.store(true, Ordering::Release);
         // Recovering a poisoned lock is safe here: the state is only dropped.
         let state = lock_or_recover(&self.state, "onchain wallet state").take();
         if let Some(mut state) = state {
@@ -930,10 +1108,13 @@ impl OnchainWallet {
         }
     }
 
+    /// Takes every account's request under the state lock.
     fn plan_sync(
         &self,
         mode: &SyncMode,
-    ) -> Result<(Vec<PlannedSync>, Vec<Arc<Transaction>>), OnchainWalletError> {
+        wanted: &SyncWanted,
+    ) -> Result<SyncPlan, OnchainWalletError> {
+        let script_limit = self.full_scan_script_limit.load(Ordering::Acquire);
         self.with_state(|state| {
             let mut planned = Vec::new();
             for account in state.loaded_accounts() {
@@ -941,30 +1122,42 @@ impl OnchainWallet {
                     continue;
                 };
                 let full_scan = matches!(mode, SyncMode::FullScan { .. }) || !meta.full_scanned;
+                let wallet = state
+                    .aggregate
+                    .wallet(&account)
+                    .ok_or(OnchainWalletError::AccountNotRegistered)?;
+                let scan_limit_hit = Arc::new(AtomicBool::new(false));
                 let request = if full_scan {
-                    state
-                        .aggregate
-                        .wallet_full_scan_request(&account)
-                        .map(AccountRequest::FullScan)
-                } else if account.account_index == 0 {
-                    state
-                        .aggregate
-                        .wallet_incremental_sync_request(&account)
-                        .map(AccountRequest::Incremental)
+                    let mut request =
+                        FullScanRequest::builder().chain_tip(wallet.latest_checkpoint());
+                    for (keychain, scripts) in wallet.all_unbounded_spk_iters() {
+                        request = request.spks_for_keychain(
+                            keychain,
+                            ScanScripts {
+                                scripts,
+                                handed_out: 0,
+                                limit: script_limit,
+                                limit_hit: Arc::clone(&scan_limit_hit),
+                                wanted: wanted.clone(),
+                            },
+                        );
+                    }
+                    AccountRequest::FullScan(request.build())
                 } else {
-                    state
-                        .aggregate
-                        .wallet_incremental_sync_request_with_lookahead(&account)
-                        .map(AccountRequest::Incremental)
-                }
-                .map_err(|error| OnchainWalletError::internal(error.to_string()))?;
+                    AccountRequest::Incremental(incremental_request(wallet))
+                };
                 planned.push(PlannedSync {
                     account,
                     instance: meta.instance,
                     request,
+                    scan_limit_hit,
                 });
             }
-            Ok((planned, state.aggregate.cached_txs()))
+            Ok(SyncPlan {
+                accounts: planned,
+                cached_txs: state.aggregate.cached_txs(),
+                changes: state.changes,
+            })
         })
     }
 
@@ -981,6 +1174,7 @@ impl OnchainWallet {
             .wallets_mut()
             .get_mut(&account)
             .ok_or(OnchainWalletError::AccountNotRegistered)?;
+        check_output_total(wallet, &update)?;
         // The events are dropped until the wallet stores them; they will be queued on the
         // persister here, so they commit with the change set that caused them.
         wallet
@@ -1009,7 +1203,15 @@ impl OnchainWallet {
 
     fn sync_blocking(&self, mode: SyncMode) -> Result<FinishedSync, OnchainWalletError> {
         let started = Instant::now();
-        let (planned, cached_txs) = self.plan_sync(&mode)?;
+        let wanted = SyncWanted {
+            signals: Arc::clone(&self.signals),
+            server_generation: self.signals.server_generation.load(Ordering::Acquire),
+        };
+        let SyncPlan {
+            accounts: planned,
+            cached_txs,
+            changes: planned_changes,
+        } = self.plan_sync(&mode, &wanted)?;
         let stop_gap = match mode {
             SyncMode::Auto => DEFAULT_STOP_GAP,
             SyncMode::FullScan { stop_gap } => stop_gap,
@@ -1017,6 +1219,9 @@ impl OnchainWallet {
 
         // No lock is held from here until the results are applied.
         let (source, server_generation) = self.chain_source()?;
+        if server_generation != wanted.server_generation {
+            return Err(OnchainWalletError::SyncSuperseded);
+        }
         source.populate_tx_cache(cached_txs);
         let mut fetched = Vec::new();
         let mut failure = None;
@@ -1024,8 +1229,13 @@ impl OnchainWallet {
             account,
             instance,
             request,
+            scan_limit_hit,
         } in planned
         {
+            // A stop or a server change ends the sync here, and inside a full scan between
+            // two scripts. Nothing fetched so far is applied: it came from the old server,
+            // or the wallet is gone.
+            wanted.check()?;
             let (update, kind) = match request {
                 AccountRequest::FullScan(request) => (
                     source.full_scan(request, stop_gap).map(Update::from),
@@ -1036,7 +1246,19 @@ impl OnchainWallet {
                     OnchainSyncKind::Incremental,
                 ),
             };
-            match update.and_then(|update| validate_update(&update).map(|()| update)) {
+            // A scan cut short looks finished to the server code, so its result is partial.
+            wanted.check()?;
+            let update = update.and_then(|update| {
+                if scan_limit_hit.load(Ordering::Acquire) {
+                    return Err(OnchainWalletError::SyncFailed {
+                        reason: "the server reports payments at more addresses than a full scan \
+                                 follows"
+                            .into(),
+                    });
+                }
+                validate_update(&update).map(|()| update)
+            });
+            match update {
                 Ok(update) => fetched.push((account, instance, update, kind)),
                 Err(error) => {
                     // The server's own words stay at debug level: they can name a transaction.
@@ -1052,7 +1274,7 @@ impl OnchainWallet {
             }
         }
 
-        let (result, accounts) = {
+        let result = {
             let mut guard = self.lock_state()?;
             let state = guard.as_mut().ok_or(OnchainWalletError::WalletStopped)?;
             // The server only changes under the state lock, so it cannot change after this check.
@@ -1085,19 +1307,11 @@ impl OnchainWallet {
                 return Err(OnchainWalletError::SyncSuperseded);
             }
             let (_, tip_height) = state.aggregate.current_best_block();
-            let accounts = state
-                .meta
-                .iter()
-                .map(|(account, meta)| (*account, meta.instance))
-                .collect();
-            (
-                OnchainSyncResult {
-                    synced_accounts,
-                    tip_height,
-                    joined: false,
-                },
-                accounts,
-            )
+            OnchainSyncResult {
+                synced_accounts,
+                tip_height,
+                joined: false,
+            }
         };
         log::info!(
             "onchain wallet: synced {} accounts in {} ms",
@@ -1107,27 +1321,21 @@ impl OnchainWallet {
         Ok(FinishedSync {
             sequence: 0,
             server_generation,
-            accounts,
+            planned_changes,
             result,
         })
     }
 
-    /// Whether a sync that finished while this call waited answers it: it must have covered
-    /// the server and the accounts the wallet has now.
+    /// Whether a sync that finished while this call waited answers it. It does when it
+    /// asked the server now in use about the wallet as it is now: no address was revealed
+    /// and no account loaded or unloaded since that sync took its requests.
     fn joinable(&self, finished: &FinishedSync) -> bool {
         let same_server = lock_or_recover(&self.server, "onchain wallet server").generation
             == finished.server_generation;
-        let same_accounts = self
-            .with_state(|state| {
-                let now: HashSet<(OnchainWalletAccount, u64)> = state
-                    .meta
-                    .iter()
-                    .map(|(account, meta)| (*account, meta.instance))
-                    .collect();
-                Ok(now == finished.accounts.iter().copied().collect())
-            })
+        let unchanged = self
+            .with_state(|state| Ok(state.changes == finished.planned_changes))
             .unwrap_or(false);
-        same_server && same_accounts
+        same_server && unchanged
     }
 
     async fn run_sync(
@@ -1179,6 +1387,11 @@ impl OnchainWallet {
             wallet.with_state(|_| panic!("mutation blew up"))
         })
         .await
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_full_scan_script_limit_for_test(&self, limit: u32) {
+        self.full_scan_script_limit.store(limit, Ordering::Release);
     }
 
     #[cfg(test)]

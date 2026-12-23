@@ -44,6 +44,9 @@ pub enum OnchainWalletError {
     AddressTypeNotMonitored,
     #[error("Invalid derivation index or count")]
     InvalidIndex,
+    /// One call may reveal up to `max_index` now. Reveal to it and call again to go further.
+    #[error("Cannot reveal past index {max_index} in one call")]
+    RevealLimitExceeded { max_index: u32 },
     #[error("Could not connect to the Electrum server: {reason}")]
     Connection { reason: String },
     #[error("The Electrum server did not answer in time")]
