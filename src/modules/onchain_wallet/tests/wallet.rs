@@ -1837,3 +1837,47 @@ async fn a_full_scan_covers_every_revealed_address_before_its_stop_gap_counts() 
     wallet.clone().sync().await.unwrap();
     assert_eq!(balance(&wallet).await.total_sats, 1_000);
 }
+
+/// One account spends to another, and only the receiving account has synced since.
+#[tokio::test]
+async fn a_spend_between_accounts_is_no_receive_while_the_spender_is_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut config = config(NativeSegwit);
+    config.address_types_to_monitor = vec![Legacy];
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+    let segwit = wallet.clone().new_address().await.unwrap();
+    let legacy = wallet.clone().new_address_for_type(Legacy).await.unwrap();
+    let funding = chain.receive_confirmed(&segwit, 100_000);
+    wallet.clone().sync().await.unwrap();
+
+    let outsider = "bcrt1qw508d6qejxtdg4y5r3zarvary0c5xw7kygt080";
+    let spend = chain.spend(
+        bitcoin::OutPoint::new(funding, 0),
+        &[(&legacy, 60_000), (outsider, 30_000)],
+    );
+    chain.confirm(spend);
+    // Legacy syncs first and learns the spend; the segwit account's request fails.
+    *chain.failures.lock().unwrap() = vec![None, Some(OnchainWalletError::Timeout)];
+    assert_eq!(
+        wallet.clone().sync().await,
+        Err(OnchainWalletError::Timeout)
+    );
+
+    let transactions = wallet.clone().list_transactions().await.unwrap();
+    let entry = transactions
+        .iter()
+        .find(|tx| tx.txid == spend.to_string())
+        .unwrap();
+    // The segwit account does not list the spend yet, but it knows the output it spends.
+    assert_eq!(entry.amount_sats, 60_000 - 100_000);
+    assert_eq!(entry.fee_sats, Some(10_000));
+
+    wallet.clone().sync().await.unwrap();
+    let transactions = wallet.clone().list_transactions().await.unwrap();
+    let entry = transactions
+        .iter()
+        .find(|tx| tx.txid == spend.to_string())
+        .unwrap();
+    assert_eq!((entry.amount_sats, entry.fee_sats), (-40_000, Some(10_000)));
+}

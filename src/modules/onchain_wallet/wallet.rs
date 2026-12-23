@@ -920,14 +920,9 @@ impl OnchainWallet {
             // A transaction between two accounts is in both wallets; it is listed once, as
             // confirmed only when every wallet that has it agrees on the block.
             //
-            // Amounts come from each wallet's own script index, one lookup per input and
-            // output. Looking a transaction up by txid would walk the wallet's whole history
-            // again for every transaction.
             struct Listed {
                 tx: Arc<Transaction>,
                 entry: OnchainWalletTransaction,
-                sent: u128,
-                received: u128,
             }
             let mut by_txid: HashMap<bitcoin::Txid, Listed> = HashMap::new();
             for wallet in state.aggregate.wallets().values() {
@@ -940,11 +935,6 @@ impl OnchainWallet {
                             last_seen,
                         } => (None, first_seen, last_seen),
                     };
-                    // Each wallet counts only its own scripts, so the sums over the wallets
-                    // are the whole wallet's.
-                    let (sent, received) = wallet.sent_and_received(&wallet_tx.tx_node.tx);
-                    let (sent, received) =
-                        (u128::from(sent.to_sat()), u128::from(received.to_sat()));
                     match by_txid.get_mut(&txid) {
                         None => {
                             let entry = OnchainWalletTransaction {
@@ -966,14 +956,10 @@ impl OnchainWallet {
                                 Listed {
                                     tx: Arc::clone(&wallet_tx.tx_node.tx),
                                     entry,
-                                    sent,
-                                    received,
                                 },
                             );
                         }
                         Some(listed) => {
-                            listed.sent = listed.sent.saturating_add(sent);
-                            listed.received = listed.received.saturating_add(received);
                             let known = &mut listed.entry;
                             let same_block = known.confirmation_block_hash
                                 == confirmation.map(|anchor| anchor.block_id.hash.to_string());
@@ -995,12 +981,18 @@ impl OnchainWallet {
             let mut transactions: Vec<OnchainWalletTransaction> = by_txid
                 .into_values()
                 .map(|listed| {
-                    let Listed {
-                        tx,
-                        mut entry,
-                        sent,
-                        received,
-                    } = listed;
+                    let Listed { tx, mut entry } = listed;
+                    // Every loaded account is asked, also one that does not list the
+                    // transaction: an account that has not synced a spend of its coin yet
+                    // still knows the coin. Each counts only its own scripts, one lookup
+                    // per input and output, so the sums are the whole wallet's. Looking the
+                    // transaction up by txid would walk each history again every time.
+                    let (mut sent, mut received) = (0u128, 0u128);
+                    for wallet in state.aggregate.wallets().values() {
+                        let (wallet_sent, wallet_received) = wallet.sent_and_received(&tx);
+                        sent += u128::from(wallet_sent.to_sat());
+                        received += u128::from(wallet_received.to_sat());
+                    }
                     let net = i128::try_from(received).unwrap_or(i128::MAX)
                         - i128::try_from(sent).unwrap_or(i128::MAX);
                     entry.amount_sats =
