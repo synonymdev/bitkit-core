@@ -144,6 +144,9 @@ pub(super) struct BroadcastRow {
 pub(super) enum BroadcastWrite {
     /// Inserts the row or replaces the one with its txid.
     Put(BroadcastRow),
+    /// Stops tracking the row's transaction and keeps the transaction: it may still
+    /// confirm, and until it cannot, the change address it pays is not given out again.
+    Retire(Txid),
     Delete(Txid),
 }
 
@@ -555,6 +558,13 @@ impl Store {
                     )
                     .map_err(sql_error)?;
                 }
+                BroadcastWrite::Retire(txid) => {
+                    tx.execute(
+                        "UPDATE broadcasts SET state = 'retired' WHERE txid = ?1",
+                        params![txid.to_string()],
+                    )
+                    .map_err(sql_error)?;
+                }
                 BroadcastWrite::Delete(txid) => {
                     tx.execute(
                         "DELETE FROM broadcasts WHERE txid = ?1",
@@ -572,14 +582,37 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
-    /// The stored broadcasts, oldest first.
+    /// The transactions of retired broadcasts.
+    pub(super) fn load_retired_broadcasts(
+        &self,
+    ) -> Result<Vec<Arc<Transaction>>, OnchainWalletError> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT txid, raw_tx FROM broadcasts WHERE state = 'retired' ORDER BY txid")
+            .map_err(sql_error)?;
+        let mut query = statement.query([]).map_err(sql_error)?;
+        let mut retired = Vec::new();
+        while let Some(row) = query.next().map_err(sql_error)? {
+            let txid: String = row.get(0).map_err(sql_error)?;
+            let raw_tx: Vec<u8> = row.get(1).map_err(sql_error)?;
+            let bad = || OnchainWalletError::corrupt("unreadable stored broadcast");
+            let tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|_| bad())?;
+            if txid.parse::<Txid>().ok() != Some(tx.compute_txid()) {
+                return Err(bad());
+            }
+            retired.push(Arc::new(tx));
+        }
+        Ok(retired)
+    }
+
+    /// The stored broadcasts that are tracked, oldest first.
     pub(super) fn load_broadcasts(&self) -> Result<Vec<BroadcastRow>, OnchainWalletError> {
         let connection = self.connection();
         let mut statement = connection
             .prepare(
                 "SELECT txid, raw_tx, state, kind, replaces_txid, fee_sats, created_at,
                      last_attempt_at, attempts
-                 FROM broadcasts ORDER BY created_at, txid",
+                 FROM broadcasts WHERE state <> 'retired' ORDER BY created_at, txid",
             )
             .map_err(sql_error)?;
         let mut query = statement.query([]).map_err(sql_error)?;
