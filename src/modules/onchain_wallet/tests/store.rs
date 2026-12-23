@@ -348,6 +348,7 @@ fn the_store_uses_a_rollback_journal_with_full_sync() {
     assert_eq!(pragma("journal_mode"), "delete");
     // 2 is FULL.
     assert_eq!(pragma("synchronous"), "2");
+    assert_eq!(pragma("fullfsync"), "1");
     drop(store);
     for suffix in ["-wal", "-shm", "-journal"] {
         assert!(!dir

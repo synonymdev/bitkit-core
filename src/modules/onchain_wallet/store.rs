@@ -182,6 +182,8 @@ impl Store {
         // transaction. One connection writes here, so WAL's concurrent readers gain nothing.
         // With synchronous=FULL a commit is on disk before it returns, and a crash at any
         // point leaves the last committed state: the journal rolls a half-written one back.
+        // On Apple systems fsync leaves the data in the drive's cache, where a power loss
+        // can take it; fullfsync makes SQLite use F_FULLFSYNC there. Elsewhere it does nothing.
         let journal_mode: String = connection
             .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
             .map_err(sql_error)?;
@@ -191,7 +193,7 @@ impl Store {
             ));
         }
         connection
-            .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")
+            .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=ON;")
             .map_err(sql_error)?;
         Self::migrate(&mut connection)?;
         Self::check_identity(&mut connection, network, seed_id)?;
