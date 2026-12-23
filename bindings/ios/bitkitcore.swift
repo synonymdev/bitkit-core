@@ -1269,10 +1269,20 @@ public func FfiConverterTypeJadeTransportCallback_lower(_ value: JadeTransportCa
  * Locks: `state` guards the wallets and is only held for in-memory work and short store
  * writes, never across a network call. A sync plans under it, talks to the server without
  * it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+ * A send builds and signs under it, and broadcasts without it.
  * Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
- * `last_sync` is only taken by the sync that holds `sync_gate`.
+ * `last_sync` is only taken by the sync that holds `sync_gate`. A prepared send's own status
+ * lock comes before `state`.
  */
 public protocol OnchainWalletProtocol: AnyObject, Sendable {
+    
+    /**
+     * Spends this wallet's outputs of the pending transaction `txid` in a child that pays
+     * `fee_rate`, so miners take both. Without a rate, the one
+     * `calculate_cpfp_fee_rate(txid, true)` gives is used. The child pays to
+     * `destination_address`, or to a change address of this wallet.
+     */
+    func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?) async throws  -> OnchainSendResult
     
     /**
      * Loads another address type of account 0 from the store, or creates it. The next sync
@@ -1306,6 +1316,41 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func balance() async throws  -> OnchainWalletBalance
     
     /**
+     * Replaces the pending transaction `txid` with one that pays `fee_rate` and the same
+     * recipients. The higher fee comes out of its change, then out of other confirmed coins.
+     * The result names the replacement.
+     */
+    func bumpFeeByRbf(txid: String, feeRate: OnchainFeeRate) async throws  -> OnchainSendResult
+    
+    /**
+     * The fee rate a child of the pending transaction `parent_txid` needs so that both
+     * together pay the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     */
+    func calculateCpfpFeeRate(parentTxid: String, urgent: Bool) async throws  -> OnchainFeeRate
+    
+    /**
+     * [`Self::calculate_cpfp_fee_rate`] for a rate the caller already has. No network call.
+     */
+    func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate) async throws  -> OnchainFeeRate
+    
+    /**
+     * The fee of sending every spendable coin to `address`.
+     */
+    func calculateSendAllFee(address: String, feeRate: OnchainFeeRate) async throws  -> UInt64
+    
+    /**
+     * The fee of sending `amount_sats` to `address`. When the spendable balance covers the
+     * amount but not its fee on top, this is the fee of sending everything.
+     */
+    func calculateTotalFee(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> UInt64
+    
+    /**
+     * The server's fee estimates for confirmation within each of `target_blocks`, asked
+     * for now. Nothing is cached and the wallet never asks on its own.
+     */
+    func estimateFeeRates(targetBlocks: [UInt32]) async throws  -> [OnchainFeeEstimate]
+    
+    /**
      * The xpub at `m/purpose'/coin_type'/account_index'`, for any account, loaded or not.
      */
     func exportOnchainWalletAccountXpub(addressType: OnchainAddressType, accountIndex: UInt32) async throws  -> String
@@ -1329,6 +1374,16 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
      * The loaded accounts at index 1 and above.
      */
     func listOnchainWalletAccounts() async throws  -> [OnchainWalletAccount]
+    
+    /**
+     * The transactions this wallet broadcast that are not confirmed, oldest first.
+     */
+    func listPendingBroadcasts() async throws  -> [OnchainPendingBroadcast]
+    
+    /**
+     * The outputs a send may spend now.
+     */
+    func listSpendableOutputs() async throws  -> [OnchainWalletUtxo]
     
     /**
      * Transactions of all loaded accounts: unconfirmed first, then newest block first.
@@ -1357,6 +1412,24 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func newAddressInfoForType(addressType: OnchainAddressType) async throws  -> OnchainAddressInfo
     
     /**
+     * [`Self::prepare_send_to_address`] for every spendable coin.
+     */
+    func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate) async throws  -> PreparedOnchainSend
+    
+    /**
+     * Builds and signs a send without broadcasting it, to show its txid and fee first. Its
+     * coins are held until it is broadcast, cancelled, dropped or ten minutes old.
+     */
+    func prepareSendToAddress(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> PreparedOnchainSend
+    
+    /**
+     * Hands the pending transaction `txid` to the server again, unchanged. For a send whose
+     * outcome is unknown this is the safe retry: it cannot pay twice. A refusal here
+     * changes nothing; a sync decides what became of the transaction.
+     */
+    func rebroadcastTransaction(txid: String) async throws  -> OnchainSendResult
+    
+    /**
      * Unloads an address type. Its stored data is kept.
      */
     func removeAddressTypeFromMonitor(addressType: OnchainAddressType) async throws 
@@ -1372,6 +1445,23 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func revealReceiveAddressesTo(addressType: OnchainAddressType, index: UInt32) async throws 
     
     func revealReceiveAddressesToAccount(addressType: OnchainAddressType, accountIndex: UInt32, index: UInt32) async throws 
+    
+    /**
+     * Picks outputs that pay `target_amount_sats` and their fee at `fee_rate`, among
+     * `utxos` or all spendable ones. Nothing is held: pass the result to a send.
+     */
+    func selectUtxosWithAlgorithm(targetAmountSats: UInt64, feeRate: OnchainFeeRate, algorithm: OnchainCoinSelectionAlgorithm, utxos: [OnchainOutPoint]?) async throws  -> [OnchainWalletUtxo]
+    
+    /**
+     * Sends every spendable coin to `address`, less the fee.
+     */
+    func sendAllToAddress(address: String, feeRate: OnchainFeeRate) async throws  -> OnchainSendResult
+    
+    /**
+     * Sends `amount_sats` to `address`, from `utxos_to_spend` exactly when given. The
+     * transaction signals replace-by-fee. `Err` means nothing was sent and no coin is held.
+     */
+    func sendToAddress(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?) async throws  -> OnchainSendResult
     
     /**
      * Switches the Electrum server without reopening the wallet. No network call; the next
@@ -1414,8 +1504,10 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
  * Locks: `state` guards the wallets and is only held for in-memory work and short store
  * writes, never across a network call. A sync plans under it, talks to the server without
  * it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+ * A send builds and signs under it, and broadcasts without it.
  * Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
- * `last_sync` is only taken by the sync that holds `sync_gate`.
+ * `last_sync` is only taken by the sync that holds `sync_gate`. A prepared send's own status
+ * lock comes before `state`.
  */
 open class OnchainWallet: OnchainWalletProtocol, @unchecked Sendable {
     fileprivate let pointer: UnsafeMutableRawPointer!
@@ -1498,6 +1590,29 @@ public static func `open`(mnemonic: String, passphrase: String?, network: Networ
 }
     
 
+    
+    /**
+     * Spends this wallet's outputs of the pending transaction `txid` in a child that pays
+     * `fee_rate`, so miners take both. Without a rate, the one
+     * `calculate_cpfp_fee_rate(txid, true)` gives is used. The child pays to
+     * `destination_address`, or to a change address of this wallet.
+     */
+open func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?)async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_accelerate_by_cpfp(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid),FfiConverterOptionTypeOnchainFeeRate.lower(feeRate),FfiConverterOptionString.lower(destinationAddress)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
     
     /**
      * Loads another address type of account 0 from the store, or creates it. The next sync
@@ -1636,6 +1751,131 @@ open func balance()async throws  -> OnchainWalletBalance  {
 }
     
     /**
+     * Replaces the pending transaction `txid` with one that pays `fee_rate` and the same
+     * recipients. The higher fee comes out of its change, then out of other confirmed coins.
+     * The result names the replacement.
+     */
+open func bumpFeeByRbf(txid: String, feeRate: OnchainFeeRate)async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_bump_fee_by_rbf(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The fee rate a child of the pending transaction `parent_txid` needs so that both
+     * together pay the server's estimate for confirmation within 2 blocks (`urgent`) or 6.
+     */
+open func calculateCpfpFeeRate(parentTxid: String, urgent: Bool)async throws  -> OnchainFeeRate  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_calculate_cpfp_fee_rate(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(parentTxid),FfiConverterBool.lower(urgent)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainFeeRate_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * [`Self::calculate_cpfp_fee_rate`] for a rate the caller already has. No network call.
+     */
+open func calculateCpfpFeeRateForTarget(parentTxid: String, targetFeeRate: OnchainFeeRate)async throws  -> OnchainFeeRate  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_calculate_cpfp_fee_rate_for_target(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(parentTxid),FfiConverterTypeOnchainFeeRate_lower(targetFeeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainFeeRate_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The fee of sending every spendable coin to `address`.
+     */
+open func calculateSendAllFee(address: String, feeRate: OnchainFeeRate)async throws  -> UInt64  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_calculate_send_all_fee(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_u64,
+            completeFunc: ffi_bitkitcore_rust_future_complete_u64,
+            freeFunc: ffi_bitkitcore_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The fee of sending `amount_sats` to `address`. When the spendable balance covers the
+     * amount but not its fee on top, this is the fee of sending everything.
+     */
+open func calculateTotalFee(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> UInt64  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_calculate_total_fee(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterUInt64.lower(amountSats),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_u64,
+            completeFunc: ffi_bitkitcore_rust_future_complete_u64,
+            freeFunc: ffi_bitkitcore_rust_future_free_u64,
+            liftFunc: FfiConverterUInt64.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The server's fee estimates for confirmation within each of `target_blocks`, asked
+     * for now. Nothing is cached and the wallet never asks on its own.
+     */
+open func estimateFeeRates(targetBlocks: [UInt32])async throws  -> [OnchainFeeEstimate]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_estimate_fee_rates(
+                    self.uniffiClonePointer(),
+                    FfiConverterSequenceUInt32.lower(targetBlocks)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainFeeEstimate.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
      * The xpub at `m/purpose'/coin_type'/account_index'`, for any account, loaded or not.
      */
 open func exportOnchainWalletAccountXpub(addressType: OnchainAddressType, accountIndex: UInt32)async throws  -> String  {
@@ -1746,6 +1986,46 @@ open func listOnchainWalletAccounts()async throws  -> [OnchainWalletAccount]  {
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeOnchainWalletAccount.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The transactions this wallet broadcast that are not confirmed, oldest first.
+     */
+open func listPendingBroadcasts()async throws  -> [OnchainPendingBroadcast]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_pending_broadcasts(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainPendingBroadcast.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The outputs a send may spend now.
+     */
+open func listSpendableOutputs()async throws  -> [OnchainWalletUtxo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_spendable_outputs(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletUtxo.lift,
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -1897,6 +2177,69 @@ open func newAddressInfoForType(addressType: OnchainAddressType)async throws  ->
 }
     
     /**
+     * [`Self::prepare_send_to_address`] for every spendable coin.
+     */
+open func prepareSendAllToAddress(address: String, feeRate: OnchainFeeRate)async throws  -> PreparedOnchainSend  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_prepare_send_all_to_address(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_pointer,
+            freeFunc: ffi_bitkitcore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypePreparedOnchainSend_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Builds and signs a send without broadcasting it, to show its txid and fee first. Its
+     * coins are held until it is broadcast, cancelled, dropped or ten minutes old.
+     */
+open func prepareSendToAddress(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> PreparedOnchainSend  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_prepare_send_to_address(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterUInt64.lower(amountSats),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_pointer,
+            freeFunc: ffi_bitkitcore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypePreparedOnchainSend_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Hands the pending transaction `txid` to the server again, unchanged. For a send whose
+     * outcome is unknown this is the safe retry: it cannot pay twice. A refusal here
+     * changes nothing; a sync decides what became of the transaction.
+     */
+open func rebroadcastTransaction(txid: String)async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_rebroadcast_transaction(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(txid)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
      * Unloads an address type. Its stored data is kept.
      */
 open func removeAddressTypeFromMonitor(addressType: OnchainAddressType)async throws   {
@@ -1969,6 +2312,68 @@ open func revealReceiveAddressesToAccount(addressType: OnchainAddressType, accou
             completeFunc: ffi_bitkitcore_rust_future_complete_void,
             freeFunc: ffi_bitkitcore_rust_future_free_void,
             liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Picks outputs that pay `target_amount_sats` and their fee at `fee_rate`, among
+     * `utxos` or all spendable ones. Nothing is held: pass the result to a send.
+     */
+open func selectUtxosWithAlgorithm(targetAmountSats: UInt64, feeRate: OnchainFeeRate, algorithm: OnchainCoinSelectionAlgorithm, utxos: [OnchainOutPoint]?)async throws  -> [OnchainWalletUtxo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_select_utxos_with_algorithm(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(targetAmountSats),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterTypeOnchainCoinSelectionAlgorithm_lower(algorithm),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxos)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletUtxo.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Sends every spendable coin to `address`, less the fee.
+     */
+open func sendAllToAddress(address: String, feeRate: OnchainFeeRate)async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_send_all_to_address(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterTypeOnchainFeeRate_lower(feeRate)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Sends `amount_sats` to `address`, from `utxos_to_spend` exactly when given. The
+     * transaction signals replace-by-fee. `Err` means nothing was sent and no coin is held.
+     */
+open func sendToAddress(address: String, amountSats: UInt64, feeRate: OnchainFeeRate, utxosToSpend: [OnchainOutPoint]?)async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_send_to_address(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(address),FfiConverterUInt64.lower(amountSats),FfiConverterTypeOnchainFeeRate_lower(feeRate),FfiConverterOptionSequenceTypeOnchainOutPoint.lower(utxosToSpend)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -2133,6 +2538,235 @@ public func FfiConverterTypeOnchainWallet_lift(_ pointer: UnsafeMutableRawPointe
 #endif
 public func FfiConverterTypeOnchainWallet_lower(_ value: OnchainWallet) -> UnsafeMutableRawPointer {
     return FfiConverterTypeOnchainWallet.lower(value)
+}
+
+
+
+
+
+
+/**
+ * A send that is built and signed but not broadcast. Named after ldk-node's
+ * `PreparedOnchainSend`.
+ *
+ * It holds its coins: no other send spends them until this one is broadcast or cancelled.
+ * Dropping it cancels it, and so does the wallet after ten minutes.
+ */
+public protocol PreparedOnchainSendProtocol: AnyObject, Sendable {
+    
+    /**
+     * Broadcasts the transaction. After `Err(Connection)` or `Err(Timeout)` it is still
+     * prepared and can be broadcast again; after any other error it is cancelled.
+     */
+    func broadcast() async throws  -> OnchainSendResult
+    
+    /**
+     * Frees the coins. Does nothing when it is already cancelled.
+     */
+    func cancel() async throws 
+    
+    /**
+     * The outputs the transaction spends.
+     */
+    func inputs()  -> [OnchainOutPoint]
+    
+    func miningFeeSats()  -> UInt64
+    
+    /**
+     * What the recipient gets: the amount asked for, or for a send of everything what is
+     * left after the fee.
+     */
+    func recipientAmountSats()  -> UInt64
+    
+    func txid()  -> String
+    
+}
+/**
+ * A send that is built and signed but not broadcast. Named after ldk-node's
+ * `PreparedOnchainSend`.
+ *
+ * It holds its coins: no other send spends them until this one is broadcast or cancelled.
+ * Dropping it cancels it, and so does the wallet after ten minutes.
+ */
+open class PreparedOnchainSend: PreparedOnchainSendProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_bitkitcore_fn_clone_preparedonchainsend(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_bitkitcore_fn_free_preparedonchainsend(pointer, $0) }
+    }
+
+    
+
+    
+    /**
+     * Broadcasts the transaction. After `Err(Connection)` or `Err(Timeout)` it is still
+     * prepared and can be broadcast again; after any other error it is cancelled.
+     */
+open func broadcast()async throws  -> OnchainSendResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_preparedonchainsend_broadcast(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Frees the coins. Does nothing when it is already cancelled.
+     */
+open func cancel()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_preparedonchainsend_cancel(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The outputs the transaction spends.
+     */
+open func inputs() -> [OnchainOutPoint]  {
+    return try!  FfiConverterSequenceTypeOnchainOutPoint.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_inputs(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func miningFeeSats() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_mining_fee_sats(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+    /**
+     * What the recipient gets: the amount asked for, or for a send of everything what is
+     * left after the fee.
+     */
+open func recipientAmountSats() -> UInt64  {
+    return try!  FfiConverterUInt64.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_recipient_amount_sats(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+open func txid() -> String  {
+    return try!  FfiConverterString.lift(try! rustCall() {
+    uniffi_bitkitcore_fn_method_preparedonchainsend_txid(self.uniffiClonePointer(),$0
+    )
+})
+}
+    
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePreparedOnchainSend: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = PreparedOnchainSend
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> PreparedOnchainSend {
+        return PreparedOnchainSend(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: PreparedOnchainSend) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PreparedOnchainSend {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: PreparedOnchainSend, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedOnchainSend_lift(_ pointer: UnsafeMutableRawPointer) throws -> PreparedOnchainSend {
+    return try FfiConverterTypePreparedOnchainSend.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePreparedOnchainSend_lower(_ value: PreparedOnchainSend) -> UnsafeMutableRawPointer {
+    return FfiConverterTypePreparedOnchainSend.lower(value)
 }
 
 
@@ -10696,6 +11330,370 @@ public func FfiConverterTypeOnchainAddressTypeBalance_lift(_ buf: RustBuffer) th
 #endif
 public func FfiConverterTypeOnchainAddressTypeBalance_lower(_ value: OnchainAddressTypeBalance) -> RustBuffer {
     return FfiConverterTypeOnchainAddressTypeBalance.lower(value)
+}
+
+
+/**
+ * A server's fee estimate for confirmation within `target_blocks`.
+ */
+public struct OnchainFeeEstimate {
+    public var targetBlocks: UInt32
+    /**
+     * `None` when the server has no estimate for the target.
+     */
+    public var feeRate: OnchainFeeRate?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(targetBlocks: UInt32, 
+        /**
+         * `None` when the server has no estimate for the target.
+         */feeRate: OnchainFeeRate?) {
+        self.targetBlocks = targetBlocks
+        self.feeRate = feeRate
+    }
+}
+
+#if compiler(>=6)
+extension OnchainFeeEstimate: Sendable {}
+#endif
+
+
+extension OnchainFeeEstimate: Equatable, Hashable {
+    public static func ==(lhs: OnchainFeeEstimate, rhs: OnchainFeeEstimate) -> Bool {
+        if lhs.targetBlocks != rhs.targetBlocks {
+            return false
+        }
+        if lhs.feeRate != rhs.feeRate {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(targetBlocks)
+        hasher.combine(feeRate)
+    }
+}
+
+extension OnchainFeeEstimate: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainFeeEstimate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainFeeEstimate {
+        return
+            try OnchainFeeEstimate(
+                targetBlocks: FfiConverterUInt32.read(from: &buf), 
+                feeRate: FfiConverterOptionTypeOnchainFeeRate.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainFeeEstimate, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.targetBlocks, into: &buf)
+        FfiConverterOptionTypeOnchainFeeRate.write(value.feeRate, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainFeeEstimate_lift(_ buf: RustBuffer) throws -> OnchainFeeEstimate {
+    return try FfiConverterTypeOnchainFeeEstimate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainFeeEstimate_lower(_ value: OnchainFeeEstimate) -> RustBuffer {
+    return FfiConverterTypeOnchainFeeEstimate.lower(value)
+}
+
+
+/**
+ * A fee rate in satoshis per 1000 weight units. 1 sat/vB is 250.
+ */
+public struct OnchainFeeRate {
+    public var satPerKwu: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(satPerKwu: UInt64) {
+        self.satPerKwu = satPerKwu
+    }
+}
+
+#if compiler(>=6)
+extension OnchainFeeRate: Sendable {}
+#endif
+
+
+extension OnchainFeeRate: Equatable, Hashable {
+    public static func ==(lhs: OnchainFeeRate, rhs: OnchainFeeRate) -> Bool {
+        if lhs.satPerKwu != rhs.satPerKwu {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(satPerKwu)
+    }
+}
+
+extension OnchainFeeRate: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainFeeRate: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainFeeRate {
+        return
+            try OnchainFeeRate(
+                satPerKwu: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainFeeRate, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.satPerKwu, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainFeeRate_lift(_ buf: RustBuffer) throws -> OnchainFeeRate {
+    return try FfiConverterTypeOnchainFeeRate.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainFeeRate_lower(_ value: OnchainFeeRate) -> RustBuffer {
+    return FfiConverterTypeOnchainFeeRate.lower(value)
+}
+
+
+/**
+ * One output of a transaction.
+ */
+public struct OnchainOutPoint {
+    public var txid: String
+    public var vout: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(txid: String, vout: UInt32) {
+        self.txid = txid
+        self.vout = vout
+    }
+}
+
+#if compiler(>=6)
+extension OnchainOutPoint: Sendable {}
+#endif
+
+
+extension OnchainOutPoint: Equatable, Hashable {
+    public static func ==(lhs: OnchainOutPoint, rhs: OnchainOutPoint) -> Bool {
+        if lhs.txid != rhs.txid {
+            return false
+        }
+        if lhs.vout != rhs.vout {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(txid)
+        hasher.combine(vout)
+    }
+}
+
+extension OnchainOutPoint: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainOutPoint: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainOutPoint {
+        return
+            try OnchainOutPoint(
+                txid: FfiConverterString.read(from: &buf), 
+                vout: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainOutPoint, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.txid, into: &buf)
+        FfiConverterUInt32.write(value.vout, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainOutPoint_lift(_ buf: RustBuffer) throws -> OnchainOutPoint {
+    return try FfiConverterTypeOnchainOutPoint.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainOutPoint_lower(_ value: OnchainOutPoint) -> RustBuffer {
+    return FfiConverterTypeOnchainOutPoint.lower(value)
+}
+
+
+/**
+ * A transaction this wallet broadcast that is not confirmed yet.
+ */
+public struct OnchainPendingBroadcast {
+    public var txid: String
+    public var state: OnchainBroadcastState
+    public var kind: OnchainBroadcastKind
+    public var feeSats: UInt64
+    /**
+     * The transaction a fee bump replaces.
+     */
+    public var replacesTxid: String?
+    /**
+     * Unix seconds.
+     */
+    public var createdAt: UInt64
+    /**
+     * When it was last handed to a server, in Unix seconds.
+     */
+    public var lastAttemptAt: UInt64
+    public var attempts: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(txid: String, state: OnchainBroadcastState, kind: OnchainBroadcastKind, feeSats: UInt64, 
+        /**
+         * The transaction a fee bump replaces.
+         */replacesTxid: String?, 
+        /**
+         * Unix seconds.
+         */createdAt: UInt64, 
+        /**
+         * When it was last handed to a server, in Unix seconds.
+         */lastAttemptAt: UInt64, attempts: UInt32) {
+        self.txid = txid
+        self.state = state
+        self.kind = kind
+        self.feeSats = feeSats
+        self.replacesTxid = replacesTxid
+        self.createdAt = createdAt
+        self.lastAttemptAt = lastAttemptAt
+        self.attempts = attempts
+    }
+}
+
+#if compiler(>=6)
+extension OnchainPendingBroadcast: Sendable {}
+#endif
+
+
+extension OnchainPendingBroadcast: Equatable, Hashable {
+    public static func ==(lhs: OnchainPendingBroadcast, rhs: OnchainPendingBroadcast) -> Bool {
+        if lhs.txid != rhs.txid {
+            return false
+        }
+        if lhs.state != rhs.state {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        if lhs.feeSats != rhs.feeSats {
+            return false
+        }
+        if lhs.replacesTxid != rhs.replacesTxid {
+            return false
+        }
+        if lhs.createdAt != rhs.createdAt {
+            return false
+        }
+        if lhs.lastAttemptAt != rhs.lastAttemptAt {
+            return false
+        }
+        if lhs.attempts != rhs.attempts {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(txid)
+        hasher.combine(state)
+        hasher.combine(kind)
+        hasher.combine(feeSats)
+        hasher.combine(replacesTxid)
+        hasher.combine(createdAt)
+        hasher.combine(lastAttemptAt)
+        hasher.combine(attempts)
+    }
+}
+
+extension OnchainPendingBroadcast: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainPendingBroadcast: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainPendingBroadcast {
+        return
+            try OnchainPendingBroadcast(
+                txid: FfiConverterString.read(from: &buf), 
+                state: FfiConverterTypeOnchainBroadcastState.read(from: &buf), 
+                kind: FfiConverterTypeOnchainBroadcastKind.read(from: &buf), 
+                feeSats: FfiConverterUInt64.read(from: &buf), 
+                replacesTxid: FfiConverterOptionString.read(from: &buf), 
+                createdAt: FfiConverterUInt64.read(from: &buf), 
+                lastAttemptAt: FfiConverterUInt64.read(from: &buf), 
+                attempts: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainPendingBroadcast, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.txid, into: &buf)
+        FfiConverterTypeOnchainBroadcastState.write(value.state, into: &buf)
+        FfiConverterTypeOnchainBroadcastKind.write(value.kind, into: &buf)
+        FfiConverterUInt64.write(value.feeSats, into: &buf)
+        FfiConverterOptionString.write(value.replacesTxid, into: &buf)
+        FfiConverterUInt64.write(value.createdAt, into: &buf)
+        FfiConverterUInt64.write(value.lastAttemptAt, into: &buf)
+        FfiConverterUInt32.write(value.attempts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainPendingBroadcast_lift(_ buf: RustBuffer) throws -> OnchainPendingBroadcast {
+    return try FfiConverterTypeOnchainPendingBroadcast.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainPendingBroadcast_lower(_ value: OnchainPendingBroadcast) -> RustBuffer {
+    return FfiConverterTypeOnchainPendingBroadcast.lower(value)
 }
 
 
@@ -27174,6 +28172,390 @@ extension OnchainAddressType: Codable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum OnchainBroadcastKind {
+    
+    case send
+    case sendAll
+    /**
+     * A replacement that pays a higher fee.
+     */
+    case feeBump
+    /**
+     * A child that pays for its parent.
+     */
+    case cpfp
+}
+
+
+#if compiler(>=6)
+extension OnchainBroadcastKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainBroadcastKind: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainBroadcastKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainBroadcastKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .send
+        
+        case 2: return .sendAll
+        
+        case 3: return .feeBump
+        
+        case 4: return .cpfp
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainBroadcastKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .send:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .sendAll:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .feeBump:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .cpfp:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastKind_lift(_ buf: RustBuffer) throws -> OnchainBroadcastKind {
+    return try FfiConverterTypeOnchainBroadcastKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastKind_lower(_ value: OnchainBroadcastKind) -> RustBuffer {
+    return FfiConverterTypeOnchainBroadcastKind.lower(value)
+}
+
+
+extension OnchainBroadcastKind: Equatable, Hashable {}
+
+extension OnchainBroadcastKind: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Why a server refused a transaction. The server's own words are not passed on.
+ */
+
+public enum OnchainBroadcastRejection {
+    
+    /**
+     * Below the server's minimum fee, or too little to replace the transaction it conflicts
+     * with.
+     */
+    case feeTooLow
+    /**
+     * It spends a coin that a transaction in the mempool spends, and may not replace it.
+     */
+    case conflict
+    /**
+     * A coin it spends does not exist or is already spent in a block.
+     */
+    case missingInputs
+    /**
+     * Too many unconfirmed transactions in a row. Wait for a confirmation.
+     */
+    case tooLongMempoolChain
+    /**
+     * Valid, but against the server's relay rules.
+     */
+    case policy
+    /**
+     * Not a valid transaction.
+     */
+    case invalid
+}
+
+
+#if compiler(>=6)
+extension OnchainBroadcastRejection: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainBroadcastRejection: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainBroadcastRejection
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainBroadcastRejection {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .feeTooLow
+        
+        case 2: return .conflict
+        
+        case 3: return .missingInputs
+        
+        case 4: return .tooLongMempoolChain
+        
+        case 5: return .policy
+        
+        case 6: return .invalid
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainBroadcastRejection, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .feeTooLow:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .conflict:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .missingInputs:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .tooLongMempoolChain:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .policy:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .invalid:
+            writeInt(&buf, Int32(6))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastRejection_lift(_ buf: RustBuffer) throws -> OnchainBroadcastRejection {
+    return try FfiConverterTypeOnchainBroadcastRejection.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastRejection_lower(_ value: OnchainBroadcastRejection) -> RustBuffer {
+    return FfiConverterTypeOnchainBroadcastRejection.lower(value)
+}
+
+
+extension OnchainBroadcastRejection: Equatable, Hashable {}
+
+extension OnchainBroadcastRejection: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum OnchainBroadcastState {
+    
+    /**
+     * Handed to a server whose answer never came.
+     */
+    case unknown
+    /**
+     * A server took it. It is not confirmed yet.
+     */
+    case accepted
+}
+
+
+#if compiler(>=6)
+extension OnchainBroadcastState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainBroadcastState: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainBroadcastState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainBroadcastState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .unknown
+        
+        case 2: return .accepted
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainBroadcastState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .unknown:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .accepted:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastState_lift(_ buf: RustBuffer) throws -> OnchainBroadcastState {
+    return try FfiConverterTypeOnchainBroadcastState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainBroadcastState_lower(_ value: OnchainBroadcastState) -> RustBuffer {
+    return FfiConverterTypeOnchainBroadcastState.lower(value)
+}
+
+
+extension OnchainBroadcastState: Equatable, Hashable {}
+
+extension OnchainBroadcastState: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * How coins are chosen. Named after ldk-node's `CoinSelectionAlgorithm`.
+ */
+
+public enum OnchainCoinSelectionAlgorithm {
+    
+    /**
+     * Looks for a set that needs no change, and falls back to a random draw.
+     */
+    case branchAndBound
+    case largestFirst
+    case oldestFirst
+    case singleRandomDraw
+}
+
+
+#if compiler(>=6)
+extension OnchainCoinSelectionAlgorithm: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainCoinSelectionAlgorithm: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainCoinSelectionAlgorithm
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainCoinSelectionAlgorithm {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .branchAndBound
+        
+        case 2: return .largestFirst
+        
+        case 3: return .oldestFirst
+        
+        case 4: return .singleRandomDraw
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainCoinSelectionAlgorithm, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .branchAndBound:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .largestFirst:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .oldestFirst:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .singleRandomDraw:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainCoinSelectionAlgorithm_lift(_ buf: RustBuffer) throws -> OnchainCoinSelectionAlgorithm {
+    return try FfiConverterTypeOnchainCoinSelectionAlgorithm.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainCoinSelectionAlgorithm_lower(_ value: OnchainCoinSelectionAlgorithm) -> RustBuffer {
+    return FfiConverterTypeOnchainCoinSelectionAlgorithm.lower(value)
+}
+
+
+extension OnchainCoinSelectionAlgorithm: Equatable, Hashable {}
+
+extension OnchainCoinSelectionAlgorithm: Codable {}
+
+
+
+
+
+
 
 public enum OnchainError: Swift.Error {
 
@@ -27332,6 +28714,111 @@ extension OnchainKeychainKind: Codable {}
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * What a broadcast came to. Named after ldk-node's `OnchainSendResult`.
+ */
+
+public enum OnchainSendResult {
+    
+    /**
+     * The server took the transaction, or already had it.
+     */
+    case accepted(txid: String
+    )
+    /**
+     * The server refused it. It is in no mempool through this wallet, its coins are
+     * spendable again, and it is no longer listed.
+     */
+    case rejected(txid: String, reason: OnchainBroadcastRejection
+    )
+    /**
+     * The connection failed after the transaction was handed to it, or the answer made no
+     * sense, so the transaction may or may not be in the network. It stays listed and its
+     * coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
+     * transaction again. Do not send the payment again while it is listed.
+     */
+    case unknown(txid: String
+    )
+}
+
+
+#if compiler(>=6)
+extension OnchainSendResult: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainSendResult: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainSendResult
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainSendResult {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .accepted(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .rejected(txid: try FfiConverterString.read(from: &buf), reason: try FfiConverterTypeOnchainBroadcastRejection.read(from: &buf)
+        )
+        
+        case 3: return .unknown(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainSendResult, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .accepted(txid):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .rejected(txid,reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(txid, into: &buf)
+            FfiConverterTypeOnchainBroadcastRejection.write(reason, into: &buf)
+            
+        
+        case let .unknown(txid):
+            writeInt(&buf, Int32(3))
+            FfiConverterString.write(txid, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSendResult_lift(_ buf: RustBuffer) throws -> OnchainSendResult {
+    return try FfiConverterTypeOnchainSendResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSendResult_lower(_ value: OnchainSendResult) -> RustBuffer {
+    return FfiConverterTypeOnchainSendResult.lower(value)
+}
+
+
+extension OnchainSendResult: Equatable, Hashable {}
+
+extension OnchainSendResult: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
 public enum OnchainSyncKind {
     
@@ -27473,6 +28960,77 @@ public enum OnchainWalletError: Swift.Error {
      * accounts that changed; sync again.
      */
     case SyncSuperseded
+    case InvalidAddress
+    case AddressNetworkMismatch
+    case ZeroAmount
+    /**
+     * The network does not relay an output this small to this address.
+     */
+    case AmountBelowDust(minSats: UInt64
+    )
+    case FeeRateTooLow(minSatPerKwu: UInt64
+    )
+    /**
+     * A guard against a fee typed in the wrong unit.
+     */
+    case FeeRateTooHigh(maxSatPerKwu: UInt64
+    )
+    /**
+     * The spendable coins do not cover the amount and its fee.
+     */
+    case InsufficientFunds
+    /**
+     * A chosen output is unknown, spent, immature, unconfirmed and not trusted, or held by
+     * another send that was prepared and not yet broadcast or cancelled.
+     */
+    case UtxoNotSpendable
+    case NoSpendableOutputs
+    case TransactionNotFound
+    case TransactionAlreadyConfirmed
+    /**
+     * Some input of the transaction is not this wallet's, so it cannot sign a replacement.
+     */
+    case TransactionNotOwned
+    /**
+     * The transaction does not signal replace-by-fee, or another pending transaction of
+     * this wallet spends one of its outputs and would be cancelled with it.
+     */
+    case TransactionNotReplaceable
+    /**
+     * A replacement must pay at least `min_sat_per_kwu`.
+     */
+    case ReplacementFeeTooLow(minSatPerKwu: UInt64
+    )
+    /**
+     * The transaction has no change output to take the higher fee from and the wallet has
+     * no other confirmed coin to add. Child-pays-for-parent is the other way to speed it up.
+     */
+    case NoChangeOutput
+    /**
+     * The transaction would spend more coins than one transaction may. Send less, or choose
+     * the outputs to spend.
+     */
+    case TransactionTooLarge
+    /**
+     * The signed transaction is not what was asked for. It was not broadcast.
+     */
+    case TransactionVerificationFailed(reason: String
+    )
+    case SigningFailed
+    case PreparedSendCancelled
+    /**
+     * A prepared send holds its coins for a limited time. Prepare it again.
+     */
+    case PreparedSendExpired
+    case PreparedSendAlreadyBroadcast
+    /**
+     * The server has no estimate for the confirmation target.
+     */
+    case FeeEstimateUnavailable
+    /**
+     * An input of the transaction was spent by another transaction since it was built.
+     */
+    case InputsAlreadySpent
     case Internal(reason: String
     )
 }
@@ -27527,7 +29085,40 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
             reason: try FfiConverterString.read(from: &buf)
             )
         case 22: return .SyncSuperseded
-        case 23: return .Internal(
+        case 23: return .InvalidAddress
+        case 24: return .AddressNetworkMismatch
+        case 25: return .ZeroAmount
+        case 26: return .AmountBelowDust(
+            minSats: try FfiConverterUInt64.read(from: &buf)
+            )
+        case 27: return .FeeRateTooLow(
+            minSatPerKwu: try FfiConverterUInt64.read(from: &buf)
+            )
+        case 28: return .FeeRateTooHigh(
+            maxSatPerKwu: try FfiConverterUInt64.read(from: &buf)
+            )
+        case 29: return .InsufficientFunds
+        case 30: return .UtxoNotSpendable
+        case 31: return .NoSpendableOutputs
+        case 32: return .TransactionNotFound
+        case 33: return .TransactionAlreadyConfirmed
+        case 34: return .TransactionNotOwned
+        case 35: return .TransactionNotReplaceable
+        case 36: return .ReplacementFeeTooLow(
+            minSatPerKwu: try FfiConverterUInt64.read(from: &buf)
+            )
+        case 37: return .NoChangeOutput
+        case 38: return .TransactionTooLarge
+        case 39: return .TransactionVerificationFailed(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 40: return .SigningFailed
+        case 41: return .PreparedSendCancelled
+        case 42: return .PreparedSendExpired
+        case 43: return .PreparedSendAlreadyBroadcast
+        case 44: return .FeeEstimateUnavailable
+        case 45: return .InputsAlreadySpent
+        case 46: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -27637,8 +29228,105 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
             writeInt(&buf, Int32(22))
         
         
-        case let .Internal(reason):
+        case .InvalidAddress:
             writeInt(&buf, Int32(23))
+        
+        
+        case .AddressNetworkMismatch:
+            writeInt(&buf, Int32(24))
+        
+        
+        case .ZeroAmount:
+            writeInt(&buf, Int32(25))
+        
+        
+        case let .AmountBelowDust(minSats):
+            writeInt(&buf, Int32(26))
+            FfiConverterUInt64.write(minSats, into: &buf)
+            
+        
+        case let .FeeRateTooLow(minSatPerKwu):
+            writeInt(&buf, Int32(27))
+            FfiConverterUInt64.write(minSatPerKwu, into: &buf)
+            
+        
+        case let .FeeRateTooHigh(maxSatPerKwu):
+            writeInt(&buf, Int32(28))
+            FfiConverterUInt64.write(maxSatPerKwu, into: &buf)
+            
+        
+        case .InsufficientFunds:
+            writeInt(&buf, Int32(29))
+        
+        
+        case .UtxoNotSpendable:
+            writeInt(&buf, Int32(30))
+        
+        
+        case .NoSpendableOutputs:
+            writeInt(&buf, Int32(31))
+        
+        
+        case .TransactionNotFound:
+            writeInt(&buf, Int32(32))
+        
+        
+        case .TransactionAlreadyConfirmed:
+            writeInt(&buf, Int32(33))
+        
+        
+        case .TransactionNotOwned:
+            writeInt(&buf, Int32(34))
+        
+        
+        case .TransactionNotReplaceable:
+            writeInt(&buf, Int32(35))
+        
+        
+        case let .ReplacementFeeTooLow(minSatPerKwu):
+            writeInt(&buf, Int32(36))
+            FfiConverterUInt64.write(minSatPerKwu, into: &buf)
+            
+        
+        case .NoChangeOutput:
+            writeInt(&buf, Int32(37))
+        
+        
+        case .TransactionTooLarge:
+            writeInt(&buf, Int32(38))
+        
+        
+        case let .TransactionVerificationFailed(reason):
+            writeInt(&buf, Int32(39))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .SigningFailed:
+            writeInt(&buf, Int32(40))
+        
+        
+        case .PreparedSendCancelled:
+            writeInt(&buf, Int32(41))
+        
+        
+        case .PreparedSendExpired:
+            writeInt(&buf, Int32(42))
+        
+        
+        case .PreparedSendAlreadyBroadcast:
+            writeInt(&buf, Int32(43))
+        
+        
+        case .FeeEstimateUnavailable:
+            writeInt(&buf, Int32(44))
+        
+        
+        case .InputsAlreadySpent:
+            writeInt(&buf, Int32(45))
+        
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(46))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -32683,6 +34371,30 @@ fileprivate struct FfiConverterOptionTypeOnchainActivity: FfiConverterRustBuffer
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeOnchainFeeRate: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainFeeRate?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeOnchainFeeRate.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeOnchainFeeRate.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypePreActivityMetadata: FfiConverterRustBuffer {
     typealias SwiftType = PreActivityMetadata?
 
@@ -33451,6 +35163,30 @@ fileprivate struct FfiConverterOptionSequenceTypeIManualRefund: FfiConverterRust
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionSequenceTypeOnchainOutPoint: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainOutPoint]?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterSequenceTypeOnchainOutPoint.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterSequenceTypeOnchainOutPoint.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionSequenceTypePubkyProfileLink: FfiConverterRustBuffer {
     typealias SwiftType = [PubkyProfileLink]?
 
@@ -33493,6 +35229,31 @@ fileprivate struct FfiConverterOptionDictionaryStringString: FfiConverterRustBuf
         case 1: return try FfiConverterDictionaryStringString.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceUInt32: FfiConverterRustBuffer {
+    typealias SwiftType = [UInt32]
+
+    public static func write(_ value: [UInt32], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterUInt32.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [UInt32] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [UInt32]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterUInt32.read(from: &buf))
+        }
+        return seq
     }
 }
 
@@ -34066,6 +35827,81 @@ fileprivate struct FfiConverterSequenceTypeOnchainAddressInfo: FfiConverterRustB
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeOnchainAddressInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainFeeEstimate: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainFeeEstimate]
+
+    public static func write(_ value: [OnchainFeeEstimate], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainFeeEstimate.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainFeeEstimate] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainFeeEstimate]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainFeeEstimate.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainOutPoint: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainOutPoint]
+
+    public static func write(_ value: [OnchainOutPoint], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainOutPoint.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainOutPoint] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainOutPoint]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainOutPoint.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainPendingBroadcast: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainPendingBroadcast]
+
+    public static func write(_ value: [OnchainPendingBroadcast], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainPendingBroadcast.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainPendingBroadcast] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainPendingBroadcast]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainPendingBroadcast.read(from: &buf))
         }
         return seq
     }
@@ -39244,6 +41080,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_jadetransportcallback_get_chunk_size() != 29973) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_accelerate_by_cpfp() != 48039) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_add_address_type_to_monitor() != 38035) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -39265,6 +41104,24 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_balance() != 23645) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_bump_fee_by_rbf() != 6189) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate() != 12765) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_cpfp_fee_rate_for_target() != 29317) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_send_all_fee() != 24729) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_total_fee() != 29266) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_estimate_fee_rates() != 28422) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_export_onchain_wallet_account_xpub() != 28554) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -39281,6 +41138,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_onchain_wallet_accounts() != 43467) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_pending_broadcasts() != 21836) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_spendable_outputs() != 58563) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_transactions() != 10431) {
@@ -39307,6 +41170,15 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_info_for_type() != 38480) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_send_all_to_address() != 54770) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_prepare_send_to_address() != 28292) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_rebroadcast_transaction() != 36217) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_remove_address_type_from_monitor() != 2020) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -39317,6 +41189,15 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_reveal_receive_addresses_to_account() != 64652) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_select_utxos_with_algorithm() != 16245) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_send_all_to_address() != 59669) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_send_to_address() != 38631) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_set_electrum_server() != 3537) {
@@ -39332,6 +41213,24 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_sync() != 36578) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_broadcast() != 59432) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_cancel() != 40491) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_inputs() != 26908) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_mining_fee_sats() != 23673) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_recipient_amount_sats() != 41747) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_preparedonchainsend_txid() != 37944) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_trezortransportcallback_enumerate_devices() != 18766) {
