@@ -133,10 +133,9 @@ A new store knows nothing about the addresses ldk-node handed out. On its own, t
 `sync` full scans until 20 addresses in a row are unused and reveals up to the last one that
 was *paid*. ldk-node may have handed out more. Two things go wrong without the step below:
 
-- Funds are missed. A payment at an address more than 20 past the paid one before it is
-  beyond the scan's stop gap, and beyond the 25 addresses later syncs look ahead. The
-  wallet shows a lower balance. No later `sync` finds the rest, and a `full_scan` only with
-  a stop gap wide enough to reach it.
+- Funds are missed. The scan stops 20 unused addresses past the last paid one, and later
+  syncs look 25 ahead. No `sync` finds a payment further ahead than that, and a `full_scan`
+  only with a stop gap wide enough to reach it. The wallet shows a lower balance until then.
 - Addresses are reused. The wallet hands out again the addresses ldk-node showed after the
   last paid one, to another payer.
 
