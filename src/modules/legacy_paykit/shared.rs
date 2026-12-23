@@ -10,6 +10,8 @@ use chacha20poly1305::{
 };
 use serde::Deserialize;
 use std::future::Future;
+use std::time::Duration;
+use tokio::time::{sleep_until, Instant};
 use zeroize::Zeroizing;
 
 use registry::Generation;
@@ -25,6 +27,10 @@ use crate::modules::pubky::{
 const WRITES: &str = "/pub/paykit/v0/shared-state-writes/";
 const REGISTRY: &str = "/pub/paykit/v0/app-registry.json";
 const SHARED_STATE: &str = "/pub/paykit/v0/shared-state.bin";
+
+/// How long a read waits for a 3.2 write to end before it goes ahead.
+const WRITE_WAIT: Duration = Duration::from_secs(10);
+const WRITE_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Deserialize)]
 struct Envelope<'a> {
@@ -52,7 +58,7 @@ pub async fn fetch_legacy_paykit_state(
     crate::read_pubky(async move {
         let owner = owner.as_str();
         let writes = public_resource(owner, WRITES)?;
-        let (registry, current) = stable_read(
+        let (registry, current) = settled_read(
             || {
                 let directory = writes.clone();
                 async move {
@@ -76,6 +82,39 @@ pub async fn fetch_legacy_paykit_state(
     })
     .await
     .map_err(|_| LegacyPaykitBackupError::StateUnavailable)?
+}
+
+/// Reads once no 3.2 write is going on, or after [`WRITE_WAIT`] all the same.
+/// An app stopped in the middle of a write leaves its marker for good, because
+/// only the next run of 3.2 clears it. The state is replaced as a whole, so the
+/// one read then is the one from before that write.
+async fn settled_read<P, F>(
+    mut pending: impl FnMut() -> P,
+    mut fetch: impl FnMut(&'static str, usize) -> F,
+) -> Result<(Option<Vec<u8>>, Option<Vec<u8>>), PubkyError>
+where
+    P: Future<Output = Result<bool, PubkyError>>,
+    F: Future<Output = Result<Option<Vec<u8>>, PubkyError>>,
+{
+    let deadline = Instant::now() + WRITE_WAIT;
+    loop {
+        let waits = Instant::now() < deadline;
+        let writes = || {
+            let pending = waits.then(&mut pending);
+            async move {
+                match pending {
+                    Some(pending) => pending.await,
+                    None => Ok(false),
+                }
+            }
+        };
+        match stable_read(writes, &mut fetch).await {
+            Err(PubkyError::ConcurrentUpdate { .. }) if waits => {
+                sleep_until(deadline.min(Instant::now() + WRITE_CHECK_INTERVAL)).await;
+            }
+            result => return result,
+        }
+    }
 }
 
 // An interrupted 3.2 writer can finish during the download. Check both
@@ -218,6 +257,60 @@ mod tests {
             assert_eq!(replies.len(), if markers[0] { 3 } else { 0 });
             assert_eq!(writes.len(), usize::from(markers[0]));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_state_waits_only_a_short_time_for_a_write() {
+        let seconds = Duration::from_secs;
+        for (write_ends_after, waited) in [
+            (Some(seconds(0)), seconds(0)),
+            (Some(seconds(3)), seconds(3)),
+            (None, WRITE_WAIT),
+        ] {
+            let started = Instant::now();
+            let result = settled_read(
+                || {
+                    let is_over = write_ends_after.is_some_and(|end| started.elapsed() >= end);
+                    std::future::ready(Ok(!is_over))
+                },
+                |path, _| std::future::ready(Ok(Some(path.as_bytes().to_vec()))),
+            )
+            .await;
+            let expected = [REGISTRY, SHARED_STATE].map(|path| Some(path.as_bytes().to_vec()));
+            assert_eq!(result.unwrap(), expected.into());
+            assert_eq!(started.elapsed(), waited);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_state_that_changes_during_a_read_is_read_again() {
+        let mut states = [1, 2, 2, 2].into_iter();
+        let result = settled_read(
+            || std::future::ready(Ok(false)),
+            |path, _| {
+                let byte = if path == REGISTRY {
+                    3
+                } else {
+                    states.next().unwrap()
+                };
+                std::future::ready(Ok(Some(vec![byte])))
+            },
+        )
+        .await;
+        assert_eq!(result.unwrap(), (Some(vec![3]), Some(vec![2])));
+        assert_eq!(states.len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_shared_state_read_that_fails_is_not_repeated() {
+        let started = Instant::now();
+        let result = settled_read(
+            || std::future::ready(Err(PubkyError::transport("offline"))),
+            |_, _| std::future::ready(Ok(None)),
+        )
+        .await;
+        assert!(matches!(result, Err(PubkyError::Transport { .. })));
+        assert_eq!(started.elapsed(), Duration::ZERO);
     }
 
     #[test]
