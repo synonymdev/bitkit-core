@@ -154,6 +154,9 @@ struct SyncPlan {
     /// The transactions this wallet broadcast, with how often each was handed to a server
     /// when the requests were taken.
     tracked: HashMap<Txid, u32>,
+    /// The tracked transactions the wallets did not count then. The server is asked for
+    /// each by its id, because its histories never list them as missing.
+    uncounted: Vec<Txid>,
 }
 
 /// The last finished sync, for calls that waited for it.
@@ -1120,7 +1123,7 @@ impl OnchainWallet {
         let state = lock_or_recover(&self.state, "onchain wallet state").take();
         if let Some(mut state) = state {
             // Last chance for a change that an earlier failed write left staged.
-            if let Err(error) = Self::commit(&mut state, Vec::new()) {
+            if let Err(error) = Self::commit(&mut state, Vec::new(), Vec::new()) {
                 log::warn!("onchain wallet: stopping with an unwritten change: {error}");
             }
             if let Err(error) = state.aggregate.persist_all() {
@@ -1219,6 +1222,7 @@ impl OnchainWallet {
                 cached_txs: state.aggregate.cached_txs(),
                 changes: state.changes,
                 tracked: state.sends.tracked(),
+                uncounted: state.sends.uncounted(&state.aggregate),
             })
         })
     }
@@ -1274,6 +1278,7 @@ impl OnchainWallet {
             cached_txs,
             changes: planned_changes,
             tracked,
+            uncounted,
         } = self.plan_sync(&mode, &wanted)?;
         let stop_gap = match mode {
             SyncMode::Auto => DEFAULT_STOP_GAP,
@@ -1339,22 +1344,29 @@ impl OnchainWallet {
 
         // A server's history without a transaction this wallet broadcast is not enough to
         // drop it: the server is asked for the transaction itself, still with no lock held.
+        // The same goes for one the wallets do not count, like a fee bump whose answer was
+        // lost: no history says what became of it.
         let mut known_to_server: HashMap<Txid, Option<bool>> = HashMap::new();
+        let mut to_ask: Vec<Txid> = Vec::new();
         for (_, _, update, _) in &fetched {
-            for (txid, _) in &update.tx_update.evicted_ats {
-                if !tracked.contains_key(txid) || known_to_server.contains_key(txid) {
-                    continue;
-                }
-                wanted.check()?;
-                let known = source.transaction_known(*txid);
-                if let Err(error) = &known {
-                    log::debug!("onchain wallet: transaction lookup failed: {error}");
-                    if needs_reconnect(error) {
-                        self.drop_chain_source(server_generation);
-                    }
-                }
-                known_to_server.insert(*txid, known.ok());
+            to_ask.extend(update.tx_update.evicted_ats.iter().map(|(txid, _)| *txid));
+        }
+        if failure.is_none() {
+            to_ask.extend(uncounted);
+        }
+        for txid in to_ask {
+            if !tracked.contains_key(&txid) || known_to_server.contains_key(&txid) {
+                continue;
             }
+            wanted.check()?;
+            let known = source.transaction_known(txid);
+            if let Err(error) = &known {
+                log::debug!("onchain wallet: transaction lookup failed: {error}");
+                if needs_reconnect(error) {
+                    self.drop_chain_source(server_generation);
+                }
+            }
+            known_to_server.insert(txid, known.ok());
         }
 
         let result = {
@@ -1392,7 +1404,8 @@ impl OnchainWallet {
             }
             // The wallets are what they are now, whatever failed above; the stored
             // broadcasts follow them. A failed write is repeated with the next one.
-            if let Err(error) = Self::settle_broadcasts(state, &observed) {
+            if let Err(error) = self.settle_broadcasts(state, &observed, &tracked, &known_to_server)
+            {
                 log::warn!("onchain wallet: settled broadcasts were not stored");
                 log::debug!("onchain wallet: settle failure: {error}");
             }

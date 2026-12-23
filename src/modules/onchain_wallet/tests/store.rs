@@ -7,7 +7,8 @@ use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 
 use super::super::errors::OnchainWalletError;
 use super::super::store::{
-    delete_store, BroadcastRow, BroadcastWrite, SideWrite, Store, SCHEMA_VERSION, STORE_FILE_NAME,
+    delete_store, AccountWrite, BroadcastRow, BroadcastWrite, SideWrite, Store, SCHEMA_VERSION,
+    STORE_FILE_NAME,
 };
 use super::super::types::{
     OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
@@ -326,6 +327,68 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
     );
 }
 
+fn account_write(account_id: i64, n: u8) -> AccountWrite {
+    AccountWrite {
+        account_id,
+        changeset: Some(changeset(n)),
+        side_writes: Vec::new(),
+    }
+}
+
+#[test]
+fn a_batch_commits_side_writes_with_their_change_set_and_the_broadcasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let row = broadcast_row(
+        1,
+        OnchainBroadcastState::Unknown,
+        OnchainBroadcastKind::Send,
+    );
+    let put = [BroadcastWrite::Put(row.clone())];
+    let synced = |at| AccountWrite {
+        account_id: account.id,
+        changeset: Some(changeset(1)),
+        side_writes: vec![SideWrite::Synced {
+            full_scan: true,
+            at,
+        }],
+    };
+
+    // A commit that fails stores none of the three.
+    store.fail_commits(true);
+    assert!(store.write_batch(&[synced(111)], &put).is_err());
+    store.fail_commits(false);
+    assert_eq!(store.changeset_rows(account.id), 0);
+    assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    store.write_batch(&[synced(111)], &put).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    let stored = store.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(
+        (stored.last_full_scan_at, stored.last_sync_at),
+        (Some(111), Some(111))
+    );
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row]);
+
+    // Side writes with no change set to go with are written too.
+    let alone = AccountWrite {
+        account_id: account.id,
+        changeset: None,
+        side_writes: vec![SideWrite::Synced {
+            full_scan: false,
+            at: 222,
+        }],
+    };
+    store.write_batch(&[alone], &[]).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(
+        store.ensure_account(ACCOUNT).unwrap().last_sync_at,
+        Some(222)
+    );
+}
+
 #[tokio::test]
 async fn the_exported_delete_removes_the_store_and_its_sidecar_files() {
     let dir = tempfile::tempdir().unwrap();
@@ -511,24 +574,24 @@ fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
     // The write fails at its start, at its end, and on a change set no account takes.
     store.fail_writes(true);
     assert!(matches!(
-        store.write_batch(&[(account.id, changeset(1))], &put),
+        store.write_batch(&[account_write(account.id, 1)], &put),
         Err(OnchainWalletError::Persistence { .. })
     ));
     store.fail_writes(false);
     store.fail_commits(true);
     assert!(matches!(
-        store.write_batch(&[(account.id, changeset(1))], &put),
+        store.write_batch(&[account_write(account.id, 1)], &put),
         Err(OnchainWalletError::Persistence { .. })
     ));
     store.fail_commits(false);
     assert!(store
-        .write_batch(&[(account.id, changeset(1)), (99, changeset(2))], &put)
+        .write_batch(&[account_write(account.id, 1), account_write(99, 2)], &put)
         .is_err());
     assert_eq!(store.changeset_rows(account.id), 0);
     assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
 
     store
-        .write_batch(&[(account.id, changeset(1))], &put)
+        .write_batch(&[account_write(account.id, 1)], &put)
         .unwrap();
     assert_eq!(store.changeset_rows(account.id), 1);
     assert_eq!(store.load_broadcasts().unwrap(), vec![row.clone()]);
@@ -537,7 +600,7 @@ fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
     store.fail_commits(true);
     assert!(store
         .write_batch(
-            &[(account.id, changeset(2))],
+            &[account_write(account.id, 2)],
             &[BroadcastWrite::Delete(row.txid)]
         )
         .is_err());

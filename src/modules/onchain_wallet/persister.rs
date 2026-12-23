@@ -47,6 +47,23 @@ impl AccountPersister {
         Ok(())
     }
 
+    /// The side writes waiting for the next change set, for a write that carries the
+    /// change sets of several accounts at once.
+    pub(super) fn queued(&self) -> &[SideWrite] {
+        &self.side_writes
+    }
+
+    /// Tells the persister that a batch stored its account's change set, or its first
+    /// `side_writes` queued writes alone.
+    pub(super) fn batch_stored(&mut self, changeset: bool, side_writes: usize) {
+        self.side_writes
+            .drain(..side_writes.min(self.side_writes.len()));
+        if changeset {
+            self.last_error = None;
+            self.appends += 1;
+        }
+    }
+
     /// The cause of the last failed write, once.
     pub(super) fn take_error(&mut self) -> Option<OnchainWalletError> {
         self.last_error.take()

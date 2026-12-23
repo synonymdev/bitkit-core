@@ -83,6 +83,8 @@ pub(super) struct FakeChain {
     pub pings: AtomicUsize,
     /// One entry per coming ping: `Some` fails it.
     pub ping_failures: Mutex<VecDeque<Option<OnchainWalletError>>>,
+    /// Makes the client code blow up in the next ping.
+    pub ping_panic: AtomicBool,
     /// BTC per 1000 vbytes by confirmation target.
     pub fee_estimates: Mutex<HashMap<u16, f64>>,
     pub fee_failure: Mutex<Option<OnchainWalletError>>,
@@ -181,6 +183,7 @@ impl FakeChain {
             broadcasts: Mutex::new(Vec::new()),
             broadcast_plan: Mutex::new(VecDeque::new()),
             broadcast_pause: Mutex::new(None),
+            ping_panic: AtomicBool::new(false),
             pings: AtomicUsize::new(0),
             ping_failures: Mutex::new(VecDeque::new()),
             fee_estimates: Mutex::new(HashMap::new()),
@@ -539,6 +542,9 @@ impl ChainSource for FakeChain {
 
     fn ping(&self) -> Result<(), OnchainWalletError> {
         self.pings.fetch_add(1, Ordering::SeqCst);
+        if self.ping_panic.swap(false, Ordering::SeqCst) {
+            panic!("the connection blew up in a ping");
+        }
         match self.ping_failures.lock().unwrap().pop_front() {
             Some(Some(error)) => Err(error),
             _ => Ok(()),
