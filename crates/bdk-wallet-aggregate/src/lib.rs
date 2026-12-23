@@ -4003,6 +4003,42 @@ mod tests {
 		assert_eq!(aggregate.sign_owned_inputs(tx), Err(Error::OnchainTxSigningFailed));
 	}
 
+	// Whose an input is does not depend on what the PSBT says it spends: an output of ours
+	// named with someone else's script is still ours, and must not come back unsigned.
+	#[test]
+	fn an_owned_outpoint_is_ours_whatever_script_the_psbt_names() {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		let funding_tx = fund_wallet(&mut wallet, Amount::from_sat(100_000), 7);
+		let mut aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::blockdata::locktime::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: funding_tx.compute_txid(), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(90_000),
+				script_pubkey: recipient_script(),
+			}],
+		};
+
+		// With the output it really spends, both ways of carrying it: signed.
+		let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(tx.clone()).unwrap();
+		psbt.inputs[0].witness_utxo = Some(funding_tx.output[0].clone());
+		psbt.inputs[0].non_witness_utxo = Some(funding_tx.clone());
+		let signed = aggregate.sign_psbt_all(psbt).unwrap();
+		assert!(!signed.input[0].witness.is_empty());
+
+		let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(tx).unwrap();
+		psbt.inputs[0].witness_utxo = Some(TxOut {
+			value: Amount::from_sat(100_000),
+			script_pubkey: p2wsh_recipient_script(),
+		});
+		assert_eq!(aggregate.sign_psbt_all(psbt), Err(Error::OnchainTxSigningFailed));
+	}
+
 	// Repro, LDK-shaped: BumpTransactionEventHandler builds the anchor/HTLC PSBT with the foreign
 	// input first, sets its witness_utxo, and calls WalletSource::sign_psbt (-> sign_psbt_all).
 	#[test]
