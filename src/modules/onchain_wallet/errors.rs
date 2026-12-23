@@ -62,6 +62,69 @@ pub enum OnchainWalletError {
     /// accounts that changed; sync again.
     #[error("The sync was superseded by a server or account change")]
     SyncSuperseded,
+    #[error("The address is not a valid bitcoin address")]
+    InvalidAddress,
+    #[error("The address belongs to another network")]
+    AddressNetworkMismatch,
+    #[error("The amount is zero")]
+    ZeroAmount,
+    /// The network does not relay an output this small to this address.
+    #[error("The amount is below the dust limit of {min_sats} sats")]
+    AmountBelowDust { min_sats: u64 },
+    #[error("The fee rate is below the minimum of {min_sat_per_kwu} sat/kwu")]
+    FeeRateTooLow { min_sat_per_kwu: u64 },
+    /// A guard against a fee typed in the wrong unit.
+    #[error("The fee rate is above the maximum of {max_sat_per_kwu} sat/kwu")]
+    FeeRateTooHigh { max_sat_per_kwu: u64 },
+    /// The spendable coins do not cover the amount and its fee.
+    #[error("Insufficient funds for the amount and its fee")]
+    InsufficientFunds,
+    /// A chosen output is unknown, spent, immature, unconfirmed and not trusted, or held by
+    /// another send that was prepared and not yet broadcast or cancelled.
+    #[error("A chosen output cannot be spent now")]
+    UtxoNotSpendable,
+    #[error("The wallet has no spendable output for this")]
+    NoSpendableOutputs,
+    #[error("The transaction is not a pending or confirmed transaction of this wallet")]
+    TransactionNotFound,
+    #[error("The transaction is already confirmed")]
+    TransactionAlreadyConfirmed,
+    /// Some input of the transaction is not this wallet's, so it cannot sign a replacement.
+    #[error("The transaction was not sent by this wallet")]
+    TransactionNotOwned,
+    /// The transaction does not signal replace-by-fee, or another pending transaction of
+    /// this wallet spends one of its outputs and would be cancelled with it.
+    #[error("The transaction cannot be replaced")]
+    TransactionNotReplaceable,
+    /// A replacement must pay at least `min_sat_per_kwu`.
+    #[error("The replacement needs a fee rate of at least {min_sat_per_kwu} sat/kwu")]
+    ReplacementFeeTooLow { min_sat_per_kwu: u64 },
+    /// The transaction has no change output to take the higher fee from and the wallet has
+    /// no other confirmed coin to add. Child-pays-for-parent is the other way to speed it up.
+    #[error("The transaction has no change output to pay a higher fee from")]
+    NoChangeOutput,
+    /// The transaction would spend more coins than one transaction may. Send less, or choose
+    /// the outputs to spend.
+    #[error("The transaction would be too large to relay")]
+    TransactionTooLarge,
+    /// The signed transaction is not what was asked for. It was not broadcast.
+    #[error("The built transaction failed its final check: {reason}")]
+    TransactionVerificationFailed { reason: String },
+    #[error("The transaction could not be signed")]
+    SigningFailed,
+    #[error("The prepared send was cancelled")]
+    PreparedSendCancelled,
+    /// A prepared send holds its coins for a limited time. Prepare it again.
+    #[error("The prepared send expired")]
+    PreparedSendExpired,
+    #[error("The prepared send was already broadcast")]
+    PreparedSendAlreadyBroadcast,
+    /// The server has no estimate for the confirmation target.
+    #[error("The server has no fee estimate for this target")]
+    FeeEstimateUnavailable,
+    /// An input of the transaction was spent by another transaction since it was built.
+    #[error("An input of the transaction is already spent")]
+    InputsAlreadySpent,
     #[error("Internal error: {reason}")]
     Internal { reason: String },
 }
@@ -82,6 +145,12 @@ impl OnchainWalletError {
     pub(super) fn persistence(reason: impl std::fmt::Display) -> Self {
         Self::Persistence {
             reason: reason.to_string(),
+        }
+    }
+
+    pub(super) fn verification(reason: &'static str) -> Self {
+        Self::TransactionVerificationFailed {
+            reason: reason.into(),
         }
     }
 

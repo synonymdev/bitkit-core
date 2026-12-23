@@ -6,8 +6,12 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 
 use super::super::errors::OnchainWalletError;
-use super::super::store::{delete_store, SideWrite, Store, SCHEMA_VERSION, STORE_FILE_NAME};
-use super::super::types::{OnchainAddressType, OnchainWalletAccount};
+use super::super::store::{
+    delete_store, BroadcastRow, BroadcastWrite, SideWrite, Store, SCHEMA_VERSION, STORE_FILE_NAME,
+};
+use super::super::types::{
+    OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
+};
 use super::super::wallet::onchain_wallet_delete_store;
 use super::support::*;
 
@@ -422,4 +426,158 @@ fn a_crash_in_the_middle_of_a_write_leaves_the_last_committed_state() {
     assert_eq!(recovered.load_changeset(row.id).unwrap(), expected);
     // The original, which did not crash, has the same.
     assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+}
+
+fn broadcast_row(n: u8, state: OnchainBroadcastState, kind: OnchainBroadcastKind) -> BroadcastRow {
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([n; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(u64::from(n) * 1000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51, n]),
+        }],
+    };
+    BroadcastRow {
+        txid: tx.compute_txid(),
+        tx: Arc::new(tx),
+        state,
+        kind,
+        replaces: n.is_multiple_of(2).then(|| Txid::from_byte_array([n; 32])),
+        fee_sats: u64::from(n) * 10,
+        created_at: 1_000 + u64::from(n),
+        last_attempt_at: 2_000 + u64::from(n),
+        attempts: u32::from(n),
+    }
+}
+
+#[test]
+fn broadcasts_are_stored_replaced_and_deleted() {
+    use OnchainBroadcastKind::{Cpfp, FeeBump, Send, SendAll};
+    use OnchainBroadcastState::{Accepted, Unknown};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    let rows = vec![
+        broadcast_row(1, Unknown, Send),
+        broadcast_row(2, Accepted, SendAll),
+        broadcast_row(3, Unknown, FeeBump),
+        broadcast_row(4, Accepted, Cpfp),
+    ];
+    let puts: Vec<BroadcastWrite> = rows.iter().cloned().map(BroadcastWrite::Put).collect();
+    store.write_batch(&[], &puts).unwrap();
+    assert_eq!(store.load_broadcasts().unwrap(), rows);
+
+    // A second put of a txid replaces its row; a delete of an unknown txid is nothing.
+    let mut updated = rows[0].clone();
+    updated.state = Accepted;
+    updated.attempts = 9;
+    store
+        .write_batch(
+            &[],
+            &[
+                BroadcastWrite::Put(updated.clone()),
+                BroadcastWrite::Delete(rows[1].txid),
+                BroadcastWrite::Delete(Txid::from_byte_array([0xee; 32])),
+            ],
+        )
+        .unwrap();
+    let expected = vec![updated, rows[2].clone(), rows[3].clone()];
+    assert_eq!(store.load_broadcasts().unwrap(), expected);
+
+    // They are read back by a new process.
+    drop(store);
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(store.load_broadcasts().unwrap(), expected);
+}
+
+#[test]
+fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let row = broadcast_row(
+        1,
+        OnchainBroadcastState::Unknown,
+        OnchainBroadcastKind::Send,
+    );
+    let put = [BroadcastWrite::Put(row.clone())];
+
+    // The write fails at its start, at its end, and on a change set no account takes.
+    store.fail_writes(true);
+    assert!(matches!(
+        store.write_batch(&[(account.id, changeset(1))], &put),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    store.fail_writes(false);
+    store.fail_commits(true);
+    assert!(matches!(
+        store.write_batch(&[(account.id, changeset(1))], &put),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    store.fail_commits(false);
+    assert!(store
+        .write_batch(&[(account.id, changeset(1)), (99, changeset(2))], &put)
+        .is_err());
+    assert_eq!(store.changeset_rows(account.id), 0);
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    store
+        .write_batch(&[(account.id, changeset(1))], &put)
+        .unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row.clone()]);
+
+    // A delete that fails with its change set leaves the row.
+    store.fail_commits(true);
+    assert!(store
+        .write_batch(
+            &[(account.id, changeset(2))],
+            &[BroadcastWrite::Delete(row.txid)]
+        )
+        .is_err());
+    store.fail_commits(false);
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row]);
+    // Nothing to write is no write.
+    store.fail_writes(true);
+    assert_eq!(store.write_batch(&[], &[]), Ok(()));
+}
+
+#[test]
+fn a_stored_broadcast_that_cannot_be_read_is_corrupt() {
+    for damage in [
+        "UPDATE broadcasts SET state = 'sent'",
+        "UPDATE broadcasts SET kind = 'gift'",
+        "UPDATE broadcasts SET raw_tx = x'00'",
+        "UPDATE broadcasts SET txid = 'zz'",
+        "UPDATE broadcasts SET replaces_txid = 'zz'",
+        // A transaction filed under another one's id.
+        "UPDATE broadcasts SET txid =
+            '1111111111111111111111111111111111111111111111111111111111111111'",
+        "UPDATE broadcasts SET attempts = -1",
+        "UPDATE broadcasts SET fee_sats = -5",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path()).unwrap();
+        let row = broadcast_row(
+            1,
+            OnchainBroadcastState::Unknown,
+            OnchainBroadcastKind::Send,
+        );
+        store.write_batch(&[], &[BroadcastWrite::Put(row)]).unwrap();
+        store.execute_for_test(damage);
+        assert!(
+            matches!(
+                store.load_broadcasts(),
+                Err(OnchainWalletError::StoreCorrupt { .. })
+            ),
+            "{damage}"
+        );
+    }
 }
