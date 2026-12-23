@@ -30,6 +30,10 @@ impl AccountPersister {
         }
     }
 
+    pub(super) fn account_id(&self) -> i64 {
+        self.account_id
+    }
+
     /// Queues a write for the transaction of the next change set.
     pub(super) fn queue(&mut self, side_write: SideWrite) {
         self.side_writes.push(side_write);

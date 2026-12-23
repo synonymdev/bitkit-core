@@ -1,4 +1,5 @@
-//! The Electrum side of a sync. Everything here blocks and runs with no wallet lock held.
+//! The Electrum side of a sync and of a send. Everything here blocks and runs with no wallet
+//! lock held.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,9 +9,10 @@ use bdk_electrum::electrum_client::{self, ConfigBuilder, ElectrumApi};
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::KeychainKind;
 use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::{Network, Transaction};
+use bitcoin::{Network, Transaction, Txid};
 
 use super::errors::OnchainWalletError;
+use super::types::OnchainBroadcastRejection;
 
 /// Connect, read and write timeout of the Electrum socket. ldk-node's default.
 pub(super) const ELECTRUM_TIMEOUT: Duration = Duration::from_secs(10);
@@ -42,6 +44,31 @@ pub(super) trait ChainSource: Send + Sync {
         &self,
         request: SyncRequest<(KeychainKind, u32)>,
     ) -> Result<SyncResponse, OnchainWalletError>;
+
+    /// Checks that the server answers, with a request that changes nothing.
+    fn ping(&self) -> Result<(), OnchainWalletError>;
+
+    /// Hands `tx` to the server once and says what it answered.
+    fn broadcast(&self, tx: &Transaction) -> BroadcastReply;
+
+    /// Whether the server has the transaction, in its mempool or in a block. An error when
+    /// the server did not say.
+    fn transaction_known(&self, txid: Txid) -> Result<bool, OnchainWalletError>;
+
+    /// The server's fee estimate for each confirmation target, in BTC per 1000 vbytes as
+    /// Electrum reports it. `None` where the server has none.
+    fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError>;
+}
+
+/// What a server answered to a broadcast.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BroadcastReply {
+    /// It took the transaction, or says it already has it.
+    Accepted,
+    /// It named a reason this code knows for refusing the transaction.
+    Rejected(OnchainBroadcastRejection),
+    /// No answer, or one this code cannot read. The transaction may be in the network.
+    Unknown,
 }
 
 /// Opens a connection to a server and checks it serves `network`.
@@ -76,6 +103,213 @@ impl ChainSource for ElectrumSource {
             .sync(request, BATCH_SIZE, true)
             .map_err(|error| map_electrum_error(&error))
     }
+
+    fn ping(&self) -> Result<(), OnchainWalletError> {
+        self.client
+            .inner
+            .ping()
+            .map_err(|error| map_electrum_error(&error))
+    }
+
+    fn broadcast(&self, tx: &Transaction) -> BroadcastReply {
+        let expected = tx.compute_txid();
+        match self.client.inner.transaction_broadcast(tx) {
+            Ok(txid) if txid == expected => BroadcastReply::Accepted,
+            Ok(_) => {
+                log::warn!("onchain wallet: the server answered a broadcast with another txid");
+                BroadcastReply::Unknown
+            }
+            Err(error) => {
+                // The server's words stay at debug level: they can quote the transaction.
+                log::debug!("onchain wallet: broadcast error: {error}");
+                classify_broadcast_error(&error)
+            }
+        }
+    }
+
+    fn transaction_known(&self, txid: Txid) -> Result<bool, OnchainWalletError> {
+        match self.client.inner.transaction_get_raw(&txid) {
+            Ok(raw) => match bitcoin::consensus::deserialize::<Transaction>(&raw) {
+                Ok(tx) if tx.compute_txid() == txid => Ok(true),
+                _ => Err(OnchainWalletError::SyncFailed {
+                    reason: "the server sent another transaction than the one asked for".into(),
+                }),
+            },
+            Err(electrum_client::Error::Protocol(reply)) => {
+                if is_unknown_transaction_reply(&reply_text(&reply)) {
+                    Ok(false)
+                } else {
+                    log::debug!("onchain wallet: transaction lookup error: {reply}");
+                    Err(OnchainWalletError::SyncFailed {
+                        reason: "the server returned an error".into(),
+                    })
+                }
+            }
+            Err(error) => Err(map_electrum_error(&error)),
+        }
+    }
+
+    fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError> {
+        let numbers: Vec<usize> = targets.iter().map(|target| usize::from(*target)).collect();
+        match self.client.inner.batch_estimate_fee(numbers) {
+            Ok(estimates) if estimates.len() == targets.len() => Ok(estimates
+                .into_iter()
+                .map(|estimate| (estimate.is_finite() && estimate > 0.0).then_some(estimate))
+                .collect()),
+            Ok(_) => Err(OnchainWalletError::SyncFailed {
+                reason: "the server sent an unexpected response".into(),
+            }),
+            // The server answered that it has no estimates.
+            Err(electrum_client::Error::Protocol(reply)) => {
+                log::debug!("onchain wallet: fee estimate error: {reply}");
+                Ok(vec![None; targets.len()])
+            }
+            Err(error) => Err(map_electrum_error(&error)),
+        }
+    }
+}
+
+/// A server's error reply as lowercase text. Servers send an object with a `message`, or a
+/// bare string, and some wrap bitcoind's JSON in that string.
+fn reply_text(reply: &serde_json::Value) -> String {
+    match reply {
+        serde_json::Value::String(text) => text.to_lowercase(),
+        other => other.to_string().to_lowercase(),
+    }
+}
+
+/// Replies that mean the node has the transaction already: in its mempool, or in a block.
+/// The broadcast did what it was for.
+const ALREADY_KNOWN_REPLIES: &[&str] = &[
+    "txn-already-in-mempool",
+    "txn-already-known",
+    "already in mempool",
+    "already in block chain",
+    "already in the block chain",
+    "already in utxo set",
+    "transaction already known",
+];
+
+/// bitcoind's reasons for refusing a transaction, by what they mean for the wallet. Every
+/// pattern has a letter that is no hex digit, so none can match inside a transaction or txid
+/// that a server quotes in its reply.
+const REJECTION_REPLIES: &[(&str, OnchainBroadcastRejection)] = &[
+    (
+        "min relay fee not met",
+        OnchainBroadcastRejection::FeeTooLow,
+    ),
+    (
+        "mempool min fee not met",
+        OnchainBroadcastRejection::FeeTooLow,
+    ),
+    ("insufficient fee", OnchainBroadcastRejection::FeeTooLow),
+    (
+        "insufficient priority",
+        OnchainBroadcastRejection::FeeTooLow,
+    ),
+    ("txn-mempool-conflict", OnchainBroadcastRejection::Conflict),
+    (
+        "bad-txns-inputs-missingorspent",
+        OnchainBroadcastRejection::MissingInputs,
+    ),
+    ("missing-inputs", OnchainBroadcastRejection::MissingInputs),
+    ("missing inputs", OnchainBroadcastRejection::MissingInputs),
+    (
+        "too-long-mempool-chain",
+        OnchainBroadcastRejection::TooLongMempoolChain,
+    ),
+    (
+        "too many unconfirmed ancestors",
+        OnchainBroadcastRejection::TooLongMempoolChain,
+    ),
+    (
+        "too many descendants",
+        OnchainBroadcastRejection::TooLongMempoolChain,
+    ),
+    (
+        "replacement-adds-unconfirmed",
+        OnchainBroadcastRejection::Policy,
+    ),
+    (
+        "too many potential replacements",
+        OnchainBroadcastRejection::Policy,
+    ),
+    ("max-fee-exceeded", OnchainBroadcastRejection::Policy),
+    ("fee exceeds maximum", OnchainBroadcastRejection::Policy),
+    (
+        "non-mandatory-script-verify-flag",
+        OnchainBroadcastRejection::Policy,
+    ),
+    ("scriptsig-not-pushonly", OnchainBroadcastRejection::Policy),
+    ("scriptpubkey", OnchainBroadcastRejection::Policy),
+    (
+        "bad-txns-nonstandard-inputs",
+        OnchainBroadcastRejection::Policy,
+    ),
+    ("bad-witness-nonstandard", OnchainBroadcastRejection::Policy),
+    ("tx-size", OnchainBroadcastRejection::Policy),
+    ("dust", OnchainBroadcastRejection::Policy),
+    ("non-final", OnchainBroadcastRejection::Invalid),
+    ("non-bip68-final", OnchainBroadcastRejection::Invalid),
+    (
+        "mandatory-script-verify-flag",
+        OnchainBroadcastRejection::Invalid,
+    ),
+    ("bad-txns-in-belowout", OnchainBroadcastRejection::Invalid),
+    (
+        "bad-txns-inputs-duplicate",
+        OnchainBroadcastRejection::Invalid,
+    ),
+    ("bad-txns-vin-empty", OnchainBroadcastRejection::Invalid),
+    ("bad-txns-vout-empty", OnchainBroadcastRejection::Invalid),
+    (
+        "bad-txns-premature-spend-of-coinbase",
+        OnchainBroadcastRejection::Invalid,
+    ),
+    ("tx decode failed", OnchainBroadcastRejection::Invalid),
+];
+
+/// Reads a server's error reply to a broadcast. Only text this code knows decides; anything
+/// else leaves the outcome unknown, so a transaction that may be in the network is kept.
+pub(super) fn classify_broadcast_reply(text: &str) -> BroadcastReply {
+    let text = text.to_lowercase();
+    if ALREADY_KNOWN_REPLIES
+        .iter()
+        .any(|pattern| text.contains(pattern))
+    {
+        return BroadcastReply::Accepted;
+    }
+    // "non-mandatory-script-verify-flag" contains "mandatory-script-verify-flag", so the
+    // list is in the order that reads it right.
+    REJECTION_REPLIES
+        .iter()
+        .find(|(pattern, _)| text.contains(pattern))
+        .map_or(BroadcastReply::Unknown, |(_, reason)| {
+            BroadcastReply::Rejected(*reason)
+        })
+}
+
+fn classify_broadcast_error(error: &electrum_client::Error) -> BroadcastReply {
+    match error {
+        electrum_client::Error::Protocol(reply) => classify_broadcast_reply(&reply_text(reply)),
+        // A lost connection, a timeout, or an answer that is no txid and no error.
+        _ => BroadcastReply::Unknown,
+    }
+}
+
+/// Whether a server's error to a transaction lookup says it does not have the transaction.
+pub(super) fn is_unknown_transaction_reply(text: &str) -> bool {
+    let text = text.to_lowercase();
+    [
+        "no such mempool or blockchain transaction",
+        "no such mempool transaction",
+        "no such transaction",
+        "missing transaction",
+        "transaction not found",
+        "tx not found",
+    ]
+    .iter()
+    .any(|pattern| text.contains(pattern))
 }
 
 /// Checks the shape of a server URL without resolving or connecting.
@@ -282,6 +516,152 @@ mod tests {
                 "{error:?} gave {mapped:?}"
             );
             assert!(!needs_reconnect(&mapped));
+        }
+    }
+
+    #[test]
+    fn broadcast_replies_that_mean_the_node_has_it_are_accepted() {
+        for text in [
+            r#"{"code":-27,"message":"Transaction already in block chain"}"#,
+            "sendrawtransaction RPC error: {\"code\":-27,\"message\":\"Transaction outputs already in utxo set\"}",
+            "the transaction was rejected by network rules.\n\ntxn-already-in-mempool\n[0200]",
+            "txn-already-known",
+            "Transaction already in mempool",
+        ] {
+            assert_eq!(
+                classify_broadcast_reply(text),
+                BroadcastReply::Accepted,
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_replies_with_a_known_reason_are_rejections() {
+        use OnchainBroadcastRejection::*;
+        let cases = [
+            ("min relay fee not met, 110 < 141", FeeTooLow),
+            ("mempool min fee not met", FeeTooLow),
+            (
+                "insufficient fee, rejecting replacement abcd; new feerate 0.00001 BTC/kvB",
+                FeeTooLow,
+            ),
+            ("txn-mempool-conflict", Conflict),
+            ("bad-txns-inputs-missingorspent", MissingInputs),
+            ("Missing inputs", MissingInputs),
+            (
+                "too-long-mempool-chain, too many unconfirmed ancestors [limit: 25]",
+                TooLongMempoolChain,
+            ),
+            ("dust", Policy),
+            (
+                "non-mandatory-script-verify-flag (Signature must be zero)",
+                Policy,
+            ),
+            (
+                "mandatory-script-verify-flag-failed (Script failed an OP_EQUALVERIFY operation)",
+                Invalid,
+            ),
+            ("non-final", Invalid),
+            (
+                "TX decode failed. Make sure the tx has at least one input.",
+                Invalid,
+            ),
+            (
+                "Fee exceeds maximum configured by user (e.g. -maxtxfee, maxfeerate)",
+                Policy,
+            ),
+            // As electrs wraps bitcoind's reply.
+            (
+                "sendrawtransaction RPC error: {\"code\":-26,\"message\":\"txn-mempool-conflict\"}",
+                Conflict,
+            ),
+        ];
+        for (text, reason) in cases {
+            assert_eq!(
+                classify_broadcast_reply(text),
+                BroadcastReply::Rejected(reason),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn broadcast_replies_this_code_cannot_read_leave_the_outcome_unknown() {
+        for text in [
+            "",
+            "internal error",
+            "server busy - request timed out",
+            "excessive resource usage",
+            "daemon error",
+            "rejected",
+            // Hex a server quotes cannot match a reason: every reason has a non-hex letter.
+            "0200000001abcdef0123456789deadbeefcafebabe00000000ffffffff",
+            "the transaction was rejected by network rules.\n\n\n[02000000deadbeef]",
+        ] {
+            assert_eq!(
+                classify_broadcast_reply(text),
+                BroadcastReply::Unknown,
+                "{text}"
+            );
+        }
+        for (pattern, _) in REJECTION_REPLIES {
+            assert!(pattern.chars().any(|c| !c.is_ascii_hexdigit()), "{pattern}");
+            assert_eq!(*pattern, pattern.to_lowercase());
+        }
+        for pattern in ALREADY_KNOWN_REPLIES {
+            assert!(pattern.chars().any(|c| !c.is_ascii_hexdigit()));
+            assert_eq!(*pattern, pattern.to_lowercase());
+        }
+    }
+
+    #[test]
+    fn broadcast_errors_without_a_server_answer_leave_the_outcome_unknown() {
+        let errors = [
+            io(ErrorKind::TimedOut),
+            io(ErrorKind::BrokenPipe),
+            electrum_client::Error::AllAttemptsErrored(vec![io(ErrorKind::ConnectionReset)]),
+            electrum_client::Error::AllAttemptsErrored(Vec::new()),
+            electrum_client::Error::InvalidResponse(serde_json::json!("ok")),
+            electrum_client::Error::Message("txn-mempool-conflict".into()),
+        ];
+        for error in errors {
+            assert_eq!(
+                classify_broadcast_error(&error),
+                BroadcastReply::Unknown,
+                "{error:?}"
+            );
+        }
+        let rejected = electrum_client::Error::Protocol(serde_json::json!({
+            "code": 1,
+            "message": "the transaction was rejected by network rules.\n\nmin relay fee not met, 100 < 141",
+        }));
+        assert_eq!(
+            classify_broadcast_error(&rejected),
+            BroadcastReply::Rejected(OnchainBroadcastRejection::FeeTooLow)
+        );
+        let known = electrum_client::Error::Protocol(serde_json::json!(
+            "Transaction already in block chain"
+        ));
+        assert_eq!(classify_broadcast_error(&known), BroadcastReply::Accepted);
+    }
+
+    #[test]
+    fn only_a_clear_answer_says_the_server_lacks_a_transaction() {
+        for text in [
+            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
+            "missing transaction",
+            "daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction'})",
+        ] {
+            assert!(is_unknown_transaction_reply(text), "{text}");
+        }
+        for text in [
+            "",
+            "server busy",
+            "excessive resource usage",
+            "internal error",
+        ] {
+            assert!(!is_unknown_transaction_reply(text), "{text}");
         }
     }
 

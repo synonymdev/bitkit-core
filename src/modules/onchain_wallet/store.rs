@@ -1,8 +1,9 @@
-//! The wallet's SQLite file: one row of metadata, the loaded accounts, and each account's
-//! BDK change sets, appended as JSON and merged on load.
+//! The wallet's SQLite file: one row of metadata, the loaded accounts, each account's BDK
+//! change sets, appended as JSON and merged on load, and the transactions the wallet
+//! broadcast that are not confirmed yet.
 //!
-//! Change sets hold public data only (public descriptors, transactions, indexes). Nothing
-//! here ever receives a mnemonic, seed or private key.
+//! Change sets and broadcasts hold public data only (public descriptors, signed
+//! transactions, indexes). Nothing here ever receives a mnemonic, seed or private key.
 //!
 //! Every write is one short transaction on the calling thread. No caller holds one across
 //! network work.
@@ -14,11 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::Merge;
 use bdk_wallet::ChangeSet;
+use bitcoin::{Transaction, Txid};
 use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::errors::OnchainWalletError;
-use super::types::OnchainWalletAccount;
+use super::types::{OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount};
 use crate::ffi_guard::lock_or_recover;
 
 pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
@@ -51,6 +53,17 @@ const SCHEMA_V1: &str = "
         data TEXT NOT NULL
     );
     CREATE INDEX changesets_account ON changesets(account_id, id);
+    CREATE TABLE broadcasts (
+        txid TEXT PRIMARY KEY,
+        raw_tx BLOB NOT NULL,
+        state TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        replaces_txid TEXT,
+        fee_sats INTEGER NOT NULL,
+        created_at INTEGER NOT NULL,
+        last_attempt_at INTEGER NOT NULL,
+        attempts INTEGER NOT NULL
+    );
 ";
 
 /// Stores opened in this process. Two wallets on one store would hand out the same addresses
@@ -99,6 +112,49 @@ pub(super) enum SideWrite {
     Synced { full_scan: bool, at: u64 },
 }
 
+/// A transaction the wallet handed to a server, kept until it confirms or is given up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct BroadcastRow {
+    pub txid: Txid,
+    /// The signed transaction, so the same one can be sent again.
+    pub tx: Arc<Transaction>,
+    pub state: OnchainBroadcastState,
+    pub kind: OnchainBroadcastKind,
+    pub replaces: Option<Txid>,
+    pub fee_sats: u64,
+    pub created_at: u64,
+    pub last_attempt_at: u64,
+    pub attempts: u32,
+}
+
+/// A change to the stored broadcasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum BroadcastWrite {
+    /// Inserts the row or replaces the one with its txid.
+    Put(BroadcastRow),
+    Delete(Txid),
+}
+
+fn state_name(state: OnchainBroadcastState) -> &'static str {
+    match state {
+        OnchainBroadcastState::Unknown => "unknown",
+        OnchainBroadcastState::Accepted => "accepted",
+    }
+}
+
+fn kind_name(kind: OnchainBroadcastKind) -> &'static str {
+    match kind {
+        OnchainBroadcastKind::Send => "send",
+        OnchainBroadcastKind::SendAll => "send_all",
+        OnchainBroadcastKind::FeeBump => "rbf",
+        OnchainBroadcastKind::Cpfp => "cpfp",
+    }
+}
+
+fn stored_secs(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AccountRow {
     pub id: i64,
@@ -112,6 +168,9 @@ pub(super) struct Store {
     /// Makes every write fail, to test what a full disk does.
     #[cfg(test)]
     fail_writes: std::sync::atomic::AtomicBool,
+    /// Makes a batch write fail after its statements ran, at the commit.
+    #[cfg(test)]
+    fail_commits: std::sync::atomic::AtomicBool,
 }
 
 impl Drop for Store {
@@ -206,6 +265,8 @@ impl Store {
             registered_path,
             #[cfg(test)]
             fail_writes: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_commits: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -422,6 +483,140 @@ impl Store {
         tx.commit().map_err(sql_error)
     }
 
+    /// Appends a change set for each account and applies `broadcasts`, all in one
+    /// transaction: after a crash either every part is stored or none is.
+    pub(super) fn write_batch(
+        &self,
+        changesets: &[(i64, ChangeSet)],
+        broadcasts: &[BroadcastWrite],
+    ) -> Result<(), OnchainWalletError> {
+        if changesets.is_empty() && broadcasts.is_empty() {
+            return Ok(());
+        }
+        self.check_writable()?;
+        let mut encoded = Vec::with_capacity(changesets.len());
+        for (account_id, changeset) in changesets {
+            let data = serde_json::to_string(changeset).map_err(OnchainWalletError::persistence)?;
+            encoded.push((*account_id, data));
+        }
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        for (account_id, data) in encoded {
+            let inserted = tx
+                .execute(
+                    "INSERT INTO changesets (account_id, data)
+                     SELECT id, ?2 FROM accounts WHERE id = ?1",
+                    params![account_id, data],
+                )
+                .map_err(sql_error)?;
+            if inserted != 1 {
+                return Err(OnchainWalletError::corrupt(
+                    "change set for an unknown account",
+                ));
+            }
+        }
+        for write in broadcasts {
+            match write {
+                BroadcastWrite::Put(row) => {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO broadcasts (txid, raw_tx, state, kind,
+                             replaces_txid, fee_sats, created_at, last_attempt_at, attempts)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            row.txid.to_string(),
+                            bitcoin::consensus::serialize(row.tx.as_ref()),
+                            state_name(row.state),
+                            kind_name(row.kind),
+                            row.replaces.map(|txid| txid.to_string()),
+                            stored_secs(row.fee_sats),
+                            stored_secs(row.created_at),
+                            stored_secs(row.last_attempt_at),
+                            row.attempts,
+                        ],
+                    )
+                    .map_err(sql_error)?;
+                }
+                BroadcastWrite::Delete(txid) => {
+                    tx.execute(
+                        "DELETE FROM broadcasts WHERE txid = ?1",
+                        params![txid.to_string()],
+                    )
+                    .map_err(sql_error)?;
+                }
+            }
+        }
+        #[cfg(test)]
+        if self.fail_commits.load(std::sync::atomic::Ordering::SeqCst) {
+            // Dropping the transaction rolls it back, as a crash before the commit would.
+            return Err(OnchainWalletError::persistence("commit failed (test)"));
+        }
+        tx.commit().map_err(sql_error)
+    }
+
+    /// The stored broadcasts, oldest first.
+    pub(super) fn load_broadcasts(&self) -> Result<Vec<BroadcastRow>, OnchainWalletError> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare(
+                "SELECT txid, raw_tx, state, kind, replaces_txid, fee_sats, created_at,
+                     last_attempt_at, attempts
+                 FROM broadcasts ORDER BY created_at, txid",
+            )
+            .map_err(sql_error)?;
+        let mut query = statement.query([]).map_err(sql_error)?;
+        let mut rows = Vec::new();
+        while let Some(row) = query.next().map_err(sql_error)? {
+            let txid: String = row.get(0).map_err(sql_error)?;
+            let raw_tx: Vec<u8> = row.get(1).map_err(sql_error)?;
+            let state: String = row.get(2).map_err(sql_error)?;
+            let kind: String = row.get(3).map_err(sql_error)?;
+            let replaces: Option<String> = row.get(4).map_err(sql_error)?;
+            let fee_sats: i64 = row.get(5).map_err(sql_error)?;
+            let created_at: i64 = row.get(6).map_err(sql_error)?;
+            let last_attempt_at: i64 = row.get(7).map_err(sql_error)?;
+            let attempts: u32 = row.get(8).map_err(sql_error)?;
+
+            let bad = || OnchainWalletError::corrupt("unreadable stored broadcast");
+            let txid: Txid = txid.parse().map_err(|_| bad())?;
+            let tx: Transaction = bitcoin::consensus::deserialize(&raw_tx).map_err(|_| bad())?;
+            // The stored transaction is sent as it is on a rebroadcast, so it must be the
+            // one the row names.
+            if tx.compute_txid() != txid {
+                return Err(bad());
+            }
+            let state = match state.as_str() {
+                "unknown" => OnchainBroadcastState::Unknown,
+                "accepted" => OnchainBroadcastState::Accepted,
+                _ => return Err(bad()),
+            };
+            let kind = match kind.as_str() {
+                "send" => OnchainBroadcastKind::Send,
+                "send_all" => OnchainBroadcastKind::SendAll,
+                "rbf" => OnchainBroadcastKind::FeeBump,
+                "cpfp" => OnchainBroadcastKind::Cpfp,
+                _ => return Err(bad()),
+            };
+            let replaces = match replaces {
+                Some(replaces) => Some(replaces.parse::<Txid>().map_err(|_| bad())?),
+                None => None,
+            };
+            rows.push(BroadcastRow {
+                txid,
+                tx: Arc::new(tx),
+                state,
+                kind,
+                replaces,
+                fee_sats: u64::try_from(fee_sats).map_err(|_| bad())?,
+                created_at: u64::try_from(created_at).map_err(|_| bad())?,
+                last_attempt_at: u64::try_from(last_attempt_at).map_err(|_| bad())?,
+                attempts,
+            });
+        }
+        Ok(rows)
+    }
+
     /// Writes side writes that have no change set to go with.
     pub(super) fn write_side_writes(
         &self,
@@ -451,6 +646,12 @@ impl Store {
     #[cfg(test)]
     pub(super) fn fail_writes(&self, fail: bool) {
         self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_commits(&self, fail: bool) {
+        self.fail_commits
             .store(fail, std::sync::atomic::Ordering::SeqCst);
     }
 
