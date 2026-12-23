@@ -251,7 +251,8 @@ pub enum OnchainSendResult {
     /// The server took the transaction, or already had it. `fee_sats` is the fee it pays.
     Accepted { txid: String, fee_sats: u64 },
     /// The server refused it. It is in no mempool through this wallet, its coins are
-    /// spendable again, and it is no longer listed.
+    /// spendable again, and it is no longer listed. Never returned for a send whose fee
+    /// bump went out meanwhile: that one is `Unknown`.
     Rejected {
         txid: String,
         reason: OnchainBroadcastRejection,
@@ -259,7 +260,13 @@ pub enum OnchainSendResult {
     /// The connection failed after the transaction was handed to it, or the answer made no
     /// sense, so the transaction may or may not be in the network. It stays listed and its
     /// coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
-    /// transaction again. Do not send the payment again while it is listed.
+    /// transaction again. Do not send the payment again while it is listed: a send to the
+    /// same address fails with `UnsettledBroadcastPaysAddress` until a sync settled it.
+    ///
+    /// Also the result of a send that `bump_fee_by_rbf` replaced while its own answer was
+    /// awaited, whatever the server said to it. The replacement then carries the payment
+    /// and spends the coins; it is the entry of `list_pending_broadcasts` whose
+    /// `replaces_txid` is this `txid`.
     Unknown { txid: String, fee_sats: u64 },
 }
 
@@ -304,9 +311,10 @@ pub enum OnchainBroadcastState {
     /// wallet stopped counting it: it is not in `list_transactions` and its coins are
     /// spendable again. The signed transaction is kept, because another node may still
     /// have it. To retry the payment call `rebroadcast_transaction` or `bump_fee_by_rbf`
-    /// with its txid, which cannot pay twice; a new send only cannot pay twice when it
-    /// spends one of the same coins. The entry ends when a sync sees the transaction again
-    /// (`Accepted`), when it or a transaction spending one of its coins confirms, or with
+    /// with its txid, which cannot pay twice; a new send to the same address is made to
+    /// spend one of its coins, or fails. The entry ends when a sync sees the transaction
+    /// again (`Accepted`), when a fee bump of it or such a new send is accepted, when it or
+    /// a transaction spending one of its coins confirms, or with
     /// `dismiss_dropped_broadcast`.
     Dropped,
 }
