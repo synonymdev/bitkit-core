@@ -1716,6 +1716,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_disconnect_ends_a_connect_before_its_checks() {
+        let sessions = NativeSessions::default();
+        let stored_device = tokio::sync::Mutex::new(None);
+        let stored_path = tokio::sync::Mutex::new(None);
+        // `connect` registers first, then checks the manager and the device.
+        let attempt = PendingConnect::new("usb:fake");
+        sessions.register(&attempt).await;
+
+        sessions
+            .disconnect(&stored_device, &stored_path, None)
+            .await
+            .unwrap();
+
+        let error = sessions
+            .withdraw(attempt, TrezorError::DeviceNotFound)
+            .await;
+        assert!(matches!(error, TrezorError::UserCancelled), "{error:?}");
+    }
+
+    #[tokio::test]
+    async fn test_a_connect_that_fails_its_checks_leaves_nothing_to_close() {
+        let callback = FakeTransportCallback::working();
+        let sessions = NativeSessions::default();
+        let stored_device = tokio::sync::Mutex::new(None);
+        let stored_path = tokio::sync::Mutex::new(None);
+        let attempt = PendingConnect::new("usb:fake");
+        sessions.register(&attempt).await;
+
+        let error = sessions
+            .withdraw(attempt, TrezorError::DeviceNotFound)
+            .await;
+        assert!(matches!(error, TrezorError::DeviceNotFound), "{error:?}");
+
+        // A later disconnect finds no attempt and closes nothing.
+        sessions
+            .disconnect(&stored_device, &stored_path, Some(callback.as_ref()))
+            .await
+            .unwrap();
+        assert_eq!(callback.close_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
     async fn test_disconnect_ends_a_pending_connect() {
         let callback = FakeTransportCallback::throwing_chunk_size();
         let sessions = NativeSessions::default();

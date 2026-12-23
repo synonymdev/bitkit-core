@@ -637,7 +637,7 @@ impl PendingConnect {
 
     /// Runs a native call that uses the device, or returns `None` when the
     /// attempt was cancelled. The library makes one call at a time, so only a
-    /// `begin` waiting for a cancelled attempt can hold the lock already.
+    /// `settle` waiting for a cancelled attempt can hold the lock already.
     fn call_device<T>(&self, call: impl FnOnce() -> T) -> Option<T> {
         let _running = self.device_call.try_lock();
         (!self.is_cancelled()).then(call)
@@ -646,13 +646,25 @@ impl PendingConnect {
 
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 impl NativeSessions {
-    /// Registers an attempt that is about to open its device, then waits for the
-    /// native call a cancelled attempt for the same path is still in. Closing the
-    /// device does not end every call, so this can take as long as the app's own
-    /// timeout for it, for example for a USB permission or a Bluetooth bond.
+    /// `register` followed by `settle`, as `connect` does once its checks pass.
+    #[cfg(test)]
     pub(super) async fn begin(&self, attempt: &PendingConnect) {
         // Registered before the second wait, so `disconnect` can cancel it.
+        self.register(attempt).await;
+        self.settle(attempt).await;
+    }
+
+    /// From here on `disconnect` cancels `attempt`.
+    pub(super) async fn register(&self, attempt: &PendingConnect) {
         self.pending.lock().await.push(attempt.clone());
+    }
+
+    /// Supersedes the cancelled attempts for the same path and waits for the
+    /// native call they are still in, before `attempt` opens its device.
+    /// Closing the device does not end every call, so this can take as long as
+    /// the app's own timeout for it, for example for a USB permission or a
+    /// Bluetooth bond.
+    pub(super) async fn settle(&self, attempt: &PendingConnect) {
         let ending: Vec<PendingConnect> = {
             let mut cancelled = self.lock_cancelled();
             // `disconnect` may have cancelled `attempt` itself already.
@@ -674,13 +686,6 @@ impl NativeSessions {
         for other in ending {
             drop(other.device_call.lock().await);
         }
-    }
-
-    /// The first step of `begin`, so a test can cancel an attempt before the
-    /// second.
-    #[cfg(test)]
-    pub(super) async fn register(&self, attempt: &PendingConnect) {
-        self.pending.lock().await.push(attempt.clone());
     }
 
     #[cfg(test)]
@@ -712,6 +717,22 @@ impl NativeSessions {
         *connected_device = Some(device);
         *connected_path = Some(attempt.path);
         Ok(())
+    }
+
+    /// Removes an attempt that failed with no transport callback to close its
+    /// device with. Returns `error`, or the cancellation when `disconnect`
+    /// ended the attempt.
+    pub(super) async fn withdraw(
+        &self,
+        attempt: PendingConnect,
+        error: TrezorError,
+    ) -> TrezorError {
+        let mut pending = self.pending.lock().await;
+        if remove_attempt(&mut pending, &attempt) {
+            error
+        } else {
+            TrezorError::UserCancelled
+        }
     }
 
     /// Closes the native device of an attempt that failed, so the next connect
@@ -1106,31 +1127,48 @@ impl TrezorManager {
         device_id: &str,
         selection: WalletSelection,
     ) -> Result<TrezorFeatures, TrezorError> {
-        if !*self.initialized.lock().await {
-            return Err(TrezorError::NotInitialized);
-        }
-
         // Mobile: Use callback-based connection
         #[cfg(any(target_os = "android", target_os = "ios"))]
         {
             use crate::get_transport_callback;
 
-            let callback = get_transport_callback().ok_or(TrezorError::NotInitialized)?;
+            // Registered before anything else, so a `disconnect` from now on
+            // cancels this connect. The cached device's path is `device_id`.
+            let attempt = PendingConnect::new(device_id);
+            let callback = get_transport_callback();
+            self.native_sessions.register(&attempt).await;
 
-            // Find the device in cached list
-            let device = {
+            let target = async {
+                if !*self.initialized.lock().await {
+                    return Err(TrezorError::NotInitialized);
+                }
+                let callback = callback.ok_or(TrezorError::NotInitialized)?;
+
+                // Find the device in cached list
                 let device_list = self.native_device_list.lock().await;
-                device_list
+                let device = device_list
                     .iter()
                     .find(|d| d.path == device_id)
                     .cloned()
-                    .ok_or(TrezorError::DeviceNotFound)?
+                    .ok_or(TrezorError::DeviceNotFound)?;
+                Ok((callback, device))
+            }
+            .await;
+            let (callback, device) = match (target, callback) {
+                (Ok(target), _) => target,
+                // Closes the path if no one else uses it: another attempt's
+                // `abandon` skips the close while this one is pending.
+                (Err(error), Some(callback)) => {
+                    return Err(self
+                        .native_sessions
+                        .abandon(attempt, error, &self.connected_path, callback.as_ref())
+                        .await);
+                }
+                (Err(error), None) => {
+                    return Err(self.native_sessions.withdraw(attempt, error).await);
+                }
             };
-
-            // Register the attempt before anything else can await, so a
-            // `disconnect` from now on cancels it.
-            let attempt = PendingConnect::new(&device.path);
-            self.native_sessions.begin(&attempt).await;
+            self.native_sessions.settle(&attempt).await;
 
             // Create transport and connect - this will be reused for all operations
             let adapter = Arc::new(CallbackAdapter::new(callback.clone(), attempt.clone()));
@@ -1244,6 +1282,10 @@ impl TrezorManager {
         // Desktop: Use trezor-connect-rs
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         {
+            if !*self.initialized.lock().await {
+                return Err(TrezorError::NotInitialized);
+            }
+
             // Desktop binds the passphrase through the UI callback
             // (on_passphrase_request), not at connect time, so the selection is
             // not consumed on this path.
