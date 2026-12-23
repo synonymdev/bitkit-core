@@ -843,6 +843,42 @@ fn directory_listing_keeps_escaped_segments_escaped_once() {
 }
 
 #[test]
+fn a_file_is_as_old_as_its_homeserver_says() {
+    use super::resolve::stored_ago;
+    use reqwest13::header::{HeaderMap, DATE, LAST_MODIFIED};
+    const STORED: &str = "Wed, 23 Dec 2026 13:37:43 GMT";
+    for (stored, now, seconds) in [
+        (
+            Some(STORED),
+            Some("Wed, 23 Dec 2026 13:47:43 GMT"),
+            Some(600),
+        ),
+        (
+            Some(STORED),
+            Some("Thu, 24 Dec 2026 13:37:42 GMT"),
+            Some(86_399),
+        ),
+        (Some(STORED), Some(STORED), Some(0)),
+        // The database's clock can be ahead of the server's.
+        (Some(STORED), Some("Wed, 23 Dec 2026 13:37:42 GMT"), None),
+        (Some(STORED), None, None),
+        (None, Some(STORED), None),
+        (Some("yesterday"), Some(STORED), None),
+        (Some(STORED), Some(""), None),
+    ] {
+        let headers: HeaderMap = [(LAST_MODIFIED, stored), (DATE, now)]
+            .into_iter()
+            .filter_map(|(name, value)| Some((name, value?.parse().unwrap())))
+            .collect();
+        assert_eq!(
+            stored_ago(&headers).map(|age| age.as_secs()),
+            seconds,
+            "{stored:?} {now:?}"
+        );
+    }
+}
+
+#[test]
 fn http_errors_leave_a_grant_request_retryable() {
     use super::grant_request::is_relay_failure;
     let relay = url::Url::parse("http://localhost:15412/inbox/").unwrap();
