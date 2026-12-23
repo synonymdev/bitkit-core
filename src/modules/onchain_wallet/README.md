@@ -55,6 +55,10 @@ try await wallet.stop()
 - One wallet per store per process. A second `open` on the same `storagePath` returns
   `StoreInUse` until the first wallet is stopped or freed. Call `stop` before reopening:
   Kotlin and Swift free the object late. After `stop` every call returns `WalletStopped`.
+- Only one process may open a store. `StoreInUse` is checked inside one process only; two
+  processes on the same file, such as an iOS app and its notification extension, would each
+  hold their own view of the wallet, hand out the same addresses and overwrite each other's
+  index. Give an extension its own way to learn about payments, not this store.
 - The mnemonic and passphrase are zeroed in Rust once the seed is derived. The seed and the
   keys stay in memory while the wallet object lives. Nothing secret is written to the store,
   to logs or into an error.
@@ -79,21 +83,35 @@ its funds without a new full scan.
 ## Syncing
 
 - `sync` full scans every account that never finished a full scan (stop gap 20) and syncs the
-  others incrementally. An incremental sync looks at revealed addresses only, plus 20 ahead
-  for accounts at index 1 and above.
+  others incrementally. An incremental sync asks about every revealed address and about the
+  next ones on both keychains: 25 for account 0, 20 for accounts at index 1 and above. A
+  payment found at one of those reveals up to it.
 - `full_scan(stop_gap)` scans every account again. Use it after a restore from another
   device, where funds may sit at addresses this store never revealed.
 - One sync runs at a time. A `sync` called while another runs waits for it and returns its
-  result with `joined = true`, when the server and accounts are still the same. `full_scan`
-  never joins.
+  result with `joined = true`, when nothing changed since that sync chose what to ask: the
+  same server, no account added or removed, no address revealed. Otherwise it runs its own
+  sync. `full_scan` never joins.
 - Balance, address and list calls do not wait for a sync's network work.
 - `set_electrum_server` changes the server without reopening. A sync that was talking to the
-  old server returns `SyncSuperseded` and applies nothing. So does a sync whose account was
-  removed, or removed and added again, while it ran; its other accounts are applied.
+  old server ends with `SyncSuperseded` and applies nothing, and `stop` ends a running sync
+  with `WalletStopped`. A full scan ends between two addresses; an incremental sync after the
+  account it is on, which is one round of requests for its revealed addresses.
+- A sync whose account was removed, or removed and added again, while it ran returns
+  `SyncSuperseded`; its other accounts are applied.
+- A full scan follows at most 100,000 addresses per keychain. A server that reports a
+  payment at every address it is asked about fails the scan with `SyncFailed` there instead
+  of keeping it going. There is no time limit, so a long scan on a slow connection finishes.
+- An update is refused with `SyncFailed` when one of its transactions pays out more than
+  21 million BTC, or when the account's transactions together would pay out more than 1,000
+  times that. Nothing of it is stored.
 - When one account fails, the accounts fetched before it are still applied and the call
   returns the error.
 - The connection is checked against the network's genesis block: a server of another network
-  returns `ServerNetworkMismatch`. Each request times out after 10 seconds (`Timeout`).
+  returns `ServerNetworkMismatch`. A server that does not answer fails the connect
+  after 10 seconds. A request on an open connection times out after 10 seconds and is tried
+  once more on a new connection after a 2 second wait, so it fails after about 22 seconds at
+  most (`Timeout` or `Connection`).
 
 ## Addresses
 
@@ -101,11 +119,34 @@ its funds without a new full scan.
 fails the call returns `Persistence` and no address; the index is skipped, never reused.
 `address_info_*_at_index` and `address_infos_*` derive without revealing.
 `reveal_receive_addresses_to*` reveals up to an index, for an app that tracked a higher index
-elsewhere.
+elsewhere. One call goes at most 10,000 addresses past the last revealed one; beyond that it
+returns `RevealLimitExceeded { max_index }`. Reveal to `max_index` and call again. Every
+revealed address is derived at each open and asked about in each sync, so reveal only what
+was handed out.
+
+## Moving a wallet from ldk-node
+
+A new store knows nothing about the addresses ldk-node handed out. The first `sync` full
+scans and reveals up to the last address that was *paid*. ldk-node may have shown later ones
+that nobody paid yet. Without the step below the wallet would hand those out again, to
+another payer.
+
+Right after the first `open` of a new store, before showing any address:
+
+1. For each address type the old wallet used, read ldk-node's last revealed receive index
+   (the index of its newest address of that type).
+2. Call `reveal_receive_addresses_to(type, index)`, following `max_index` if it returns
+   `RevealLimitExceeded`.
+3. Call `sync`.
+
+A payment to an address past the revealed ones is still found, up to 25 addresses ahead
+(see Syncing), so a wallet that skipped the step sees its funds. The step is what keeps an
+address from being used twice. The same applies after `onchain_wallet_delete_store`: keep the
+highest index the app showed and reveal to it again.
 
 ## Store
 
-One file, `onchain_wallet.sqlite`, in the `storagePath` directory (WAL mode). It holds the
+One file, `onchain_wallet.sqlite`, in the `storagePath` directory. It holds the
 wallet's network, a hash that identifies the seed, and per account the BDK change sets as
 JSON: descriptors with public keys, revealed indexes, transactions and block anchors.
 
@@ -117,6 +158,11 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 
 `PRAGMA user_version` is the schema version (1). A sync result and its sync time commit in one
 transaction, and no transaction is open during network work.
+
+The file uses a rollback journal with `synchronous=FULL`, not WAL. An open wallet holds no
+lock on the file between two calls, so iOS does not end a suspended app for a lock on a file
+in a shared container. A write is on disk when its call returns, and a crash in the middle
+of one leaves the state before it.
 
 ## Errors
 
@@ -131,10 +177,14 @@ transaction, and no transaction is open during network work.
 | `ServerNetworkMismatch` | the server is on another network | change server |
 | `SyncFailed` | the server sent something unusable | retry or change server |
 | `SyncSuperseded` | the server or accounts changed during the sync | sync again |
+| `RevealLimitExceeded` | one reveal call went more than 10,000 addresses ahead | reveal to `max_index`, call again |
 | `WalletStopped` | `stop` was called | open a new wallet |
 | `Internal` | a bug or a panic in the wallet | `stop` and `open` again |
 
-`onchain_wallet_delete_store(storage_path)` removes the file and its WAL files. It returns
+`reason` texts never quote the server: its message can name a transaction or an address, and
+goes to the debug log only.
+
+`onchain_wallet_delete_store(storage_path)` removes the file and its journal files. It returns
 `StoreInUse` while a wallet has it open. The wallet's funds are found again by a full scan.
 
 ## Tests
