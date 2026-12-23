@@ -134,6 +134,9 @@ pub(super) struct BroadcastRow {
     pub created_at: u64,
     pub last_attempt_at: u64,
     pub attempts: u32,
+    /// The transaction is in a block. The row stays for a few more blocks, so that a
+    /// reorg that unconfirms the transaction finds it tracked. Stored as its own state.
+    pub confirmed: bool,
 }
 
 /// A change to the stored broadcasts.
@@ -144,8 +147,11 @@ pub(super) enum BroadcastWrite {
     Delete(Txid),
 }
 
-fn state_name(state: OnchainBroadcastState) -> &'static str {
-    match state {
+fn state_name(row: &BroadcastRow) -> &'static str {
+    if row.confirmed {
+        return "confirmed";
+    }
+    match row.state {
         OnchainBroadcastState::Unknown => "unknown",
         OnchainBroadcastState::Accepted => "accepted",
         OnchainBroadcastState::Dropped => "dropped",
@@ -464,39 +470,27 @@ impl Store {
         Ok(merged)
     }
 
-    /// Appends a change set and its side writes in one transaction.
+    /// One account's change set and side writes, as [`Self::write_batch`] writes them.
+    #[cfg(test)]
     pub(super) fn append(
         &self,
         account_id: i64,
         changeset: &ChangeSet,
         side_writes: &[SideWrite],
     ) -> Result<(), OnchainWalletError> {
-        self.check_writable()?;
-        let data = serde_json::to_string(changeset).map_err(OnchainWalletError::persistence)?;
-        let mut connection = self.connection();
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        let inserted = tx
-            .execute(
-                "INSERT INTO changesets (account_id, data)
-                 SELECT id, ?2 FROM accounts WHERE id = ?1",
-                params![account_id, data],
-            )
-            .map_err(sql_error)?;
-        if inserted != 1 {
-            return Err(OnchainWalletError::corrupt(
-                "change set for an unknown account",
-            ));
-        }
-        apply_side_writes(&tx, account_id, side_writes)?;
-        tx.commit().map_err(sql_error)
+        self.write_batch(
+            &[AccountWrite {
+                account_id,
+                changeset: Some(changeset.clone()),
+                side_writes: side_writes.to_vec(),
+            }],
+            &[],
+        )
     }
 
     /// Appends each account's change set, applies its side writes and applies
     /// `broadcasts`, all in one transaction: after a crash either every part is stored or
-    /// none is. A change set never commits without the side writes queued for it, by this
-    /// path as by [`Self::append`].
+    /// none is. This is the only write of change sets, side writes and broadcasts.
     pub(super) fn write_batch(
         &self,
         accounts: &[AccountWrite],
@@ -550,7 +544,7 @@ impl Store {
                         params![
                             row.txid.to_string(),
                             bitcoin::consensus::serialize(row.tx.as_ref()),
-                            state_name(row.state),
+                            state_name(row),
                             kind_name(row.kind),
                             row.replaces.map(|txid| txid.to_string()),
                             stored_secs(row.fee_sats),
@@ -609,10 +603,11 @@ impl Store {
             if tx.compute_txid() != txid {
                 return Err(bad());
             }
-            let state = match state.as_str() {
-                "unknown" => OnchainBroadcastState::Unknown,
-                "accepted" => OnchainBroadcastState::Accepted,
-                "dropped" => OnchainBroadcastState::Dropped,
+            let (state, confirmed) = match state.as_str() {
+                "unknown" => (OnchainBroadcastState::Unknown, false),
+                "accepted" => (OnchainBroadcastState::Accepted, false),
+                "dropped" => (OnchainBroadcastState::Dropped, false),
+                "confirmed" => (OnchainBroadcastState::Accepted, true),
                 _ => return Err(bad()),
             };
             let kind = match kind.as_str() {
@@ -636,27 +631,10 @@ impl Store {
                 created_at: u64::try_from(created_at).map_err(|_| bad())?,
                 last_attempt_at: u64::try_from(last_attempt_at).map_err(|_| bad())?,
                 attempts,
+                confirmed,
             });
         }
         Ok(rows)
-    }
-
-    /// Writes side writes that have no change set to go with.
-    pub(super) fn write_side_writes(
-        &self,
-        account_id: i64,
-        side_writes: &[SideWrite],
-    ) -> Result<(), OnchainWalletError> {
-        if side_writes.is_empty() {
-            return Ok(());
-        }
-        self.check_writable()?;
-        let mut connection = self.connection();
-        let tx = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(sql_error)?;
-        apply_side_writes(&tx, account_id, side_writes)?;
-        tx.commit().map_err(sql_error)
     }
 
     fn check_writable(&self) -> Result<(), OnchainWalletError> {

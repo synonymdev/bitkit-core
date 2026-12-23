@@ -6,6 +6,7 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 
 use super::super::errors::OnchainWalletError;
+use super::super::persister::AccountPersister;
 use super::super::store::{
     delete_store, AccountWrite, BroadcastRow, BroadcastWrite, SideWrite, Store, SCHEMA_VERSION,
     STORE_FILE_NAME,
@@ -300,10 +301,6 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
         store.append(account.id, &changeset(1), &synced),
         Err(OnchainWalletError::Persistence { .. })
     ));
-    assert!(matches!(
-        store.write_side_writes(account.id, &synced),
-        Err(OnchainWalletError::Persistence { .. })
-    ));
     assert_eq!(store.changeset_rows(account.id), 0);
     assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
 
@@ -319,7 +316,16 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
         full_scan: false,
         at: 222,
     }];
-    store.write_side_writes(account.id, &incremental).unwrap();
+    store
+        .write_batch(
+            &[AccountWrite {
+                account_id: account.id,
+                changeset: None,
+                side_writes: incremental.to_vec(),
+            }],
+            &[],
+        )
+        .unwrap();
     let row = store.ensure_account(ACCOUNT).unwrap();
     assert_eq!(
         (row.last_full_scan_at, row.last_sync_at),
@@ -514,6 +520,7 @@ fn broadcast_row(n: u8, state: OnchainBroadcastState, kind: OnchainBroadcastKind
         created_at: 1_000 + u64::from(n),
         last_attempt_at: 2_000 + u64::from(n),
         attempts: u32::from(n),
+        confirmed: false,
     }
 }
 
@@ -643,4 +650,30 @@ fn a_stored_broadcast_that_cannot_be_read_is_corrupt() {
             "{damage}"
         );
     }
+}
+
+#[test]
+fn a_persister_writes_only_the_change_set_that_creates_its_account() {
+    use bdk_wallet::WalletPersister;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let mut persister = AccountPersister::new(Arc::clone(&store), account.id);
+    // Not asked what is stored yet: nothing says the account is being created.
+    assert!(AccountPersister::persist(&mut persister, &changeset(1)).is_err());
+    assert_eq!(store.changeset_rows(account.id), 0);
+
+    assert!(AccountPersister::initialize(&mut persister)
+        .unwrap()
+        .is_empty());
+    AccountPersister::persist(&mut persister, &changeset(1)).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    // Every later change goes out with the wallet's one write, with the rows that belong
+    // to it. A lone change set here would reach the disk without them.
+    assert!(matches!(
+        AccountPersister::persist(&mut persister, &changeset(2)),
+        Err(OnchainWalletError::Internal { .. })
+    ));
+    assert_eq!(store.changeset_rows(account.id), 1);
 }

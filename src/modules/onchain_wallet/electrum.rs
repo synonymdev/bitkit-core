@@ -1,7 +1,7 @@
 //! The Electrum side of a sync and of a send. Everything here blocks and runs with no wallet
 //! lock held.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use bdk_chain::spk_client::{FullScanRequest, FullScanResponse, SyncRequest, SyncResponse};
@@ -9,19 +9,18 @@ use bdk_electrum::electrum_client::{self, ConfigBuilder, ElectrumApi};
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::KeychainKind;
 use bitcoin::blockdata::constants::genesis_block;
-use bitcoin::{Network, Transaction, Txid};
+use bitcoin::{Network, Script, Transaction, Txid};
 
 use super::errors::OnchainWalletError;
 use super::types::OnchainBroadcastRejection;
-use crate::ffi_guard::lock_or_recover;
 
 /// Connect, read and write timeout of the Electrum socket. ldk-node's default.
 pub(super) const ELECTRUM_TIMEOUT: Duration = Duration::from_secs(10);
 /// A read that fails for another reason than a server error is tried once more: electrum-client
 /// waits 2 s, opens a new connection and repeats it. So a socket that died while the app was
 /// in the background does not fail the first sync after it, and a call to a dead server
-/// fails after about two timeouts. Broadcasts go out on a connection of their own that never
-/// repeats a request (see [`ElectrumSource`]).
+/// fails after about two timeouts. A broadcast goes out on a connection of its own that never
+/// repeats a request (see [`Broadcaster`]).
 const ELECTRUM_RETRIES: u8 = 1;
 /// Script hashes per Electrum batch request. ldk-node's `BDK_ELECTRUM_CLIENT_BATCH_SIZE`.
 pub(super) const BATCH_SIZE: usize = 5;
@@ -30,6 +29,9 @@ pub(super) const BATCH_SIZE: usize = 5;
 pub(super) const DEFAULT_STOP_GAP: u32 = 20;
 /// Upper bound for a caller's stop gap, to keep one scan's request count sane.
 pub(super) const MAX_STOP_GAP: u32 = 1_000;
+/// A script's history longer than this does not say a transaction is missing from it. The
+/// scripts asked about are the wallet's own, whose histories are a few entries long.
+const MAX_HISTORY_FOR_LOOKUP: usize = 1_000;
 
 /// What a sync needs from a server. A trait so tests can stand in for Electrum.
 pub(super) trait ChainSource: Send + Sync {
@@ -47,24 +49,36 @@ pub(super) trait ChainSource: Send + Sync {
         request: SyncRequest<(KeychainKind, u32)>,
     ) -> Result<SyncResponse, OnchainWalletError>;
 
-    /// Checks that the connection a broadcast will use answers, with a request that
-    /// changes nothing. Called right before [`Self::broadcast`].
-    fn ping(&self) -> Result<(), OnchainWalletError>;
+    /// Opens the connection one broadcast goes out on and checks that it answers, with a
+    /// request that changes nothing. Every broadcast has its own, so a slow or broken one
+    /// does nothing to another.
+    fn open_broadcast(&self) -> Result<Box<dyn Broadcaster>, OnchainWalletError>;
 
-    /// Hands `tx` to the server and says what it answered. One call is one attempt: the
-    /// request goes out at most once, on one connection, and a lost answer is
-    /// [`BroadcastReply::Unknown`]. An implementation must not send it again on its own: a
-    /// refusal of the second copy ("inputs missing", because the first one arrived) would
-    /// be read as a refusal of the payment.
-    fn broadcast(&self, tx: &Transaction) -> BroadcastReply;
-
-    /// Whether the server has the transaction, in its mempool or in a block. An error when
-    /// the server did not say.
-    fn transaction_known(&self, txid: Txid) -> Result<bool, OnchainWalletError>;
+    /// Whether the server lists `txid` in the history of `script`, which the transaction
+    /// pays or spends from: `Some(true)` in the mempool or a block, `Some(false)` when the
+    /// history lacks it, `None` when the server's answer does not say (a history too long
+    /// to judge by, a request the server refuses). Histories are what a sync reads, and
+    /// unlike a lookup by txid they do not come from a server's cache of transactions it
+    /// once had. An error when the connection failed.
+    fn transaction_listed(
+        &self,
+        txid: Txid,
+        script: &Script,
+    ) -> Result<Option<bool>, OnchainWalletError>;
 
     /// The server's fee estimate for each confirmation target, in BTC per 1000 vbytes as
     /// Electrum reports it. `None` where the server has none.
     fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError>;
+}
+
+/// A checked connection that carries one broadcast.
+pub(super) trait Broadcaster: Send {
+    /// Hands `tx` to the server and says what it answered. One call is one attempt: the
+    /// request goes out at most once, and a lost answer is [`BroadcastReply::Unknown`]. An
+    /// implementation must not send it again on its own: a refusal of the second copy
+    /// ("inputs missing", because the first one arrived) would be read as a refusal of
+    /// the payment.
+    fn broadcast(self: Box<Self>, tx: &Transaction) -> BroadcastReply;
 }
 
 /// What a server answered to a broadcast.
@@ -85,17 +99,11 @@ pub(super) type Connector =
 struct ElectrumSource {
     client: BdkElectrumClient<electrum_client::Client>,
     url: String,
-    /// The connection broadcasts go out on, opened by the first [`ChainSource::ping`]. It
-    /// never repeats a request, unlike `client`. Emptied when a call on it fails without
-    /// an answer, since nothing is known about the connection then.
-    broadcaster: Mutex<Option<electrum_client::Client>>,
 }
 
-impl ElectrumSource {
-    fn broadcaster(&self) -> std::sync::MutexGuard<'_, Option<electrum_client::Client>> {
-        // One value, replaced whole; a panic cannot leave it half written.
-        lock_or_recover(&self.broadcaster, "onchain wallet broadcaster")
-    }
+/// A connection that sends every request once, unlike the one syncs use.
+struct ElectrumBroadcaster {
+    client: electrum_client::Client,
 }
 
 /// A client that sends every request once. electrum-client's `retry` is the number of
@@ -106,6 +114,24 @@ fn connect_without_retries(url: &str) -> Result<electrum_client::Client, electru
         .retry(0)
         .build();
     electrum_client::Client::from_config(url, config)
+}
+
+impl Broadcaster for ElectrumBroadcaster {
+    fn broadcast(self: Box<Self>, tx: &Transaction) -> BroadcastReply {
+        let expected = tx.compute_txid();
+        match self.client.transaction_broadcast(tx) {
+            Ok(txid) if txid == expected => BroadcastReply::Accepted,
+            Ok(_) => {
+                log::warn!("onchain wallet: the server answered a broadcast with another txid");
+                BroadcastReply::Unknown
+            }
+            Err(error) => {
+                // The server's words stay at debug level: they can quote the transaction.
+                log::debug!("onchain wallet: broadcast error: {error}");
+                classify_broadcast_error(&error)
+            }
+        }
+    }
 }
 
 impl ChainSource for ElectrumSource {
@@ -133,67 +159,32 @@ impl ChainSource for ElectrumSource {
             .map_err(|error| map_electrum_error(&error))
     }
 
-    fn ping(&self) -> Result<(), OnchainWalletError> {
-        let mut broadcaster = self.broadcaster();
-        if broadcaster.is_none() {
-            *broadcaster = Some(
-                connect_without_retries(&self.url).map_err(|error| map_connect_error(&error))?,
-            );
-        }
-        let Some(client) = broadcaster.as_ref() else {
-            return Err(OnchainWalletError::internal("no broadcast connection"));
-        };
-        let pinged = client.ping().map_err(|error| map_electrum_error(&error));
-        if pinged.is_err() {
-            *broadcaster = None;
-        }
-        pinged
+    fn open_broadcast(&self) -> Result<Box<dyn Broadcaster>, OnchainWalletError> {
+        let client =
+            connect_without_retries(&self.url).map_err(|error| map_connect_error(&error))?;
+        client.ping().map_err(|error| map_electrum_error(&error))?;
+        Ok(Box::new(ElectrumBroadcaster { client }))
     }
 
-    fn broadcast(&self, tx: &Transaction) -> BroadcastReply {
-        let expected = tx.compute_txid();
-        let mut broadcaster = self.broadcaster();
-        let Some(client) = broadcaster.as_ref() else {
-            // No connection was checked for this broadcast, so nothing is sent: opening
-            // one here could not tell a dead server from a lost answer.
-            log::warn!("onchain wallet: broadcast without a checked connection");
-            return BroadcastReply::Unknown;
-        };
-        let reply = match client.transaction_broadcast(tx) {
-            Ok(txid) if txid == expected => BroadcastReply::Accepted,
-            Ok(_) => {
-                log::warn!("onchain wallet: the server answered a broadcast with another txid");
-                BroadcastReply::Unknown
-            }
-            Err(error) => {
-                // The server's words stay at debug level: they can quote the transaction.
-                log::debug!("onchain wallet: broadcast error: {error}");
-                classify_broadcast_error(&error)
-            }
-        };
-        if reply == BroadcastReply::Unknown {
-            *broadcaster = None;
-        }
-        reply
-    }
-
-    fn transaction_known(&self, txid: Txid) -> Result<bool, OnchainWalletError> {
-        match self.client.inner.transaction_get_raw(&txid) {
-            Ok(raw) => match bitcoin::consensus::deserialize::<Transaction>(&raw) {
-                Ok(tx) if tx.compute_txid() == txid => Ok(true),
-                _ => Err(OnchainWalletError::SyncFailed {
-                    reason: "the server sent another transaction than the one asked for".into(),
-                }),
-            },
-            Err(electrum_client::Error::Protocol(reply)) => {
-                if is_unknown_transaction_reply(&reply_text(&reply)) {
-                    Ok(false)
+    fn transaction_listed(
+        &self,
+        txid: Txid,
+        script: &Script,
+    ) -> Result<Option<bool>, OnchainWalletError> {
+        match self.client.inner.script_get_history(script) {
+            Ok(history) => {
+                if history.iter().any(|entry| entry.tx_hash == txid) {
+                    Ok(Some(true))
+                } else if history.len() > MAX_HISTORY_FOR_LOOKUP {
+                    Ok(None)
                 } else {
-                    log::debug!("onchain wallet: transaction lookup error: {reply}");
-                    Err(OnchainWalletError::SyncFailed {
-                        reason: "the server returned an error".into(),
-                    })
+                    Ok(Some(false))
                 }
+            }
+            // The server answered, with a refusal: electrs does for a history over its limit.
+            Err(electrum_client::Error::Protocol(reply)) => {
+                log::debug!("onchain wallet: history lookup error: {reply}");
+                Ok(None)
             }
             Err(error) => Err(map_electrum_error(&error)),
         }
@@ -347,21 +338,6 @@ fn classify_broadcast_error(error: &electrum_client::Error) -> BroadcastReply {
     }
 }
 
-/// Whether a server's error to a transaction lookup says it does not have the transaction.
-pub(super) fn is_unknown_transaction_reply(text: &str) -> bool {
-    let text = text.to_lowercase();
-    [
-        "no such mempool or blockchain transaction",
-        "no such mempool transaction",
-        "no such transaction",
-        "missing transaction",
-        "transaction not found",
-        "tx not found",
-    ]
-    .iter()
-    .any(|pattern| text.contains(pattern))
-}
-
 /// Checks the shape of a server URL without resolving or connecting.
 pub(super) fn validate_server_url(url: &str) -> Result<String, OnchainWalletError> {
     let url = url.trim();
@@ -405,7 +381,6 @@ pub(super) fn connect_electrum(
     Ok(Arc::new(ElectrumSource {
         client: BdkElectrumClient::new(client),
         url: url.to_string(),
-        broadcaster: Mutex::new(None),
     }))
 }
 
@@ -699,25 +674,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_clear_answer_says_the_server_lacks_a_transaction() {
-        for text in [
-            "No such mempool or blockchain transaction. Use gettransaction for wallet transactions.",
-            "missing transaction",
-            "daemon error: DaemonError({'code': -5, 'message': 'No such mempool or blockchain transaction'})",
-        ] {
-            assert!(is_unknown_transaction_reply(text), "{text}");
-        }
-        for text in [
-            "",
-            "server busy",
-            "excessive resource usage",
-            "internal error",
-        ] {
-            assert!(!is_unknown_transaction_reply(text), "{text}");
-        }
-    }
-
-    #[test]
     fn server_urls_are_checked_by_shape_only() {
         for url in [
             "tcp://127.0.0.1:60001",
@@ -768,6 +724,14 @@ mod tests {
     fn fake_server(
         on_broadcast: impl Fn(usize) -> Option<serde_json::Value> + Send + Sync + 'static,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        fake_server_with(on_broadcast, || Some(serde_json::json!([])))
+    }
+
+    /// As [`fake_server`], with `on_history` answering each history request the same way.
+    fn fake_server_with(
+        on_broadcast: impl Fn(usize) -> Option<serde_json::Value> + Send + Sync + 'static,
+        on_history: impl Fn() -> Option<serde_json::Value> + Send + Sync + 'static,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::io::{BufRead, BufReader, Write};
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -776,11 +740,13 @@ mod tests {
         let broadcasts = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&broadcasts);
         let on_broadcast = Arc::new(on_broadcast);
+        let on_history = Arc::new(on_history);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(stream) = stream else { break };
                 let seen = Arc::clone(&seen);
                 let on_broadcast = Arc::clone(&on_broadcast);
+                let on_history = Arc::clone(&on_history);
                 std::thread::spawn(move || {
                     let mut writer = stream.try_clone().unwrap();
                     for line in BufReader::new(stream).lines() {
@@ -801,6 +767,10 @@ mod tests {
                                     None => return,
                                 }
                             }
+                            "blockchain.scripthash.get_history" => match on_history() {
+                                Some(reply) => reply,
+                                None => return,
+                            },
                             _ => serde_json::Value::Null,
                         };
                         let reply = if result.get("error").is_some() {
@@ -843,42 +813,99 @@ mod tests {
             })
         });
         let source = connect_electrum(&url, Network::Regtest).unwrap();
-        source.ping().unwrap();
         let tx = some_transaction();
-        assert_eq!(source.broadcast(&tx), BroadcastReply::Unknown);
+        let first = source.open_broadcast().unwrap();
+        // A second send checked its connection before the first one's answer was lost.
+        let second = source.open_broadcast().unwrap();
+        assert_eq!(first.broadcast(&tx), BroadcastReply::Unknown);
         assert_eq!(broadcasts.load(Ordering::SeqCst), 1);
-        // Nothing goes out on a connection that was not checked since.
-        assert_eq!(source.broadcast(&tx), BroadcastReply::Unknown);
-        assert_eq!(broadcasts.load(Ordering::SeqCst), 1);
-        // The next attempt is the caller's: a new connection, and the server's refusal.
-        source.ping().unwrap();
+        // It is handed over all the same, on its own connection, and gets its own answer.
         assert_eq!(
-            source.broadcast(&tx),
+            second.broadcast(&tx),
             BroadcastReply::Rejected(OnchainBroadcastRejection::MissingInputs)
         );
         assert_eq!(broadcasts.load(Ordering::SeqCst), 2);
     }
 
     #[test]
-    fn a_broadcast_the_server_answers_is_read_from_that_answer() {
+    fn a_slow_broadcast_does_not_hold_up_another() {
         use std::sync::atomic::Ordering;
 
+        // The first request waits for an answer that takes long; the second is answered.
         let txid = some_transaction().compute_txid().to_string();
-        let (url, broadcasts) = fake_server(move |count| match count {
+        let (url, broadcasts) = fake_server(move |count| {
+            if count == 1 {
+                std::thread::sleep(Duration::from_secs(3));
+            }
+            Some(serde_json::json!(txid))
+        });
+        let source = connect_electrum(&url, Network::Regtest).unwrap();
+        let slow = source.open_broadcast().unwrap();
+        let slow = std::thread::spawn(move || slow.broadcast(&some_transaction()));
+        while broadcasts.load(Ordering::SeqCst) == 0 {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let started = std::time::Instant::now();
+        let quick = source.open_broadcast().unwrap();
+        assert_eq!(
+            quick.broadcast(&some_transaction()),
+            BroadcastReply::Accepted
+        );
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(slow.join().unwrap(), BroadcastReply::Accepted);
+    }
+
+    #[test]
+    fn a_broadcast_the_server_answers_is_read_from_that_answer() {
+        let txid = some_transaction().compute_txid().to_string();
+        let (url, _) = fake_server(move |count| match count {
             1 => Some(serde_json::json!(txid)),
             _ => Some(serde_json::json!({"error": {"code": 2, "message": "dust"}})),
         });
         let source = connect_electrum(&url, Network::Regtest).unwrap();
-        source.ping().unwrap();
+        let answer = |tx: &Transaction| source.open_broadcast().unwrap().broadcast(tx);
+        assert_eq!(answer(&some_transaction()), BroadcastReply::Accepted);
         assert_eq!(
-            source.broadcast(&some_transaction()),
-            BroadcastReply::Accepted
-        );
-        // An answered broadcast keeps its connection for the next one.
-        assert_eq!(
-            source.broadcast(&some_transaction()),
+            answer(&some_transaction()),
             BroadcastReply::Rejected(OnchainBroadcastRejection::Policy)
         );
-        assert_eq!(broadcasts.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_transaction_is_looked_up_in_the_history_of_its_script() {
+        let txid = some_transaction().compute_txid();
+        let other = Txid::from_raw_hash(bitcoin::hashes::Hash::from_byte_array([9; 32]));
+        let entry = |txid: Txid| serde_json::json!({"height": 0, "tx_hash": txid.to_string()});
+        let long: Vec<serde_json::Value> =
+            (0..=MAX_HISTORY_FOR_LOOKUP).map(|_| entry(other)).collect();
+        let mut with_it = long.clone();
+        with_it.push(entry(txid));
+        let histories = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from([
+            serde_json::json!([entry(other), entry(txid)]),
+            serde_json::json!([entry(other)]),
+            serde_json::json!([]),
+            // Too long to say the transaction is missing, not to find it in.
+            serde_json::Value::Array(long),
+            serde_json::Value::Array(with_it),
+            serde_json::json!({"error": {"code": 1, "message": "history too large"}}),
+        ])));
+        let (url, _) = fake_server_with(|_| None, {
+            let histories = Arc::clone(&histories);
+            move || histories.lock().unwrap().pop_front()
+        });
+        let source = connect_electrum(&url, Network::Regtest).unwrap();
+        let script = bitcoin::ScriptBuf::new();
+        let listed = || source.transaction_listed(txid, &script);
+        assert_eq!(listed(), Ok(Some(true)));
+        assert_eq!(listed(), Ok(Some(false)));
+        assert_eq!(listed(), Ok(Some(false)));
+        assert_eq!(listed(), Ok(None));
+        assert_eq!(listed(), Ok(Some(true)));
+        assert_eq!(listed(), Ok(None));
+        // The connection is cut: an error, which ends a round of lookups.
+        assert!(matches!(
+            listed(),
+            Err(OnchainWalletError::Connection { .. } | OnchainWalletError::Timeout)
+        ));
     }
 }

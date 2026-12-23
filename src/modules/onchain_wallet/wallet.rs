@@ -151,11 +151,10 @@ struct SyncPlan {
     cached_txs: Vec<Arc<Transaction>>,
     /// `WalletState::changes` when the requests were taken.
     changes: u64,
-    /// The transactions this wallet broadcast, with how often each was handed to a server
-    /// when the requests were taken.
-    tracked: HashMap<Txid, u32>,
-    /// The tracked transactions the wallets did not count then. The server is asked for
-    /// each by its id, because its histories never list them as missing.
+    /// The transactions this wallet broadcast, as they were when the requests were taken.
+    tracked: HashMap<Txid, send::Tracked>,
+    /// The tracked transactions the wallets did not count then. The server is asked about
+    /// each, because the wallets' requests never report them as missing.
     uncounted: Vec<Txid>,
 }
 
@@ -251,6 +250,14 @@ pub struct OnchainWallet {
     prepared_ttl_secs: AtomicU64,
     /// Seconds after a broadcast in which a sync does not drop the transaction.
     eviction_grace_secs: AtomicU64,
+    unknown_dismiss_age_secs: AtomicU64,
+    /// Prepared sends whose objects were freed, until a call forgets them.
+    freed_sends: Mutex<Vec<u64>>,
+    /// Counts syncs that asked the server about tracked transactions, so that each sync
+    /// starts where the one before stopped.
+    lookup_turn: AtomicU64,
+    #[cfg(test)]
+    panic_in_dispatch: AtomicBool,
 }
 
 fn map_load_error(error: LoadWithPersistError<OnchainWalletError>) -> OnchainWalletError {
@@ -498,29 +505,6 @@ impl WalletState {
     fn primary_account(&self) -> OnchainWalletAccount {
         OnchainWalletAccount::account_zero(self.primary)
     }
-
-    /// The failure of an aggregate call on `account`, with the store's own error when the
-    /// write failed.
-    fn aggregate_error(
-        &mut self,
-        account: OnchainWalletAccount,
-        error: bdk_wallet_aggregate::Error,
-    ) -> OnchainWalletError {
-        use bdk_wallet_aggregate::Error;
-        match error {
-            Error::WalletNotFound | Error::PersisterNotFound => {
-                OnchainWalletError::AccountNotRegistered
-            }
-            Error::InvalidQuantity => OnchainWalletError::InvalidIndex,
-            Error::PersistenceFailed => self
-                .aggregate
-                .persisters_mut()
-                .get_mut(&account)
-                .and_then(AccountPersister::take_error)
-                .unwrap_or_else(|| OnchainWalletError::persistence("the store write failed")),
-            other => OnchainWalletError::internal(other.to_string()),
-        }
-    }
 }
 
 impl OnchainWallet {
@@ -603,7 +587,7 @@ impl OnchainWallet {
             state.meta.len()
         );
 
-        Ok(Self {
+        let wallet = Self {
             network,
             seed,
             include_untrusted_pending_in_spendable: config.include_untrusted_pending_in_spendable,
@@ -624,7 +608,14 @@ impl OnchainWallet {
             full_scan_script_limit: AtomicU32::new(MAX_FULL_SCAN_SCRIPTS),
             prepared_ttl_secs: AtomicU64::new(send::DEFAULT_PREPARED_TTL_SECS),
             eviction_grace_secs: AtomicU64::new(send::DEFAULT_EVICTION_GRACE_SECS),
-        })
+            unknown_dismiss_age_secs: AtomicU64::new(send::DEFAULT_UNKNOWN_DISMISS_AGE_SECS),
+            freed_sends: Mutex::new(Vec::new()),
+            lookup_turn: AtomicU64::new(0),
+            #[cfg(test)]
+            panic_in_dispatch: AtomicBool::new(false),
+        };
+        wallet.reconcile_broadcasts();
+        Ok(wallet)
     }
 
     fn verified_account(
@@ -714,13 +705,17 @@ impl OnchainWallet {
             let account = account.unwrap_or_else(|| state.primary_account());
             // Counted before the attempt: a failed write still leaves the index revealed.
             state.changes += 1;
-            // The aggregate stores the new index before it returns. When the write fails the
-            // address is not handed out; its index stays staged and goes out with the next
-            // write, so it is skipped and never given to two payers.
-            match state.aggregate.new_address_info_for(&account) {
-                Ok(info) => Ok(address_info(info)),
-                Err(error) => Err(state.aggregate_error(account, error)),
-            }
+            let info = state
+                .aggregate
+                .wallets_mut()
+                .get_mut(&account)
+                .ok_or(OnchainWalletError::AccountNotRegistered)?
+                .reveal_next_address(KeychainKind::External);
+            // When the write fails the address is not handed out; its index stays staged
+            // and goes out with the next write, so it is skipped and never given to two
+            // payers.
+            Self::commit(state, Vec::new(), Vec::new())?;
+            Ok(address_info(info))
         })
     }
 
@@ -768,10 +763,15 @@ impl OnchainWallet {
                 return Err(OnchainWalletError::RevealLimitExceeded { max_index });
             }
             state.changes += 1;
-            state
+            let wallet = state
                 .aggregate
-                .reveal_addresses_to(&account, index)
-                .map_err(|error| state.aggregate_error(account, error))
+                .wallets_mut()
+                .get_mut(&account)
+                .ok_or(OnchainWalletError::AccountNotRegistered)?;
+            let _ = wallet
+                .reveal_addresses_to(KeychainKind::External, index)
+                .count();
+            Self::commit(state, Vec::new(), Vec::new())
         })
     }
 
@@ -816,33 +816,6 @@ impl OnchainWallet {
         Ok(())
     }
 
-    /// Writes what `account`'s wallet has staged, with `side_write` in the same transaction.
-    /// A side write still goes out when nothing is staged. On failure both stay for the next
-    /// write.
-    fn persist_account(
-        state: &mut WalletState,
-        account: OnchainWalletAccount,
-        side_write: Option<SideWrite>,
-    ) -> Result<(), OnchainWalletError> {
-        // The persister is taken out so the wallet and it can be borrowed together.
-        let mut persister = state
-            .aggregate
-            .persisters_mut()
-            .remove(&account)
-            .ok_or(OnchainWalletError::AccountNotRegistered)?;
-        if let Some(side_write) = side_write {
-            persister.queue(side_write);
-        }
-        let written = match state.aggregate.wallets_mut().get_mut(&account) {
-            Some(wallet) => wallet
-                .persist(&mut persister)
-                .and_then(|_| persister.flush()),
-            None => Err(OnchainWalletError::AccountNotRegistered),
-        };
-        state.aggregate.persisters_mut().insert(account, persister);
-        written
-    }
-
     /// Unloads `account`. Its stored data stays, so loading it again needs no full scan.
     fn unload_from(
         state: &mut WalletState,
@@ -850,7 +823,7 @@ impl OnchainWallet {
     ) -> Result<(), OnchainWalletError> {
         if state.aggregate.wallet(&account).is_some() {
             // A change an earlier failed write left staged would be lost with the wallet.
-            Self::persist_account(state, account, None)?;
+            Self::commit(state, Vec::new(), Vec::new())?;
         }
         use bdk_wallet_aggregate::Error;
         match state.aggregate.remove_wallet(account) {
@@ -1126,9 +1099,6 @@ impl OnchainWallet {
             if let Err(error) = Self::commit(&mut state, Vec::new(), Vec::new()) {
                 log::warn!("onchain wallet: stopping with an unwritten change: {error}");
             }
-            if let Err(error) = state.aggregate.persist_all() {
-                log::warn!("onchain wallet: stopping with an unwritten change: {error}");
-            }
         }
         lock_or_recover(&self.server, "onchain wallet server").source = None;
     }
@@ -1221,20 +1191,64 @@ impl OnchainWallet {
                 accounts: planned,
                 cached_txs: state.aggregate.cached_txs(),
                 changes: state.changes,
-                tracked: state.sends.tracked(),
+                tracked: state.sends.tracked(&state.aggregate),
                 uncounted: state.sends.uncounted(&state.aggregate),
             })
         })
     }
 
-    /// Applies one account's update and stores it with its sync time in one transaction.
+    /// Brings the stored broadcasts in line with the wallets as they were loaded. A failed
+    /// write is repeated with the next one.
+    fn reconcile_broadcasts(&self) {
+        let reconciled = self
+            .with_state(|state| self.settle_broadcasts(state, &HashSet::new(), &HashSet::new()));
+        if let Err(error) = reconciled {
+            log::warn!("onchain wallet: stored broadcasts were not reconciled");
+            log::debug!("onchain wallet: reconcile failure: {error}");
+        }
+    }
+
+    /// Keeps a sync's times in order with the stored ones, which a device whose clock was
+    /// set back would not: a transaction the server lists counts although it was dropped
+    /// at a later time on the clock, and one a sync may drop is dropped although it was
+    /// seen at a later time.
+    fn order_times(aggregate: &Aggregate, update: &mut Update) {
+        let stored = |txid: Txid| {
+            let mut seen = None;
+            let mut evicted = None;
+            for wallet in aggregate.wallets().values() {
+                let graph = wallet.tx_graph();
+                seen = seen.max(graph.get_tx_node(txid).and_then(|node| node.last_seen));
+                evicted = evicted.max(graph.get_last_evicted(txid));
+            }
+            (seen, evicted)
+        };
+        let tx_update = &mut update.tx_update;
+        tx_update.seen_ats = std::mem::take(&mut tx_update.seen_ats)
+            .into_iter()
+            .map(|(txid, at)| match stored(txid).1 {
+                Some(evicted) if evicted >= at => (txid, evicted.saturating_add(1)),
+                _ => (txid, at),
+            })
+            .collect();
+        tx_update.evicted_ats = std::mem::take(&mut tx_update.evicted_ats)
+            .into_iter()
+            .map(|(txid, at)| match stored(txid).0 {
+                Some(seen) if seen > at => (txid, seen),
+                _ => (txid, at),
+            })
+            .collect();
+    }
+
+    /// Applies one account's update to its wallet and queues its sync time for the write
+    /// that stores the update.
     fn apply_account_update(
         state: &mut WalletState,
         account: OnchainWalletAccount,
         update: Update,
         kind: OnchainSyncKind,
+        at: u64,
     ) -> Result<(), OnchainWalletError> {
-        let at = now_secs();
         check_output_total(&state.aggregate, account, &update)?;
         let wallet = state
             .aggregate
@@ -1248,22 +1262,15 @@ impl OnchainWallet {
             .map_err(|error| OnchainWalletError::SyncFailed {
                 reason: error.to_string(),
             })?;
-        // On a failed write the update stays applied in memory and staged, and the next write
-        // stores it. The account is not marked synced, so nothing is skipped after a restart.
-        Self::persist_account(
-            state,
-            account,
-            Some(SideWrite::Synced {
-                full_scan: kind == OnchainSyncKind::FullScan,
-                at,
-            }),
-        )?;
-        if let Some(meta) = state.meta.get_mut(&account) {
-            meta.last_sync_at = Some(at);
-            if kind == OnchainSyncKind::FullScan {
-                meta.full_scanned = true;
-            }
-        }
+        let persister = state
+            .aggregate
+            .persisters_mut()
+            .get_mut(&account)
+            .ok_or(OnchainWalletError::AccountNotRegistered)?;
+        persister.queue(SideWrite::Synced {
+            full_scan: kind == OnchainSyncKind::FullScan,
+            at,
+        });
         Ok(())
     }
 
@@ -1342,11 +1349,13 @@ impl OnchainWallet {
             }
         }
 
-        // A server's history without a transaction this wallet broadcast is not enough to
-        // drop it: the server is asked for the transaction itself, still with no lock held.
-        // The same goes for one the wallets do not count, like a fee bump whose answer was
-        // lost: no history says what became of it.
-        let mut known_to_server: HashMap<Txid, Option<bool>> = HashMap::new();
+        // A history the sync read without a transaction this wallet broadcast is not enough
+        // to drop it: the server is asked again, for the history of one script of the
+        // transaction, still with no lock held. The same goes for one the wallets do not
+        // count, like a fee bump whose answer was lost: no request of theirs covers it.
+        // A lookup by txid would not do: servers answer those from a cache that keeps
+        // transactions which left the mempool.
+        let mut listed: HashMap<Txid, Option<bool>> = HashMap::new();
         let mut to_ask: Vec<Txid> = Vec::new();
         for (_, _, update, _) in &fetched {
             to_ask.extend(update.tx_update.evicted_ats.iter().map(|(txid, _)| *txid));
@@ -1354,19 +1363,35 @@ impl OnchainWallet {
         if failure.is_none() {
             to_ask.extend(uncounted);
         }
-        for txid in to_ask {
-            if !tracked.contains_key(&txid) || known_to_server.contains_key(&txid) {
-                continue;
-            }
-            wanted.check()?;
-            let known = source.transaction_known(txid);
-            if let Err(error) = &known {
-                log::debug!("onchain wallet: transaction lookup failed: {error}");
-                if needs_reconnect(error) {
-                    self.drop_chain_source(server_generation);
+        to_ask.retain(|txid| tracked.contains_key(txid));
+        to_ask.sort();
+        to_ask.dedup();
+        if failure.is_none() && !to_ask.is_empty() {
+            // No more than a few per sync, each sync starting where the last one stopped.
+            let turn = self.lookup_turn.fetch_add(1, Ordering::AcqRel);
+            let asked = to_ask.len().min(send::MAX_LOOKUPS_PER_SYNC);
+            let start = usize::try_from(turn).unwrap_or(0).wrapping_mul(asked) % to_ask.len();
+            to_ask.rotate_left(start);
+            for txid in to_ask.into_iter().take(asked) {
+                wanted.check()?;
+                let Some(script) = tracked.get(&txid).map(|tracked| &tracked.script) else {
+                    continue;
+                };
+                match source.transaction_listed(txid, script) {
+                    Ok(answer) => {
+                        listed.insert(txid, answer);
+                    }
+                    Err(error) => {
+                        // The connection is the reason, and the next lookup would wait
+                        // for the same timeout. The rest is asked in the next sync.
+                        log::debug!("onchain wallet: transaction lookup failed: {error}");
+                        if needs_reconnect(&error) {
+                            self.drop_chain_source(server_generation);
+                        }
+                        break;
+                    }
                 }
             }
-            known_to_server.insert(txid, known.ok());
         }
 
         let result = {
@@ -1381,6 +1406,13 @@ impl OnchainWallet {
             let mut synced_accounts = Vec::new();
             let mut superseded = false;
             let mut observed: HashSet<Txid> = HashSet::new();
+            let gone: HashSet<Txid> = fetched
+                .iter()
+                .flat_map(|(_, _, update, _)| update.tx_update.evicted_ats.iter())
+                .map(|(txid, _)| *txid)
+                .collect();
+            let lost = self.lost_by_server(state, &tracked, &listed, &gone);
+            let at = now_secs();
             for (account, instance, mut update, kind) in fetched {
                 // An account unloaded, or unloaded and loaded again, since the plan.
                 if state.meta.get(&account).map(|meta| meta.instance) != Some(instance) {
@@ -1390,24 +1422,40 @@ impl OnchainWallet {
                 update
                     .tx_update
                     .evicted_ats
-                    .retain(|(txid, _)| self.may_evict(state, *txid, &tracked, &known_to_server));
+                    .retain(|(txid, _)| Self::may_evict(state, *txid, &lost));
+                Self::order_times(&state.aggregate, &mut update);
                 observed.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
                 observed.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
-                match Self::apply_account_update(state, account, update, kind) {
+                match Self::apply_account_update(state, account, update, kind, at) {
                     Ok(()) => synced_accounts.push(OnchainAccountSyncResult { account, kind }),
                     Err(error) => {
-                        log::warn!("onchain wallet: sync result of an account not stored");
+                        log::warn!("onchain wallet: sync result of an account not applied");
                         log::debug!("onchain wallet: apply failure: {error}");
                         failure.get_or_insert(error);
                     }
                 }
             }
             // The wallets are what they are now, whatever failed above; the stored
-            // broadcasts follow them. A failed write is repeated with the next one.
-            if let Err(error) = self.settle_broadcasts(state, &observed, &tracked, &known_to_server)
-            {
-                log::warn!("onchain wallet: settled broadcasts were not stored");
-                log::debug!("onchain wallet: settle failure: {error}");
+            // broadcasts follow them. The updates, their sync times and the rows go out in
+            // one write. When it fails everything stays applied in memory and staged, and
+            // the next write stores it; no account is marked synced, so nothing is skipped
+            // after a restart.
+            match self.settle_broadcasts(state, &observed, &lost) {
+                Ok(()) => {
+                    for synced in &synced_accounts {
+                        if let Some(meta) = state.meta.get_mut(&synced.account) {
+                            meta.last_sync_at = Some(at);
+                            if synced.kind == OnchainSyncKind::FullScan {
+                                meta.full_scanned = true;
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    log::warn!("onchain wallet: sync results were not stored");
+                    log::debug!("onchain wallet: store failure: {error}");
+                    failure.get_or_insert(error);
+                }
             }
             if let Some(error) = failure {
                 return Err(error);
