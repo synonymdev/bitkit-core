@@ -248,10 +248,8 @@ pub enum OnchainBroadcastRejection {
 /// What a broadcast came to. Named after ldk-node's `OnchainSendResult`.
 #[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
 pub enum OnchainSendResult {
-    /// The server took the transaction, or already had it. `fee_sats` is the fee it pays,
-    /// missing only when `rebroadcast_transaction` sent a transaction whose inputs this
-    /// wallet does not know.
-    Accepted { txid: String, fee_sats: Option<u64> },
+    /// The server took the transaction, or already had it. `fee_sats` is the fee it pays.
+    Accepted { txid: String, fee_sats: u64 },
     /// The server refused it. It is in no mempool through this wallet, its coins are
     /// spendable again, and it is no longer listed.
     Rejected {
@@ -262,7 +260,25 @@ pub enum OnchainSendResult {
     /// sense, so the transaction may or may not be in the network. It stays listed and its
     /// coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
     /// transaction again. Do not send the payment again while it is listed.
-    Unknown { txid: String, fee_sats: Option<u64> },
+    Unknown { txid: String, fee_sats: u64 },
+}
+
+/// What `rebroadcast_transaction` came to. Unlike a first broadcast, none of these changes
+/// what the wallet holds true about the transaction's coins: an earlier copy may have
+/// arrived, so only a sync settles it.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum OnchainRebroadcastResult {
+    /// The server took the transaction, or already had it.
+    Accepted { txid: String },
+    /// The server refused this copy. That does not say the transaction is not in the
+    /// network: `MissingInputs` is also the answer for one that confirmed and was spent.
+    /// The transaction stays as it was before the call, pending with its coins spent.
+    Refused {
+        txid: String,
+        reason: OnchainBroadcastRejection,
+    },
+    /// No usable answer.
+    Unknown { txid: String },
 }
 
 /// What a send of everything comes to. Nothing is held for it.
@@ -284,6 +300,15 @@ pub enum OnchainBroadcastState {
     Unknown,
     /// A server took it. It is not confirmed yet.
     Accepted,
+    /// A sync found that the server does not have it, in its history or by its id, so the
+    /// wallet stopped counting it: it is not in `list_transactions` and its coins are
+    /// spendable again. The signed transaction is kept, because another node may still
+    /// have it. To retry the payment call `rebroadcast_transaction` or `bump_fee_by_rbf`
+    /// with its txid, which cannot pay twice; a new send only cannot pay twice when it
+    /// spends one of the same coins. The entry ends when a sync sees the transaction again
+    /// (`Accepted`), when it or a transaction spending one of its coins confirms, or with
+    /// `dismiss_dropped_broadcast`.
+    Dropped,
 }
 
 #[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,7 +321,8 @@ pub enum OnchainBroadcastKind {
     Cpfp,
 }
 
-/// A transaction this wallet broadcast that is not confirmed yet.
+/// A transaction this wallet broadcast that is not confirmed yet, or that a server lost
+/// (`Dropped`).
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct OnchainPendingBroadcast {
     pub txid: String,

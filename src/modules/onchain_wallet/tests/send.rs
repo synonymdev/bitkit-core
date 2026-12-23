@@ -54,6 +54,13 @@ fn accepted(result: &OnchainSendResult) -> Txid {
     txid(result)
 }
 
+fn resent(result: &OnchainRebroadcastResult) -> Txid {
+    match result {
+        OnchainRebroadcastResult::Accepted { txid } => txid.parse().unwrap(),
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
 /// Pays `sats` to a new address of the wallet in a confirmed transaction.
 async fn fund(wallet: &Arc<OnchainWallet>, chain: &FakeChain, sats: u64) -> OutPoint {
     let address = wallet.clone().new_address().await.unwrap();
@@ -332,11 +339,25 @@ async fn a_transaction_the_server_refused_can_be_sent_when_it_is_built_again() {
     wallet.set_eviction_grace_for_test(0);
     wallet.clone().sync().await.unwrap();
     assert_eq!(balance(&wallet).await, before);
-    assert_eq!(stored_rows(&wallet), "");
-    let third = send().await.unwrap();
-    assert_eq!(accepted(&third), txid(&first));
+    assert_eq!(stored_rows(&wallet), "dropped:send_all:1");
+    // The wallet still has it, so the same transaction is not a new send: a refusal of
+    // this copy would not say what became of the first one.
+    assert_eq!(
+        send().await,
+        Err(OnchainWalletError::TransactionAlreadyBroadcast {
+            txid: txid(&first).to_string()
+        })
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 2);
+    let third = wallet
+        .clone()
+        .rebroadcast_transaction(txid(&first).to_string())
+        .await
+        .unwrap();
+    assert_eq!(resent(&third), txid(&first));
     assert_eq!(listed(&wallet).await.len(), 2);
-    assert_eq!(stored_rows(&wallet), "accepted:send_all:1");
+    assert_eq!(stored_rows(&wallet), "accepted:send_all:2");
     assert_eq!(wallet.held_for_test(), (0, 0));
 
     // It is still there after a sync and a restart.
@@ -364,7 +385,7 @@ async fn an_unknown_outcome_keeps_the_transaction_and_its_coins() {
         result,
         OnchainSendResult::Unknown {
             txid: sent.compute_txid().to_string(),
-            fee_sats: Some(fee_of(&chain, &sent)),
+            fee_sats: fee_of(&chain, &sent),
         }
     );
     assert!(!chain.has_tx(sent.compute_txid()));
@@ -392,7 +413,7 @@ async fn an_unknown_outcome_keeps_the_transaction_and_its_coins() {
         .rebroadcast_transaction(sent.compute_txid().to_string())
         .await
         .unwrap();
-    assert_eq!(accepted(&again), sent.compute_txid());
+    assert_eq!(resent(&again), sent.compute_txid());
     assert_eq!(chain.broadcast_count(), 2);
     assert_eq!(chain.last_broadcast(), sent);
     assert_eq!(stored_rows(&wallet), "accepted:send:2");
@@ -476,7 +497,11 @@ async fn a_sync_settles_an_unknown_send_that_never_arrived() {
     // Later it is, once the server also says it does not have the transaction.
     wallet.set_eviction_grace_for_test(0);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
+    assert_eq!(
+        pending(&wallet).await[0].state,
+        OnchainBroadcastState::Dropped
+    );
     assert!(!listed(&wallet).await.contains(&sent.to_string()));
     assert_eq!(balance(&wallet).await, before);
     assert_eq!(spendable(&wallet).await.len(), 1);
@@ -485,6 +510,10 @@ async fn a_sync_settles_an_unknown_send_that_never_arrived() {
     wallet.clone().stop().await.unwrap();
     let wallet = open(dir.path(), &chain);
     assert_eq!(balance(&wallet).await, before);
+    assert_eq!(
+        pending(&wallet).await[0].state,
+        OnchainBroadcastState::Dropped
+    );
     let result = wallet
         .clone()
         .send_to_address(recipient(), 40_000, rate(4), None)
@@ -523,7 +552,7 @@ async fn a_sync_keeps_a_send_the_server_still_has_or_cannot_tell_about() {
 
     *chain.lookup_failure.lock().unwrap() = None;
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
 }
 
 #[tokio::test]
@@ -547,7 +576,7 @@ async fn a_sync_drops_an_accepted_send_only_when_the_server_lost_it() {
     assert_eq!(stored_rows(&wallet), "accepted:send:1");
     wallet.set_eviction_grace_for_test(0);
     wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
     assert_eq!(balance(&wallet).await, before);
 }
 
@@ -607,7 +636,7 @@ async fn a_rebroadcast_refusal_changes_nothing() {
         .unwrap();
     assert_eq!(
         refused,
-        OnchainSendResult::Rejected {
+        OnchainRebroadcastResult::Refused {
             txid: sent.to_string(),
             reason: Rejection::MissingInputs
         }
@@ -620,7 +649,7 @@ async fn a_rebroadcast_refusal_changes_nothing() {
         .rebroadcast_transaction(sent.to_string())
         .await
         .unwrap();
-    assert!(matches!(lost, OnchainSendResult::Unknown { .. }));
+    assert!(matches!(lost, OnchainRebroadcastResult::Unknown { .. }));
     assert_eq!(stored_rows(&wallet), "unknown:send:3");
 }
 
@@ -660,7 +689,7 @@ async fn rebroadcast_checks_what_it_is_asked_to_send() {
         .rebroadcast_transaction(incoming.to_string())
         .await
         .unwrap();
-    assert_eq!(accepted(&result), incoming);
+    assert_eq!(resent(&result), incoming);
     assert_eq!(stored_rows(&wallet), "");
 }
 
@@ -761,7 +790,7 @@ async fn a_crash_during_the_broadcast_finds_the_transaction_at_the_next_start() 
                 .await
                 .contains(&sent.compute_txid().to_string()));
         } else {
-            assert_eq!(stored_rows(&crashed), "");
+            assert_eq!(stored_rows(&crashed), "dropped:send:1");
             assert_eq!(balance(&crashed).await, before);
         }
     }
@@ -819,7 +848,7 @@ async fn a_crash_before_the_outcome_is_stored_is_settled_by_a_sync() {
         match reply {
             FakeBroadcast::Accept => assert_eq!(stored_rows(&crashed), "accepted:send:1"),
             _ => {
-                assert_eq!(stored_rows(&crashed), "");
+                assert_eq!(stored_rows(&crashed), "dropped:send:1");
                 assert_eq!(balance(&crashed).await, before);
             }
         }
@@ -859,7 +888,7 @@ async fn a_panic_while_sending_leaves_the_outcome_unknown_and_the_wallet_usable(
         .rebroadcast_transaction(txid(&result).to_string())
         .await
         .unwrap();
-    accepted(&again);
+    resent(&again);
 }
 
 #[tokio::test]
@@ -2151,7 +2180,8 @@ async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
     assert_eq!(balance(&wallet).await, after_send);
     assert!(listed(&wallet).await.contains(&original.to_string()));
     assert!(!listed(&wallet).await.contains(&txid(&lost).to_string()));
-    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    // The lost one is kept as dropped: it can be sent again, or the bump made anew.
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,dropped:rbf:1");
 
     // And then it can.
     let result = wallet
@@ -2159,8 +2189,19 @@ async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
         .bump_fee_by_rbf(original.to_string(), rate(14))
         .await
         .unwrap();
-    accepted(&result);
-    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+    let bump = accepted(&result);
+    assert_eq!(stored_rows(&wallet), "dropped:rbf:1,accepted:rbf:1");
+    // The dropped one spends the same coin, so it is gone for good once the bump confirms.
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(txid(&lost).to_string())
+            .await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    chain.confirm(bump);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
 }
 
 #[tokio::test]
@@ -3286,7 +3327,7 @@ async fn send_all_leaves_coins_that_cost_more_than_they_hold() {
         result,
         OnchainSendResult::Accepted {
             txid: prepared.txid(),
-            fee_sats: Some(quote.fee_sats),
+            fee_sats: quote.fee_sats,
         }
     );
     let tx = chain.last_broadcast();
@@ -3430,7 +3471,7 @@ async fn a_transaction_with_one_output_of_the_wallet_can_be_replaced() {
             result,
             OnchainSendResult::Accepted {
                 txid: bump.compute_txid().to_string(),
-                fee_sats: Some(fee),
+                fee_sats: fee,
             }
         );
         assert!(!listed(&wallet).await.contains(&child.to_string()));
@@ -3554,7 +3595,7 @@ async fn a_fee_bump_can_be_previewed_without_touching_the_original() {
         result,
         OnchainSendResult::Accepted {
             txid: fast.txid(),
-            fee_sats: Some(fast.mining_fee_sats()),
+            fee_sats: fast.mining_fee_sats(),
         }
     );
     let bump = chain.last_broadcast();
@@ -3654,7 +3695,7 @@ async fn a_child_can_be_previewed() {
         result,
         OnchainSendResult::Accepted {
             txid: preview.txid(),
-            fee_sats: Some(preview.mining_fee_sats()),
+            fee_sats: preview.mining_fee_sats(),
         }
     );
     assert_eq!(stored_rows(&wallet), "accepted:cpfp:1");
@@ -3919,4 +3960,844 @@ async fn a_parent_with_an_unknown_fee_needs_a_rate_from_the_caller() {
             .await
             .unwrap(),
     );
+}
+
+// ── Dropped broadcasts ──────────────────────────────────────────────────
+
+/// A wallet with a send the server took and then lost, which a sync marked dropped.
+async fn with_a_dropped_send(
+    dir: &Path,
+    chain: &Arc<FakeChain>,
+    coins: &[u64],
+) -> (Arc<OnchainWallet>, Transaction) {
+    let wallet = funded(dir, chain, coins).await;
+    wallet.set_eviction_grace_for_test(0);
+    let before = balance(&wallet).await;
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let tx = chain.last_broadcast();
+    // The server's mempool purges it, as a full one does with a low fee. Other nodes may
+    // keep it.
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
+    assert!(!listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(balance(&wallet).await, before);
+    assert_eq!(spendable(&wallet).await.len(), coins.len());
+    (wallet, tx)
+}
+
+#[tokio::test]
+async fn a_dropped_send_stays_listed_and_can_be_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, tx) = with_a_dropped_send(dir.path(), &chain, &[100_000, 100_000]).await;
+    let sent = tx.compute_txid();
+    let row = pending(&wallet).await.remove(0);
+    assert_eq!(
+        (row.txid.clone(), row.state, row.fee_sats),
+        (
+            sent.to_string(),
+            OnchainBroadcastState::Dropped,
+            fee_of(&chain, &tx)
+        )
+    );
+
+    // A restart keeps the entry and the signed transaction.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(pending(&wallet).await, vec![row]);
+    assert_eq!(balance(&wallet).await.spendable_sats, 200_000);
+
+    let again = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(resent(&again), sent);
+    assert_eq!(chain.last_broadcast(), tx);
+    assert!(chain.has_tx(sent));
+    // It counts again: its coins are spent and it is among the wallet's transactions.
+    assert_eq!(stored_rows(&wallet), "accepted:send:2");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(
+        balance(&wallet).await.total_sats,
+        200_000 - 40_000 - fee_of(&chain, &tx)
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:2");
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+}
+
+#[tokio::test]
+async fn a_dropped_send_that_is_sent_again_without_an_answer_counts_until_a_sync_says_otherwise() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, tx) = with_a_dropped_send(dir.path(), &chain, &[100_000]).await;
+    let sent = tx.compute_txid();
+
+    // A refusal says nothing about the copy another node may have: it stays as sent.
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::MissingInputs)]);
+    let refused = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert!(matches!(refused, OnchainRebroadcastResult::Refused { .. }));
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    let spent = 40_000 + fee_of(&chain, &tx);
+    assert_eq!(balance(&wallet).await.total_sats, 100_000 - spent);
+
+    // The server still does not have it: dropped again, with the attempt counted.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:2");
+    assert_eq!(balance(&wallet).await.total_sats, 100_000);
+
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let lost = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert!(matches!(lost, OnchainRebroadcastResult::Unknown { .. }));
+    assert_eq!(stored_rows(&wallet), "unknown:send:3");
+    assert_eq!(balance(&wallet).await.total_sats, 100_000 - spent);
+}
+
+#[tokio::test]
+async fn a_dropped_send_can_be_replaced_at_a_higher_fee() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, tx) = with_a_dropped_send(dir.path(), &chain, &[100_000, 100_000]).await;
+    let sent = tx.compute_txid();
+
+    // A prepared replacement holds the coins of the dropped transaction, so nothing else
+    // spends them, the dropped transaction itself included.
+    let prepared = wallet
+        .clone()
+        .prepare_bump_fee_by_rbf(sent.to_string(), rate(10))
+        .await
+        .unwrap();
+    assert_eq!(wallet.held_for_test(), (tx.input.len(), 1));
+    assert_eq!(spendable(&wallet).await.len(), 2 - tx.input.len());
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(sent.to_string())
+            .await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(12))
+            .await,
+        Err(OnchainWalletError::UtxoNotSpendable)
+    );
+    assert_eq!(chain.broadcast_count(), 1);
+
+    let result = prepared.clone().broadcast().await.unwrap();
+    let bump = accepted(&result);
+    let bump_tx = chain.last_broadcast();
+    // It spends what the dropped one spends, so only one of the two can confirm, and it
+    // pays the same recipient the same amount.
+    assert!(inputs(&bump_tx).is_superset(&inputs(&tx)));
+    assert_eq!(
+        bump_tx
+            .output
+            .iter()
+            .find(|output| output.script_pubkey == recipient_script())
+            .unwrap()
+            .value
+            .to_sat(),
+        40_000
+    );
+    assert!(fee_of(&chain, &bump_tx) > fee_of(&chain, &tx));
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+    assert_eq!(
+        pending(&wallet).await[0].replaces_txid,
+        Some(sent.to_string())
+    );
+    assert_eq!(listed(&wallet).await.len(), 3);
+    assert!(listed(&wallet).await.contains(&bump.to_string()));
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+#[tokio::test]
+async fn a_new_send_that_spends_a_coin_of_a_dropped_one_conflicts_with_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, tx) = with_a_dropped_send(dir.path(), &chain, &[100_000]).await;
+    let sent = tx.compute_txid();
+
+    // The coins are free, so a new payment can spend them. It conflicts with the dropped
+    // one, which is safe: only one of the two can confirm.
+    let other = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(5), None)
+            .await
+            .unwrap(),
+    );
+    assert!(inputs(&chain.last_broadcast()).is_superset(&inputs(&tx)));
+    assert_eq!(stored_rows(&wallet), "dropped:send:1,accepted:send_all:1");
+    // The dropped one can no longer be sent or replaced: the wallet would double spend
+    // its own payment.
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(sent.to_string())
+            .await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(20))
+            .await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    assert_eq!(chain.broadcast_count(), 2);
+
+    // Its entry ends when the other confirms.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:1,accepted:send_all:1");
+    chain.confirm(other);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+}
+
+#[tokio::test]
+async fn a_dropped_send_the_server_has_again_is_tracked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, tx) = with_a_dropped_send(dir.path(), &chain, &[100_000]).await;
+    let sent = tx.compute_txid();
+
+    // The server's mempool is back, or the transaction was relayed to it again.
+    chain.add_tx(tx.clone());
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    assert_eq!(
+        balance(&wallet).await.total_sats,
+        100_000 - 40_000 - fee_of(&chain, &tx)
+    );
+
+    // It is protected like any send again: a history without it is not enough to drop it
+    // while the server says it has the transaction.
+    chain.drop_tx(sent);
+    chain.lookup_says_known.store(true, Ordering::SeqCst);
+    let lookups = chain.lookups.lock().unwrap().len();
+    wallet.clone().sync().await.unwrap();
+    assert!(chain.lookups.lock().unwrap()[lookups..].contains(&sent));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+
+    // A dropped one that confirms after all is settled too.
+    chain.lookup_says_known.store(false, Ordering::SeqCst);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
+    chain.add_tx(tx);
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+}
+
+#[tokio::test]
+async fn only_a_dropped_broadcast_can_be_dismissed() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let dismiss = |txid: Txid| wallet.clone().dismiss_dropped_broadcast(txid.to_string());
+
+    assert_eq!(
+        dismiss(Txid::from_byte_array([7; 32])).await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert!(matches!(
+        wallet
+            .clone()
+            .dismiss_dropped_broadcast("not a txid".into())
+            .await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    // A pending one still spends its coins: forgetting it would hide that.
+    assert!(matches!(
+        dismiss(sent).await,
+        Err(OnchainWalletError::InvalidInput { .. })
+    ));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:1");
+    assert_eq!(dismiss(sent).await, Ok(()));
+    assert_eq!(stored_rows(&wallet), "");
+    assert!(pending(&wallet).await.is_empty());
+    assert_eq!(
+        dismiss(sent).await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(sent.to_string())
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    // Gone after a restart too, and the coin pays again.
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert!(pending(&wallet).await.is_empty());
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(3), None)
+            .await
+            .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn a_lost_fee_bump_behind_its_original_is_looked_up_and_can_be_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let lost = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(12))
+            .await
+            .unwrap(),
+    );
+    let lost_tx = chain.last_broadcast();
+
+    // A sync right after the send keeps the bump, and puts the original in front again:
+    // the server lists it.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,unknown:rbf:1");
+    assert!(listed(&wallet).await.contains(&original.to_string()));
+    assert!(!listed(&wallet).await.contains(&lost.to_string()));
+
+    // No history says what became of a transaction the wallets do not count, so the
+    // server is asked for it by its id.
+    chain.lookup_says_known.store(true, Ordering::SeqCst);
+    let lookups = chain.lookups.lock().unwrap().len();
+    wallet.set_eviction_grace_for_test(0);
+    wallet.clone().sync().await.unwrap();
+    assert!(chain.lookups.lock().unwrap()[lookups..].contains(&lost));
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,unknown:rbf:1");
+    chain.lookup_says_known.store(false, Ordering::SeqCst);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1,dropped:rbf:1");
+    // Once dropped it is not asked about again.
+    let lookups = chain.lookups.lock().unwrap().len();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(chain.lookups.lock().unwrap().len(), lookups);
+
+    // The same bump made again is the same transaction: the entry is what a retry uses.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(12))
+            .await,
+        Err(OnchainWalletError::TransactionAlreadyBroadcast {
+            txid: lost.to_string()
+        })
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(chain.broadcast_count(), 2);
+    let again = wallet
+        .clone()
+        .rebroadcast_transaction(lost.to_string())
+        .await
+        .unwrap();
+    assert_eq!(resent(&again), lost);
+    assert_eq!(chain.last_broadcast(), lost_tx);
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:2");
+    assert!(listed(&wallet).await.contains(&lost.to_string()));
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:2");
+    assert!(!chain.has_tx(original));
+}
+
+// ── Panics, holds and what a write carries ──────────────────────────────
+
+#[tokio::test]
+async fn a_panic_before_the_handover_frees_the_coins() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    chain.ping_panic.store(true, Ordering::SeqCst);
+    let result = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await;
+    assert!(
+        matches!(result, Err(OnchainWalletError::Internal { .. })),
+        "{result:?}"
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+    assert_eq!(spendable(&wallet).await.len(), 1);
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(chain.broadcast_count(), 0);
+
+    // A prepared send stays prepared, like after any failure before the handover.
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    chain.ping_panic.store(true, Ordering::SeqCst);
+    let result = prepared.clone().broadcast().await;
+    assert!(
+        matches!(result, Err(OnchainWalletError::Internal { .. })),
+        "{result:?}"
+    );
+    assert_eq!(wallet.held_for_test(), (1, 1));
+    assert_eq!(chain.broadcast_count(), 0);
+    accepted(&prepared.clone().broadcast().await.unwrap());
+    assert_eq!(wallet.held_for_test(), (0, 0));
+
+    // And in a rebroadcast nothing changes.
+    chain.ping_panic.store(true, Ordering::SeqCst);
+    let sent = chain.last_broadcast().compute_txid();
+    let result = wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await;
+    assert!(
+        matches!(result, Err(OnchainWalletError::Internal { .. })),
+        "{result:?}"
+    );
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+}
+
+#[tokio::test]
+async fn an_expired_prepared_send_hides_no_coin_from_the_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000]).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_all_to_address(recipient(), rate(2), None)
+        .await
+        .unwrap();
+    assert!(spendable(&wallet).await.is_empty());
+
+    // Its time is over. The reads cannot drop it, and do not count its hold either.
+    wallet.set_prepared_ttl_for_test(0);
+    assert_eq!(spendable(&wallet).await.len(), 1);
+    let selection = wallet
+        .clone()
+        .select_utxos_with_algorithm(
+            10_000,
+            rate(2),
+            OnchainCoinSelectionAlgorithm::LargestFirst,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(selection.len(), 1);
+    assert_eq!(wallet.held_for_test(), (1, 1));
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::PreparedSendExpired)
+    );
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+fn last_attempt_at(wallet: &OnchainWallet) -> u64 {
+    wallet
+        .store_for_test()
+        .query_for_test("SELECT last_attempt_at FROM broadcasts")
+        .parse()
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_wait_before_a_drop_counts_from_the_end_of_the_attempt() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+
+    // The server takes its time, as one on a phone's bad network does.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose, FakeBroadcast::Lose]);
+    let (started, release) = pause_next_broadcast(&chain);
+    let send = tokio::spawn(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None),
+    );
+    wait_for(started).await;
+    let at_start = last_attempt_at(&wallet);
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    release.send(()).unwrap();
+    let sent = txid(&send.await.unwrap().unwrap());
+    let at_end = last_attempt_at(&wallet);
+    assert!(at_end >= at_start + 2, "{at_start} {at_end}");
+
+    let (started, release) = pause_next_broadcast(&chain);
+    let again = tokio::spawn(wallet.clone().rebroadcast_transaction(sent.to_string()));
+    wait_for(started).await;
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    release.send(()).unwrap();
+    again.await.unwrap().unwrap();
+    assert!(last_attempt_at(&wallet) >= at_end + 2);
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+}
+
+#[tokio::test]
+async fn a_send_stores_the_sync_time_an_earlier_failed_write_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    {
+        let store = wallet.store_for_test();
+        let synced_at = || store.query_for_test("SELECT last_sync_at FROM accounts");
+        store.execute_for_test("UPDATE accounts SET last_sync_at = 5");
+
+        // A sync finds a payment and cannot store it.
+        let address = wallet.clone().new_address().await.unwrap();
+        chain.receive_confirmed(&address, 30_000);
+        store.fail_writes(true);
+        assert!(wallet.clone().sync().await.is_err());
+        store.fail_writes(false);
+        assert_eq!(synced_at(), "5");
+        let changesets = store.query_for_test("SELECT count(*) FROM changesets");
+
+        // The send's write carries the change set, the sync time that belongs to it and the
+        // broadcast, in one transaction.
+        accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 110_000, rate(2), None)
+                .await
+                .unwrap(),
+        );
+        assert_ne!(synced_at(), "5");
+        assert_ne!(
+            store.query_for_test("SELECT count(*) FROM changesets"),
+            changesets
+        );
+    }
+    wallet.clone().stop().await.unwrap();
+    let reopened = open(dir.path(), &chain);
+    assert_eq!(stored_rows(&reopened), "accepted:send:1");
+    assert_eq!(listed(&reopened).await.len(), 3);
+}
+
+#[tokio::test]
+async fn what_a_send_does_to_the_pending_transactions_is_reported_with_its_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+    let short = |txid: Txid| txid.to_string()[..6].to_string();
+
+    // A send that cannot be stored reports nothing.
+    wallet.store_for_test().fail_writes(true);
+    assert!(wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .is_err());
+    wallet.store_for_test().fail_writes(false);
+    assert_eq!(wallet.send_effects_for_test(), Vec::<String>::new());
+
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::FeeTooLow)]);
+    let refused = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(8))
+            .await
+            .unwrap(),
+    );
+    let bump = accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(10))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        wallet.send_effects_for_test(),
+        vec![
+            format!("added {}", short(sent)),
+            format!("replaced {} by {}", short(sent), short(refused)),
+            format!("evicted {} restored {}", short(refused), short(sent)),
+            format!("replaced {} by {}", short(sent), short(bump)),
+        ]
+    );
+}
+
+// ── Checks that only one line guards ────────────────────────────────────
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_planned_before_a_rebroadcast_does_not_drop_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    chain.plan_broadcasts(&[FakeBroadcast::Lose, FakeBroadcast::Lose]);
+    let sent = txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+
+    // The sync takes its requests, and then waits for the server.
+    let (started_tx, started_rx) = sync_channel(1);
+    let (release_tx, release_rx) = sync_channel(1);
+    *chain.pause.lock().unwrap() = Some((started_tx, release_rx));
+    let sync = tokio::spawn(wallet.clone().sync());
+    wait_for(started_rx).await;
+    // Meanwhile the transaction is handed over again. That attempt is over when the
+    // sync's answer comes, and the answer is from before it.
+    wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    release_tx.send(()).unwrap();
+    sync.await.unwrap().unwrap();
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+
+    // The next sync knows of the attempt and may drop it.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send:2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_during_a_rebroadcast_does_not_drop_the_transaction() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let sent = txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+
+    let (started, release) = pause_next_broadcast(&chain);
+    let again = tokio::spawn(wallet.clone().rebroadcast_transaction(sent.to_string()));
+    wait_for(started).await;
+    // The server does not have it yet, the wait is over and the sync knows of the attempt:
+    // only that it is on its way keeps it.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    release.send(()).unwrap();
+    assert_eq!(resent(&again.await.unwrap().unwrap()), sent);
+    assert_eq!(stored_rows(&wallet), "accepted:send:2");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_accepted_fee_bump_is_in_front_whatever_a_sync_did_meanwhile() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+
+    let (started, release) = pause_next_broadcast(&chain);
+    let bump = tokio::spawn(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(10)),
+    );
+    wait_for(started).await;
+    // The server still lists the original, so the sync puts it in front again.
+    wallet.clone().sync().await.unwrap();
+    assert!(listed(&wallet).await.contains(&original.to_string()));
+
+    release.send(()).unwrap();
+    let bump = accepted(&bump.await.unwrap().unwrap());
+    // No sync since: the answer alone puts the replacement in front.
+    assert!(listed(&wallet).await.contains(&bump.to_string()));
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+}
+
+#[tokio::test]
+async fn a_prepared_send_whose_coin_another_pending_transaction_spends_is_not_broadcast() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 20_000]).await;
+    let coins = spendable(&wallet).await;
+    let big = coins.iter().find(|coin| coin.value_sats == 50_000).unwrap();
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 30_000, rate(2), Some(vec![outpoint(big)]))
+        .await
+        .unwrap();
+
+    // Another device with the same seed spends the coin. Its payment is not confirmed:
+    // sending this one would be an attempt to double spend it.
+    chain.spend(
+        OutPoint::new(big.txid.parse().unwrap(), big.vout),
+        &[(&recipient(), 49_000)],
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        prepared.clone().broadcast().await,
+        Err(OnchainWalletError::InputsAlreadySpent)
+    );
+    assert_eq!(chain.broadcast_count(), 0);
+    assert_eq!(stored_rows(&wallet), "");
+    assert_eq!(wallet.held_for_test(), (0, 0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_stop_writes_the_outcome_a_failed_write_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let store = wallet.store_for_test();
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let sent = txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    // The server has it after all, and the store cannot take the news.
+    let (started, release) = pause_next_broadcast(&chain);
+    let again = tokio::spawn(wallet.clone().rebroadcast_transaction(sent.to_string()));
+    wait_for(started).await;
+    store.fail_writes(true);
+    release.send(()).unwrap();
+    assert_eq!(resent(&again.await.unwrap().unwrap()), sent);
+    assert_eq!(stored_rows(&wallet), "unknown:send:2");
+    assert_eq!(
+        pending(&wallet).await[0].state,
+        OnchainBroadcastState::Accepted
+    );
+
+    store.fail_writes(false);
+    wallet.clone().stop().await.unwrap();
+    assert_eq!(
+        store.query_for_test("SELECT state || ':' || attempts FROM broadcasts"),
+        "accepted:2"
+    );
+}
+
+#[tokio::test]
+async fn a_broadcast_without_an_answer_gives_up_the_kept_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+    let connects = chain.connects.load(Ordering::SeqCst);
+
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects);
+
+    // The connection may be why no answer came, so the next call opens a new one.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let lost = wallet
+        .clone()
+        .send_to_address(recipient(), 40_000, rate(2), None)
+        .await
+        .unwrap();
+    assert!(matches!(lost, OnchainSendResult::Unknown { .. }));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(chain.connects.load(Ordering::SeqCst), connects + 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refusal_of_a_transaction_the_server_lists_frees_nothing() {
+    for reply in [
+        FakeBroadcast::Reject(Rejection::MissingInputs),
+        FakeBroadcast::Lose,
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000]).await;
+        wallet.set_eviction_grace_for_test(0);
+
+        chain.plan_broadcasts(&[reply]);
+        let (started, release) = pause_next_broadcast(&chain);
+        let send = tokio::spawn(
+            wallet
+                .clone()
+                .send_to_address(recipient(), 40_000, rate(2), None),
+        );
+        wait_for(started).await;
+        // A first copy got through, as when something between the wallet and the node
+        // sends twice, and a sync sees it before the answer to the second copy comes:
+        // "inputs spent", by the first.
+        let tx = chain.last_broadcast();
+        let sent = chain.add_tx(tx.clone());
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+        release.send(()).unwrap();
+        let result = send.await.unwrap().unwrap();
+        assert_eq!(
+            result,
+            OnchainSendResult::Accepted {
+                txid: sent.to_string(),
+                fee_sats: fee_of(&chain, &tx),
+            }
+        );
+        assert_eq!(stored_rows(&wallet), "accepted:send:1");
+        assert!(listed(&wallet).await.contains(&sent.to_string()));
+        assert_eq!(
+            balance(&wallet).await.total_sats,
+            60_000 - fee_of(&chain, &tx)
+        );
+    }
 }

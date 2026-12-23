@@ -105,10 +105,11 @@ pub use modules::onchain_wallet::{
     onchain_wallet_delete_store, OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType,
     OnchainAddressTypeBalance, OnchainBroadcastKind, OnchainBroadcastRejection,
     OnchainBroadcastState, OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate,
-    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainSendAllQuote,
-    OnchainSendResult, OnchainSyncKind, OnchainSyncResult, OnchainWallet, OnchainWalletAccount,
-    OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletError,
-    OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo, PreparedOnchainSend,
+    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainRebroadcastResult,
+    OnchainSendAllQuote, OnchainSendResult, OnchainSyncKind, OnchainSyncResult, OnchainWallet,
+    OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig,
+    OnchainWalletError, OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo,
+    PreparedOnchainSend,
 };
 pub use modules::paykit_route::{
     PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,

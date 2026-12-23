@@ -816,6 +816,13 @@ fn sent_txid(result: &OnchainSendResult) -> String {
     }
 }
 
+fn resent_txid(result: &OnchainRebroadcastResult) -> String {
+    match result {
+        OnchainRebroadcastResult::Accepted { txid } => txid.clone(),
+        other => panic!("not accepted: {other:?}"),
+    }
+}
+
 async fn pending_rows(wallet: &Arc<OnchainWallet>) -> Vec<OnchainPendingBroadcast> {
     wallet.clone().list_pending_broadcasts().await.unwrap()
 }
@@ -1337,8 +1344,8 @@ async fn regtest_a_rejected_broadcast_frees_its_coins() {
     second.stop().await.unwrap();
 }
 
-/// What the relay below does with broadcast requests. The Electrum client sends a request
-/// again on a new connection when one breaks, so the setting holds until it is changed.
+/// What the relay below does with broadcast requests. The setting holds until it is
+/// changed, so a client that sent a request again would meet it again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Cut {
     Never,
@@ -1346,12 +1353,19 @@ enum Cut {
     BeforeTheServer,
     /// Passes the request on, waits for the server's answer and closes without giving it.
     AfterTheServer,
+    /// Passes the first request on and loses its answer, and answers any later one itself
+    /// the way a second backend that never saw the inputs would.
+    AfterTheServerThenAnotherBackend,
+    /// Answers as that second backend.
+    AnotherBackend,
 }
 
 /// A relay between the wallet and electrs that can lose a broadcast or its answer.
 struct Relay {
     url: String,
     cut: Arc<std::sync::Mutex<Cut>>,
+    /// The broadcast requests the relay read.
+    broadcasts: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 async fn start_relay() -> Relay {
@@ -1363,6 +1377,8 @@ async fn start_relay() -> Relay {
     let url = format!("tcp://{}", listener.local_addr().unwrap());
     let cut = Arc::new(std::sync::Mutex::new(Cut::Never));
     let shared = Arc::clone(&cut);
+    let broadcasts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = Arc::clone(&broadcasts);
     tokio::spawn(async move {
         loop {
             let Ok((client, _)) = listener.accept().await else {
@@ -1370,6 +1386,7 @@ async fn start_relay() -> Relay {
             };
             let upstream = upstream.clone();
             let cut = Arc::clone(&shared);
+            let seen = Arc::clone(&seen);
             tokio::spawn(async move {
                 let Ok(server) = TcpStream::connect(&upstream).await else {
                     return;
@@ -1383,17 +1400,39 @@ async fn start_relay() -> Relay {
                         line = from_client.next_line() => {
                             let Ok(Some(line)) = line else { return };
                             let mode = if line.contains("blockchain.transaction.broadcast") {
-                                *cut.lock().unwrap()
+                                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                let mut cut = cut.lock().unwrap();
+                                let mode = *cut;
+                                if mode == Cut::AfterTheServerThenAnotherBackend {
+                                    *cut = Cut::AnotherBackend;
+                                }
+                                mode
                             } else {
                                 Cut::Never
                             };
                             if mode == Cut::BeforeTheServer {
                                 return;
                             }
+                            if mode == Cut::AnotherBackend {
+                                let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
+                                let reply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": id,
+                                    "error": {
+                                        "code": 1,
+                                        "message": "sendrawtransaction RPC error: \
+                                                    {\"code\":-25,\"message\":\"bad-txns-inputs-missingorspent\"}",
+                                    },
+                                });
+                                if client_write.write_all(format!("{reply}\n").as_bytes()).await.is_err() {
+                                    return;
+                                }
+                                continue;
+                            }
                             if server_write.write_all(format!("{line}\n").as_bytes()).await.is_err() {
                                 return;
                             }
-                            if mode == Cut::AfterTheServer {
+                            if mode != Cut::Never {
                                 let _ = from_server.next_line().await;
                                 return;
                             }
@@ -1409,7 +1448,11 @@ async fn start_relay() -> Relay {
             });
         }
     });
-    Relay { url, cut }
+    Relay {
+        url,
+        cut,
+        broadcasts,
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1475,9 +1518,12 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     assert_eq!(pending_rows(&wallet).await.len(), 1);
     assert_eq!(wallet.clone().balance().await.unwrap(), counted);
     // Past the wait it is dropped, on the server's word that it has no such transaction.
+    // Its entry stays for a retry.
     wallet.set_eviction_grace_for_test(0);
     wallet.clone().sync().await.unwrap();
-    assert!(pending_rows(&wallet).await.is_empty());
+    let rows = pending_rows(&wallet).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, OnchainBroadcastState::Dropped);
     assert_eq!(wallet.clone().balance().await.unwrap(), settled);
     assert!(wallet
         .clone()
@@ -1487,10 +1533,20 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .iter()
         .all(|tx| tx.txid != *lost));
     assert_eq!(received_at(&recipient).await, 0);
-    // It stays dropped over a restart.
+    // It stays dropped over a restart, until the app dismisses it.
     wallet.clone().stop().await.unwrap();
     let wallet = open(&mnemonic, config(Vec::new()), relay.url.clone(), dir.path()).await;
     assert_eq!(wallet.clone().balance().await.unwrap(), settled);
+    assert_eq!(
+        pending_rows(&wallet).await[0].state,
+        OnchainBroadcastState::Dropped
+    );
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(lost.clone())
+        .await
+        .unwrap();
+    assert!(pending_rows(&wallet).await.is_empty());
 
     // Lost again, and sent again by hand: the same transaction, now accepted.
     *relay.cut.lock().unwrap() = Cut::BeforeTheServer;
@@ -1509,7 +1565,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .rebroadcast_transaction(retried.clone())
         .await
         .unwrap();
-    assert_eq!(sent_txid(&again), *retried);
+    assert_eq!(resent_txid(&again), *retried);
     assert!(mempool_entry(retried).await.is_some());
     assert_eq!(received_at(&recipient).await, 30_000);
     // Sent a third time, the server's "already have it" is a success too.
@@ -1518,12 +1574,86 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .rebroadcast_transaction(retried.clone())
         .await
         .unwrap();
-    assert_eq!(sent_txid(&known), *retried);
+    assert_eq!(resent_txid(&known), *retried);
     mine(1).await;
     sync_until_rows(&wallet, "the resent payment to confirm", |rows| {
         rows.is_empty()
     })
     .await;
     assert_eq!(funded.confirmed_sats, 200_000);
+    wallet.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_lost_answer_is_one_attempt_and_a_later_refusal_frees_nothing() {
+    use std::sync::atomic::Ordering;
+
+    let relay = start_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mnemonic = new_mnemonic();
+    let wallet = open(&mnemonic, config(Vec::new()), relay.url.clone(), dir.path()).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000), (NativeSegwit, 200_000)]).await;
+    let recipient = node_address().await;
+
+    // The node takes the payment and the answer is lost. A client that sent the request
+    // again would reach a backend that refuses it for spent inputs.
+    *relay.cut.lock().unwrap() = Cut::AfterTheServerThenAnotherBackend;
+    let result = wallet
+        .clone()
+        .send_to_address(recipient.clone(), 50_000, rate(5), None)
+        .await
+        .unwrap();
+    let OnchainSendResult::Unknown { txid, fee_sats } = &result else {
+        panic!("not unknown: {result:?}");
+    };
+    assert_eq!(relay.broadcasts.load(Ordering::SeqCst), 1);
+    assert!(mempool_entry(txid).await.is_some());
+    assert_eq!(received_at(&recipient).await, 50_000);
+    let counted = wallet.clone().balance().await.unwrap();
+    assert_eq!(counted.total_sats, 400_000 - 50_000 - fee_sats);
+    let spent = inputs_of(txid).await;
+    let free = |coins: Vec<OnchainWalletUtxo>| {
+        coins
+            .iter()
+            .any(|coin| spent.contains(&(coin.txid.clone(), coin.vout)))
+    };
+    assert!(!free(
+        wallet.clone().list_spendable_outputs().await.unwrap()
+    ));
+
+    // The app sends it again and gets the other backend's refusal. The payment's coins
+    // stay spent, so nothing the user does next can pay the recipient twice from them.
+    let refused = wallet
+        .clone()
+        .rebroadcast_transaction(txid.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        refused,
+        OnchainRebroadcastResult::Refused {
+            txid: txid.clone(),
+            reason: OnchainBroadcastRejection::MissingInputs,
+        }
+    );
+    assert_eq!(relay.broadcasts.load(Ordering::SeqCst), 2);
+    *relay.cut.lock().unwrap() = Cut::Never;
+    assert_eq!(wallet.clone().balance().await.unwrap(), counted);
+    assert!(!free(
+        wallet.clone().list_spendable_outputs().await.unwrap()
+    ));
+    let rows = pending_rows(&wallet).await;
+    assert_eq!(
+        (rows.len(), rows[0].state, rows[0].attempts),
+        (1, OnchainBroadcastState::Unknown, 2)
+    );
+
+    sync_until_rows(&wallet, "the server to list the send", |rows| {
+        rows.len() == 1 && rows[0].state == OnchainBroadcastState::Accepted
+    })
+    .await;
+    mine(1).await;
+    sync_until_rows(&wallet, "the send to confirm", |rows| rows.is_empty()).await;
+    assert_eq!(received_at(&recipient).await, 50_000);
     wallet.stop().await.unwrap();
 }

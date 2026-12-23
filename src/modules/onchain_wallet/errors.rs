@@ -95,6 +95,11 @@ pub enum OnchainWalletError {
     /// The transaction does not signal replace-by-fee.
     #[error("The transaction cannot be replaced")]
     TransactionNotReplaceable,
+    /// This very transaction was handed to a server before and is still listed by
+    /// `list_pending_broadcasts`. Send it again with `rebroadcast_transaction`, or replace
+    /// it with `bump_fee_by_rbf`.
+    #[error("The transaction was broadcast before")]
+    TransactionAlreadyBroadcast { txid: String },
     /// A pending transaction of this wallet spends an output of the one to replace and
     /// would be cancelled with it. `descendant_txid` is the last transaction of that chain:
     /// raise its fee instead, by replacing it or with a child, and miners take the chain.
