@@ -1127,8 +1127,12 @@ impl TrezorManager {
                     .ok_or(TrezorError::DeviceNotFound)?
             };
 
-            // Create transport and connect - this will be reused for all operations
+            // Register the attempt before anything else can await, so a
+            // `disconnect` from now on cancels it.
             let attempt = PendingConnect::new(&device.path);
+            self.native_sessions.begin(&attempt).await;
+
+            // Create transport and connect - this will be reused for all operations
             let adapter = Arc::new(CallbackAdapter::new(callback.clone(), attempt.clone()));
             // Bind the selected wallet's passphrase to the THP session that
             // acquire() creates. On THP devices the passphrase is set at session
@@ -1139,9 +1143,17 @@ impl TrezorManager {
             let mut transport = CallbackTransport::new(adapter)
                 .with_app_identity("Bitkit", "Bitkit")
                 .with_session_passphrase(session_passphrase.to_string(), session_on_device);
-            transport.init().await.map_err(TrezorError::from)?;
-
-            self.native_sessions.begin(&attempt).await;
+            if let Err(error) = transport.init().await {
+                return Err(self
+                    .native_sessions
+                    .abandon(
+                        attempt,
+                        TrezorError::from(error),
+                        &self.connected_path,
+                        callback.as_ref(),
+                    )
+                    .await);
+            }
 
             // Acquire a session (this triggers THP handshake for BLE)
             let session = match transport.acquire(&device.path, None).await {
