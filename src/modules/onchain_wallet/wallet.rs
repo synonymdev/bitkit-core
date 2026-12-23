@@ -45,10 +45,11 @@ const MAX_FULL_SCAN_SCRIPTS: u32 = 100_000;
 /// How far past the last revealed index one `reveal_receive_addresses_to*` call may go. Each
 /// revealed address is derived here, on every later open, and asked about in every sync.
 pub(super) const MAX_REVEAL_AHEAD: u32 = 10_000;
-/// The outputs of all transactions an account knows may add up to this much. BDK and
-/// rust-bitcoin add amounts with arithmetic that panics on overflow; below this bound no sum
-/// of them can overflow 64 bits. It is 1,000 times all bitcoin, so no real history is near it.
-const MAX_ACCOUNT_OUTPUT_SATS: u128 = 1_000 * 21_000_000 * 100_000_000;
+/// The outputs of all transactions the loaded accounts know may add up to this much. BDK and
+/// rust-bitcoin add amounts with arithmetic that panics on overflow, within an account and,
+/// for the balance, across accounts; below this bound no sum of them can overflow 64 bits.
+/// It is 1,000 times all bitcoin, so no real history is near it.
+const MAX_WALLET_OUTPUT_SATS: u128 = 1_000 * 21_000_000 * 100_000_000;
 
 /// Runs `task` on the blocking pool of the crate's own Tokio runtime. A panic in it, or a
 /// runtime that cannot start, is an `Internal` error.
@@ -386,27 +387,51 @@ fn incremental_request(wallet: &AccountWallet) -> SyncRequest<(KeychainKind, u32
         .build()
 }
 
-/// Refuses an update that would take the account's outputs past [`MAX_ACCOUNT_OUTPUT_SATS`].
-/// Each output of an update is possible on its own (see [`validate_update`]); a server can
-/// still send thousands of them, and their sum would overflow in a later balance or fee.
-fn check_output_total(wallet: &AccountWallet, update: &Update) -> Result<(), OnchainWalletError> {
+/// What the outputs of every transaction an account knows add up to.
+fn output_total(wallet: &AccountWallet) -> u128 {
     let graph = wallet.tx_graph();
     let sats = |output: &bitcoin::TxOut| u128::from(output.value.to_sat());
-    let mut total: u128 = 0;
-    for tx in graph.full_txs() {
-        total += tx.output.iter().map(sats).sum::<u128>();
-    }
-    total += graph
+    let in_txs: u128 = graph
+        .full_txs()
+        .map(|tx| tx.output.iter().map(sats).sum::<u128>())
+        .sum();
+    let floating: u128 = graph
         .floating_txouts()
         .map(|(_, output)| sats(output))
-        .sum::<u128>();
+        .sum();
+    in_txs + floating
+}
+
+/// The error for stored accounts that are over [`MAX_WALLET_OUTPUT_SATS`] together. Each was
+/// under it when it was synced, with the others not loaded. Only a server that made
+/// transactions up gets a store there, so the answer is the one for a corrupt store: delete
+/// it and scan again.
+fn output_total_exceeded() -> OnchainWalletError {
+    OnchainWalletError::corrupt("the stored transactions are worth more than all bitcoin")
+}
+
+/// Refuses an update that would take the loaded accounts' outputs past
+/// [`MAX_WALLET_OUTPUT_SATS`]. Each output of an update is possible on its own (see
+/// [`validate_update`]); a server can still send thousands of them, and their sum would
+/// overflow in a later balance or fee.
+fn check_output_total(
+    aggregate: &Aggregate,
+    account: OnchainWalletAccount,
+    update: &Update,
+) -> Result<(), OnchainWalletError> {
+    let wallet = aggregate
+        .wallet(&account)
+        .ok_or(OnchainWalletError::AccountNotRegistered)?;
+    let graph = wallet.tx_graph();
+    let sats = |output: &bitcoin::TxOut| u128::from(output.value.to_sat());
+    let mut total: u128 = aggregate.wallets().values().map(output_total).sum();
     for tx in &update.tx_update.txs {
         if graph.get_tx(tx.compute_txid()).is_none() {
             total += tx.output.iter().map(sats).sum::<u128>();
         }
     }
     total += update.tx_update.txouts.values().map(sats).sum::<u128>();
-    if total > MAX_ACCOUNT_OUTPUT_SATS {
+    if total > MAX_WALLET_OUTPUT_SATS {
         return Err(OnchainWalletError::SyncFailed {
             reason: "the server sent transactions worth more than all bitcoin".into(),
         });
@@ -513,6 +538,15 @@ impl OnchainWallet {
             let (wallet, persister, row, created) = open_account(&store, &seed, network, account)?;
             rows.push((account, row, created));
             additional.push((account, wallet, persister));
+        }
+
+        let stored = output_total(&primary_wallet)
+            + additional
+                .iter()
+                .map(|(_, wallet, _)| output_total(wallet))
+                .sum::<u128>();
+        if stored > MAX_WALLET_OUTPUT_SATS {
+            return Err(output_total_exceeded());
         }
 
         let aggregate = AggregateWallet::new(
@@ -751,6 +785,10 @@ impl OnchainWallet {
         }
         let (wallet, persister, row, created) =
             open_account(&state.store, &self.seed, self.network, account)?;
+        let loaded: u128 = state.aggregate.wallets().values().map(output_total).sum();
+        if loaded + output_total(&wallet) > MAX_WALLET_OUTPUT_SATS {
+            return Err(output_total_exceeded());
+        }
         state
             .aggregate
             .add_wallet(account, wallet, persister)
@@ -1173,12 +1211,12 @@ impl OnchainWallet {
         kind: OnchainSyncKind,
     ) -> Result<(), OnchainWalletError> {
         let at = now_secs();
+        check_output_total(&state.aggregate, account, &update)?;
         let wallet = state
             .aggregate
             .wallets_mut()
             .get_mut(&account)
             .ok_or(OnchainWalletError::AccountNotRegistered)?;
-        check_output_total(wallet, &update)?;
         // The events are dropped until the wallet stores them; they will be queued on the
         // persister here, so they commit with the change set that caused them.
         wallet

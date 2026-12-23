@@ -1881,3 +1881,78 @@ async fn a_spend_between_accounts_is_no_receive_while_the_spender_is_behind() {
         .unwrap();
     assert_eq!((entry.amount_sats, entry.fee_sats), (-40_000, Some(10_000)));
 }
+
+#[tokio::test]
+async fn the_output_bound_holds_across_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let max = bitcoin::Amount::MAX_MONEY.to_sat();
+    let segwit = first_address_of(&chain, NativeSegwit).await;
+    let taproot = first_address_of(&chain, Taproot).await;
+    for _ in 0..600 {
+        chain.receive(&segwit, max);
+        chain.receive(&taproot, max);
+    }
+    let both = || {
+        let mut config = config(NativeSegwit);
+        config.address_types_to_monitor = vec![Taproot];
+        config
+    };
+
+    // Each account is under the bound of 1,000 times all bitcoin, the two together are
+    // not. NativeSegwit syncs first and is applied; Taproot is refused.
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, both()).unwrap();
+    assert!(matches!(
+        wallet.clone().sync().await,
+        Err(OnchainWalletError::SyncFailed { .. })
+    ));
+    assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+    assert_eq!(
+        wallet
+            .clone()
+            .get_balance_for_address_type(Taproot)
+            .await
+            .unwrap()
+            .total_sats,
+        0
+    );
+    wallet.stop().await.unwrap();
+
+    // A store where each account was filled while the other was not loaded.
+    let dir = tempfile::tempdir().unwrap();
+    for address_type in [NativeSegwit, Taproot] {
+        let wallet = open_with(
+            dir.path(),
+            &chain,
+            MNEMONIC,
+            Network::Regtest,
+            config(address_type),
+        )
+        .unwrap();
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+        wallet.stop().await.unwrap();
+    }
+    // Opening both at once is refused, with the error whose answer is to delete the store.
+    assert!(matches!(
+        open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, both()).err(),
+        Some(OnchainWalletError::StoreCorrupt { .. })
+    ));
+    // So is adding the second to an open wallet, which keeps working without it.
+    let wallet = open(dir.path(), &chain);
+    for result in [
+        wallet.clone().add_address_type_to_monitor(Taproot).await,
+        wallet.clone().set_primary_address_type(Taproot).await,
+    ] {
+        assert!(
+            matches!(result, Err(OnchainWalletError::StoreCorrupt { .. })),
+            "{result:?}"
+        );
+    }
+    assert_eq!(
+        wallet.clone().list_monitored_address_types().await.unwrap(),
+        vec![NativeSegwit]
+    );
+    assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+    wallet.clone().sync().await.unwrap();
+}
