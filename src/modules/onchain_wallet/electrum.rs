@@ -14,8 +14,10 @@ use super::errors::OnchainWalletError;
 
 /// Connect, read and write timeout of the Electrum socket. ldk-node's default.
 pub(super) const ELECTRUM_TIMEOUT: Duration = Duration::from_secs(10);
-/// A failed call reconnects and runs once more, so a socket that died while the app was in the
-/// background does not fail the first sync after it.
+/// A call that fails for another reason than a server error is tried once more: electrum-client
+/// waits 2 s, opens a new connection and repeats it. So a socket that died while the app was
+/// in the background does not fail the first sync after it, and a call to a dead server
+/// fails after about two timeouts.
 const ELECTRUM_RETRIES: u8 = 1;
 /// Script hashes per Electrum batch request. ldk-node's `BDK_ELECTRUM_CLIENT_BATCH_SIZE`.
 pub(super) const BATCH_SIZE: usize = 5;
@@ -131,7 +133,8 @@ fn is_timeout(error: &electrum_client::Error) -> bool {
     match error {
         electrum_client::Error::IOError(error) => timed_out(error.kind()),
         electrum_client::Error::SharedIOError(error) => timed_out(error.kind()),
-        // The last attempt decides: earlier ones were retried.
+        // electrum-client lists the attempts before the last one and drops the last error,
+        // so the newest one it kept decides.
         electrum_client::Error::AllAttemptsErrored(errors) => errors.last().is_some_and(is_timeout),
         _ => false,
     }
@@ -156,25 +159,57 @@ fn is_connection_error(error: &electrum_client::Error) -> bool {
     }
 }
 
+/// What an error says, for the app. A server's own message is left out: it is free text
+/// that can name a transaction or an address, and it is logged at debug level instead.
+fn describe(error: &electrum_client::Error) -> String {
+    match error {
+        electrum_client::Error::IOError(error) => format!("I/O error: {}", error.kind()),
+        electrum_client::Error::SharedIOError(error) => format!("I/O error: {}", error.kind()),
+        electrum_client::Error::JSON(_) => "the server sent invalid JSON".into(),
+        electrum_client::Error::Hex(_) | electrum_client::Error::Bitcoin(_) => {
+            "the server sent data that does not decode".into()
+        }
+        electrum_client::Error::Protocol(_) => "the server returned an error".into(),
+        electrum_client::Error::InvalidResponse(_) => {
+            "the server sent an unexpected response".into()
+        }
+        electrum_client::Error::Message(_) => "the server's data failed a check".into(),
+        electrum_client::Error::AlreadySubscribed(_) | electrum_client::Error::NotSubscribed(_) => {
+            "subscription error".into()
+        }
+        electrum_client::Error::InvalidDNSNameError(_) | electrum_client::Error::MissingDomain => {
+            "the server name is not valid for TLS".into()
+        }
+        electrum_client::Error::AllAttemptsErrored(errors) => match errors.last() {
+            Some(error) => describe(error),
+            None => "the connection failed".into(),
+        },
+        // TLS setup and handshake errors, and the client's own channel errors.
+        _ => "the connection failed".into(),
+    }
+}
+
 fn map_connect_error(error: &electrum_client::Error) -> OnchainWalletError {
+    log::debug!("onchain wallet: electrum connect error: {error}");
     if is_timeout(error) {
         return OnchainWalletError::Timeout;
     }
     OnchainWalletError::Connection {
-        reason: error.to_string(),
+        reason: describe(error),
     }
 }
 
 pub(super) fn map_electrum_error(error: &electrum_client::Error) -> OnchainWalletError {
+    log::debug!("onchain wallet: electrum error: {error}");
     if is_timeout(error) {
         OnchainWalletError::Timeout
     } else if is_connection_error(error) {
         OnchainWalletError::Connection {
-            reason: error.to_string(),
+            reason: describe(error),
         }
     } else {
         OnchainWalletError::SyncFailed {
-            reason: error.to_string(),
+            reason: describe(error),
         }
     }
 }
@@ -202,7 +237,7 @@ mod tests {
             assert_eq!(map_electrum_error(&io(kind)), OnchainWalletError::Timeout);
             assert_eq!(map_connect_error(&io(kind)), OnchainWalletError::Timeout);
         }
-        // After retries the last attempt decides.
+        // After a retry the newest error electrum-client kept decides.
         let retried = electrum_client::Error::AllAttemptsErrored(vec![
             io(ErrorKind::ConnectionReset),
             io(ErrorKind::TimedOut),

@@ -3,6 +3,8 @@ use thiserror::Error;
 /// Errors of [`OnchainWallet`](super::OnchainWallet).
 ///
 /// No variant carries a mnemonic, passphrase, seed, private key, address, txid or balance.
+/// `reason` texts are written here or come from the operating system and SQLite; a server's
+/// own message never goes into one.
 #[derive(uniffi::Error, Debug, Error, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum OnchainWalletError {
