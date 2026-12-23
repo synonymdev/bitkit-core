@@ -1820,3 +1820,252 @@ async fn regtest_the_child_of_a_cancelled_incoming_payment_leaves_the_balance() 
     assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 0);
     wallet.stop().await.unwrap();
 }
+
+/// What the node's mempool entry says `txid` pays per 1000 weight units, rounded down.
+async fn mempool_rate(txid: &str) -> u64 {
+    let entry = mempool_entry(txid).await.expect("not in the mempool");
+    sats(&entry["fees"]["base"]) * 1000 / entry["weight"].as_u64().unwrap()
+}
+
+async fn outputs_of(txid: &str) -> usize {
+    let tx = rpc("getrawtransaction", json!([txid, true])).await;
+    tx["vout"].as_array().unwrap().len()
+}
+
+/// Every shape a fee bump and a child take, each one accepted by bitcoind's mempool in
+/// place of what it replaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_every_shape_of_fee_bump_is_accepted_by_the_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(vec![Taproot]),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(
+        &wallet,
+        &[
+            (NativeSegwit, 200_000),
+            (NativeSegwit, 60_000),
+            (NativeSegwit, 50_000),
+            (Taproot, 40_000),
+            // One confirmed coin for each of the two bumps that have to add one.
+            (NativeSegwit, 150_000),
+            (NativeSegwit, 120_000),
+        ],
+    )
+    .await;
+    let coins = wallet.clone().list_spendable_outputs().await.unwrap();
+    let coin = |sats: u64| -> Vec<OnchainOutPoint> {
+        coins
+            .iter()
+            .filter(|coin| coin.value_sats == sats)
+            .map(|coin| OnchainOutPoint {
+                txid: coin.txid.clone(),
+                vout: coin.vout,
+            })
+            .collect()
+    };
+    let payee = node_address().await;
+
+    // The fee comes out of the change.
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(payee.clone(), 80_000, rate(2), Some(coin(200_000)))
+            .await
+            .unwrap(),
+    );
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(10))
+            .await
+            .unwrap(),
+    );
+    assert!(mempool_entry(&original).await.is_none());
+    assert!(mempool_rate(&bump).await >= rate(10).sat_per_kwu);
+    assert_eq!(
+        (inputs_of(&bump).await.len(), outputs_of(&bump).await),
+        (1, 2)
+    );
+
+    // The higher fee takes the change below the dust limit: the bump has no change.
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(payee.clone(), 59_000, rate(2), Some(coin(60_000)))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(outputs_of(&original).await, 2);
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(6))
+            .await
+            .unwrap(),
+    );
+    assert!(mempool_entry(&original).await.is_none());
+    assert!(mempool_rate(&bump).await >= rate(6).sat_per_kwu);
+    assert_eq!(
+        (inputs_of(&bump).await.len(), outputs_of(&bump).await),
+        (1, 1)
+    );
+
+    // No change to take the fee from: the bump adds a confirmed coin and makes change.
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(payee.clone(), 49_700, rate(2), Some(coin(50_000)))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(outputs_of(&original).await, 1);
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(10))
+            .await
+            .unwrap(),
+    );
+    assert!(mempool_entry(&original).await.is_none());
+    assert!(mempool_rate(&bump).await >= rate(10).sat_per_kwu);
+    assert_eq!(
+        (inputs_of(&bump).await.len(), outputs_of(&bump).await),
+        (2, 2)
+    );
+
+    // A send of everything from one coin, of another address type: the bump adds a coin
+    // and pays the recipient what the original did.
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_all_to_address(payee.clone(), rate(2), Some(coin(40_000)))
+            .await
+            .unwrap(),
+    );
+    let paid = sats(&rpc("getrawtransaction", json!([original, true])).await["vout"][0]["value"]);
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(10))
+            .await
+            .unwrap(),
+    );
+    assert!(mempool_entry(&original).await.is_none());
+    assert!(mempool_rate(&bump).await >= rate(10).sat_per_kwu);
+    let bump_tx = rpc("getrawtransaction", json!([bump, true])).await;
+    assert!(bump_tx["vout"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|output| sats(&output["value"]) == paid));
+
+    // A child of an incoming payment, to a change address and then replaced, and a child
+    // to an address of someone else.
+    for destination in [None, Some(node_address().await)] {
+        let address = wallet.clone().new_address().await.unwrap();
+        let parent = rpc(
+            "sendtoaddress",
+            json!({ "address": address, "amount": "0.00300000", "fee_rate": 1 }),
+        )
+        .await
+        .as_str()
+        .unwrap()
+        .to_string();
+        sync_until_listed(&wallet, "the incoming payment", |_, listed| {
+            listed.iter().any(|tx| tx.txid == parent)
+        })
+        .await;
+        let child = sent_txid(
+            &wallet
+                .clone()
+                .accelerate_by_cpfp(parent.clone(), Some(rate(8)), destination.clone())
+                .await
+                .unwrap(),
+        );
+        assert!(mempool_rate(&child).await >= rate(8).sat_per_kwu);
+        assert_eq!(inputs_of(&child).await[0].0, parent);
+        if destination.is_none() {
+            let bump = sent_txid(
+                &wallet
+                    .clone()
+                    .bump_fee_by_rbf(child.clone(), rate(20))
+                    .await
+                    .unwrap(),
+            );
+            assert!(mempool_entry(&child).await.is_none());
+            assert!(mempool_rate(&bump).await >= rate(20).sat_per_kwu);
+            assert_eq!(inputs_of(&bump).await[0].0, parent);
+        }
+    }
+
+    mine(1).await;
+    sync_until_rows(&wallet, "everything to confirm", |rows| rows.is_empty()).await;
+    wallet.stop().await.unwrap();
+}
+
+/// A parent at 1 sat/vB below a grandparent at 50. The node's miner takes the grandparent
+/// for its own fee, so the child has to bring the parent and itself to the target.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_child_lifts_its_parent_below_a_well_paid_grandparent() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 500_000)]).await;
+    let payee = node_address().await;
+    let grandparent = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(payee.clone(), 20_000, rate(50), None)
+            .await
+            .unwrap(),
+    );
+    let parent = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(payee.clone(), 10_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(inputs_of(&parent).await[0].0, grandparent);
+    let child_rate = wallet
+        .clone()
+        .calculate_cpfp_fee_rate_for_target(parent.clone(), rate(20), None)
+        .await
+        .unwrap();
+    let child = sent_txid(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.clone(), Some(child_rate), None)
+            .await
+            .unwrap(),
+    );
+    // The node's own sums over the child and all it descends from, less the grandparent.
+    let top = mempool_entry(&grandparent).await.unwrap();
+    let entry = mempool_entry(&child).await.unwrap();
+    assert_eq!(entry["ancestorcount"].as_u64(), Some(3));
+    let fee = sats(&entry["fees"]["ancestor"]) - sats(&top["fees"]["base"]);
+    let weight = entry["weight"].as_u64().unwrap()
+        + mempool_entry(&parent).await.unwrap()["weight"]
+            .as_u64()
+            .unwrap();
+    let target = rate(20).sat_per_kwu;
+    assert!(
+        fee * 1000 >= target * weight && fee * 1000 <= (target + 100) * weight,
+        "{fee} sats for {weight} weight units"
+    );
+    mine(1).await;
+    sync_until_rows(&wallet, "the three to confirm", |rows| rows.is_empty()).await;
+    wallet.stop().await.unwrap();
+}
