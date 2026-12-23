@@ -320,7 +320,7 @@ impl ChainSource for FakeChain {
                 if self.add_txs_paying(&script, &mut response.tx_update) || every {
                     last_active.insert(keychain, index);
                     unused = 0;
-                } else if last_revealed.map_or(true, |last| index > last) {
+                } else if last_revealed.is_none_or(|last| index > last) {
                     unused += 1;
                     if unused >= stop_gap {
                         break;
