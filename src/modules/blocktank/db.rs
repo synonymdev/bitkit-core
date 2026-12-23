@@ -523,13 +523,16 @@ impl BlocktankDB {
 
                 Ok(IBtOrder {
                     id: row.get(0)?,
-                    state: row.get::<_, String>(1)?.parse().unwrap(),
+                    state: row
+                        .get::<_, String>(1)?
+                        .parse()
+                        .map_err(|e| invalid_state(1, e))?,
                     state2: {
                         let state2_str: String = row.get(2)?;
                         if state2_str.is_empty() {
                             None
                         } else {
-                            Some(state2_str.parse().unwrap())
+                            Some(state2_str.parse().map_err(|e| invalid_state(2, e))?)
                         }
                     },
                     fee_sat: row.get(3)?,
@@ -829,6 +832,15 @@ impl BlocktankDB {
 
         Ok(())
     }
+}
+
+/// A saved order state this version does not know, as the row error `get_orders` reports.
+fn invalid_state(column: usize, error: rust_blocktank_client::BlocktankError) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        column,
+        rusqlite::types::Type::Text,
+        error.to_string().into(),
+    )
 }
 
 struct OrderInsertParams {

@@ -443,6 +443,51 @@ mod tests {
         println!("Bulk insert of 50 orders took: {:?}", bulk_duration);
     }
 
+    /// A saved order whose state this version does not know used to panic in `get_orders`
+    /// (`parse().unwrap()`), for every later read of the orders.
+    #[tokio::test]
+    async fn test_get_orders_reports_an_unknown_saved_state() {
+        let db = BlocktankDB::new(":memory:", Some(STAGING_SERVER))
+            .await
+            .unwrap();
+        db.upsert_order(&create_test_order("known")).await.unwrap();
+        assert_eq!(db.get_orders(None, None).await.unwrap().len(), 1);
+
+        for column in ["state", "state2"] {
+            // Start from a valid order each time, so only `column` holds an unknown value.
+            db.upsert_order(&create_test_order("known")).await.unwrap();
+            let unknown = format!("FromALaterVersion_{column}");
+            {
+                let conn = db.conn.lock().await;
+                // `state` references `order_states`, which a restored or damaged file may not honour.
+                conn.execute_batch("PRAGMA foreign_keys = OFF").unwrap();
+                conn.execute(&format!("UPDATE orders SET {column} = ?1"), [&unknown])
+                    .unwrap();
+            }
+            match db.get_orders(None, None).await {
+                Err(BlocktankError::DatabaseError { error_details }) => {
+                    assert!(error_details.contains(&unknown), "{error_details}")
+                }
+                Err(other) => panic!("expected a database error for {column}, got {other:?}"),
+                Ok(orders) => panic!(
+                    "expected an error for {column}, got {} orders",
+                    orders.len()
+                ),
+            }
+        }
+
+        // An empty `state2` is a saved order without a second state, not an unknown one.
+        db.upsert_order(&create_test_order("known")).await.unwrap();
+        db.conn
+            .lock()
+            .await
+            .execute("UPDATE orders SET state2 = ''", [])
+            .unwrap();
+        let orders = db.get_orders(None, None).await.unwrap();
+        assert_eq!(orders.len(), 1);
+        assert_eq!(orders[0].state2, None);
+    }
+
     #[tokio::test]
     async fn test_get_orders() {
         let db = BlocktankDB::new(":memory:", Some(STAGING_SERVER))
