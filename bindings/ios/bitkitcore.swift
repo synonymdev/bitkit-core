@@ -11652,8 +11652,8 @@ public struct PubkySwapRoutePayment {
     public var htlcAddress: String
     public var timeoutBlockHeight: UInt32
     /**
-     * Whether the provider can wake this device once the swap can be claimed. Only then create a
-     * `swap.claimable` grant and hand it over with `pubky_swaps_send_wake_capability`.
+     * Whether the provider accepts an optional `swap.claimable` grant through
+     * `pubky_swaps_send_wake_capability`. Keep advancing even if no wake arrives.
      */
     public var providerTakesWake: Bool
 
@@ -11661,8 +11661,8 @@ public struct PubkySwapRoutePayment {
     // declare one manually.
     public init(swapId: String, invoice: String, debitSat: UInt64, deliveredSat: UInt64, destinationAddress: String, htlcAddress: String, timeoutBlockHeight: UInt32, 
         /**
-         * Whether the provider can wake this device once the swap can be claimed. Only then create a
-         * `swap.claimable` grant and hand it over with `pubky_swaps_send_wake_capability`.
+         * Whether the provider accepts an optional `swap.claimable` grant through
+         * `pubky_swaps_send_wake_capability`. Keep advancing even if no wake arrives.
          */providerTakesWake: Bool) {
         self.swapId = swapId
         self.invoice = invoice
@@ -11790,18 +11790,22 @@ public struct PubkySwapRouteQuote {
      */
     public var deliveredSat: UInt64
     /**
-     * What the provider locks on chain: the delivered amount plus the wallet's claim fee.
+     * The provider locks the contact's amount plus the full claim fee reserve.
      */
     public var lockSat: UInt64
     /**
-     * What the wallet pays over Lightning.
+     * The hold invoice amount, excluding Lightning routing fees.
      */
     public var debitSat: UInt64
     public var serviceFeeSat: UInt64
     public var providerOnchainFeeSat: UInt64
+    /**
+     * Maximum claim fee. Unused reserve returns to the wallet as on-chain change.
+     * Legacy routes without change spend this amount as a fixed fee.
+     */
     public var claimFeeSat: UInt64
     /**
-     * `debit_sat - delivered_sat`.
+     * Maximum quoted cost (`debit_sat - delivered_sat`), before any change returns.
      */
     public var totalFeeSat: UInt64
     public var atomicity: String
@@ -11825,13 +11829,17 @@ public struct PubkySwapRouteQuote {
          * What the contact receives.
          */deliveredSat: UInt64, 
         /**
-         * What the provider locks on chain: the delivered amount plus the wallet's claim fee.
+         * The provider locks the contact's amount plus the full claim fee reserve.
          */lockSat: UInt64, 
         /**
-         * What the wallet pays over Lightning.
-         */debitSat: UInt64, serviceFeeSat: UInt64, providerOnchainFeeSat: UInt64, claimFeeSat: UInt64, 
+         * The hold invoice amount, excluding Lightning routing fees.
+         */debitSat: UInt64, serviceFeeSat: UInt64, providerOnchainFeeSat: UInt64, 
         /**
-         * `debit_sat - delivered_sat`.
+         * Maximum claim fee. Unused reserve returns to the wallet as on-chain change.
+         * Legacy routes without change spend this amount as a fixed fee.
+         */claimFeeSat: UInt64, 
+        /**
+         * Maximum quoted cost (`debit_sat - delivered_sat`), before any change returns.
          */totalFeeSat: UInt64, atomicity: String, validUntilUnix: UInt64, 
         /**
          * How many providers were asked for a quote.
@@ -11982,7 +11990,14 @@ public struct PubkySwapRouteStatus {
     public var swapId: String
     public var state: PubkySwapRouteState
     public var providerPubky: String
+    /**
+     * The exact quoted payment, or the wallet's expected sweep amount after seed recovery.
+     * A recovery fee bump can reduce the latter.
+     */
     public var deliveredSat: UInt64
+    /**
+     * The quoted contact address or, for a rebuilt record, the wallet's recovery address.
+     */
     public var destinationAddress: String
     /**
      * The hash of the swap's hold invoice, so the app can find its payment, also for a swap
@@ -11992,7 +12007,14 @@ public struct PubkySwapRouteStatus {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(swapId: String, state: PubkySwapRouteState, providerPubky: String, deliveredSat: UInt64, destinationAddress: String, 
+    public init(swapId: String, state: PubkySwapRouteState, providerPubky: String, 
+        /**
+         * The exact quoted payment, or the wallet's expected sweep amount after seed recovery.
+         * A recovery fee bump can reduce the latter.
+         */deliveredSat: UInt64, 
+        /**
+         * The quoted contact address or, for a rebuilt record, the wallet's recovery address.
+         */destinationAddress: String, 
         /**
          * The hash of the swap's hold invoice, so the app can find its payment, also for a swap
          * `pubky_swaps_restore` rebuilt. Stop advancing once that payment failed.
@@ -25929,6 +25951,9 @@ extension PubkySwapError: Foundation.LocalizedError {
 
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Check the Lightning payment separately for settlement, even when the claim is `Failed`.
+ */
 
 public enum PubkySwapRouteState {
     
@@ -25937,18 +25962,19 @@ public enum PubkySwapRouteState {
      */
     case awaitingPayment
     /**
-     * Paid; waiting for the provider's on-chain lockup, or for its confirmations.
+     * Waiting for the lockup, sufficient confirmations or evidence of a pending spend.
      */
     case awaitingLockup(confirmations: UInt32, required: UInt32
     )
     /**
-     * The claim to the contact's address is broadcast but not confirmed yet. The provider settles
-     * the invoice once it sees the preimage; keep calling until the claim confirms.
+     * A claim was accepted or observed. Keep advancing until it reaches the required depth.
+     * A replacement can change the transaction ID.
      */
     case claimBroadcast(txid: String
     )
     /**
-     * The claim to the contact's address is confirmed.
+     * A claim reached the required depth. After seed recovery, check its outputs before
+     * treating this as delivery to the original contact.
      */
     case claimed(txid: String
     )
@@ -33683,6 +33709,24 @@ public func pubkySwapsRoutePaykitPayment(request: PaykitRouteRequest, network: N
         )
 }
 /**
+ * Route a payment with a wallet change address for unused claim fee reserves.
+ * Each replacement preserves the exact amount to the contact.
+ */
+public func pubkySwapsRoutePaykitPaymentWithChange(request: PaykitRouteRequest, network: Network, changeAddress: String, mnemonic: String, bip39Passphrase: String?)async throws  -> PaykitRoute  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_swaps_route_paykit_payment_with_change(FfiConverterTypePaykitRouteRequest_lower(request),FfiConverterTypeNetwork_lower(network),FfiConverterString.lower(changeAddress),FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(bip39Passphrase)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePaykitRoute_lift,
+            errorHandler: FfiConverterTypePubkySwapError_lift
+        )
+}
+/**
  * Hand a committed swap's provider a wake grant, so it wakes this device once the swap can be
  * claimed. Only for a swap whose commit reported `provider_takes_wake`. Create the grant with
  * `wake_create_grant` on `swap.claimable`, expiring after the claim window, and revoke it when
@@ -35309,6 +35353,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_route_paykit_payment() != 24244) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_route_paykit_payment_with_change() != 57509) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_send_wake_capability() != 19534) {
