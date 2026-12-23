@@ -1011,7 +1011,7 @@ dependencies = [
 
 [[package]]
 name = "bitkitcore"
-version = "0.8.0-rc27"
+version = "0.8.0-rc28"
 dependencies = [
  "aes-gcm",
  "alloy-primitives",
