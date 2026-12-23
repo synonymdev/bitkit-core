@@ -384,6 +384,49 @@ impl FakeChain {
         txid
     }
 
+    /// Hands a transaction to the server as another node relays it: taken with the same
+    /// checks as a broadcast, in place of what it conflicts with in the mempool.
+    pub(super) fn relay(&self, tx: &Transaction) -> bool {
+        self.accept(tx) == BroadcastReply::Accepted
+    }
+
+    /// The height of the last block.
+    pub(super) fn tip(&self) -> u32 {
+        self.blocks.lock().unwrap().len() as u32 - 1
+    }
+
+    pub(super) fn is_confirmed(&self, txid: Txid) -> bool {
+        let txs = self.txs.lock().unwrap();
+        txs.live(&txid)
+            .is_some_and(|position| txs.list[position].2.is_some())
+    }
+
+    /// A miner that has `tx` confirms it, with the unconfirmed transactions it spends
+    /// from, whatever the server's mempool holds. `false` when a confirmed transaction
+    /// spends one of the coins, or one of its parents is not known.
+    pub(super) fn mine_tx(&self, tx: &Transaction, known: &[Transaction]) -> bool {
+        for input in &tx.input {
+            let parent = input.previous_output.txid;
+            if self.is_confirmed(parent) {
+                continue;
+            }
+            let Some(parent) = known.iter().find(|other| other.compute_txid() == parent) else {
+                return false;
+            };
+            if !self.mine_tx(parent, known) {
+                return false;
+            }
+        }
+        if !self.relay(tx) {
+            return false;
+        }
+        let txid = tx.compute_txid();
+        if !self.is_confirmed(txid) {
+            self.confirm(txid);
+        }
+        true
+    }
+
     pub(super) fn tx(&self, txid: Txid) -> Option<Arc<Transaction>> {
         let txs = self.txs.lock().unwrap();
         txs.live(&txid)
@@ -686,6 +729,11 @@ pub(super) fn open_with(
         dir.to_str().unwrap().to_string(),
         chain.connector(),
     )
+    .inspect(|wallet| {
+        // Most tests drop a transaction with one sync. The ones about the second sync
+        // set this back.
+        wallet.set_misses_before_drop_for_test(1);
+    })
     .map(Arc::new)
 }
 
