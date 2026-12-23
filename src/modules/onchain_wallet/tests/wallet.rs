@@ -1228,6 +1228,432 @@ async fn a_panic_during_a_change_is_an_error_and_the_wallet_reopens() {
     assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 1);
 }
 
+// ── Review round 1 ──────────────────────────────────────────────────────
+
+/// A new store for a seed whose old wallet (ldk-node, or a deleted store) handed out
+/// addresses past the last one that was paid.
+#[tokio::test]
+async fn a_payment_past_the_last_revealed_address_is_found_by_the_next_sync() {
+    let chain = FakeChain::new();
+    let old_dir = tempfile::tempdir().unwrap();
+    let old = open(old_dir.path(), &chain);
+    let mut shown = Vec::new();
+    for _ in 0..4 {
+        shown.push(old.clone().new_address().await.unwrap());
+    }
+    chain.receive_confirmed(&shown[0], 1_000);
+    old.stop().await.unwrap();
+
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(dir.path(), &chain);
+    let first = wallet.clone().sync().await.unwrap();
+    assert_eq!(kinds(&first), vec![OnchainSyncKind::FullScan]);
+    assert_eq!(balance(&wallet).await.total_sats, 1_000);
+
+    // Someone pays the address the old wallet showed last. The full scan stopped at
+    // index 0, so only the scripts ahead of it can find this.
+    chain.receive_confirmed(&shown[3], 50_000);
+    let next = wallet.clone().sync().await.unwrap();
+    assert_eq!(kinds(&next), vec![OnchainSyncKind::Incremental]);
+    assert_eq!(balance(&wallet).await.total_sats, 51_000);
+    // Finding it revealed up to it, so the address is not handed out again.
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 4);
+
+    // The same on the change keychain.
+    let change = wallet
+        .clone()
+        .address_info_for_type_at_index(NativeSegwit, OnchainKeychainKind::Internal, 2)
+        .await
+        .unwrap();
+    chain.receive_confirmed(&change.address, 7_000);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 58_000);
+
+    // It survives a restart.
+    wallet.stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(balance(&wallet).await.total_sats, 58_000);
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 5);
+}
+
+#[tokio::test]
+async fn an_incremental_sync_looks_25_addresses_ahead_and_no_further() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    let external = OnchainKeychainKind::External;
+    let at = |index| {
+        let wallet = wallet.clone();
+        async move {
+            wallet
+                .address_info_for_type_at_index(NativeSegwit, external, index)
+                .await
+                .unwrap()
+                .address
+        }
+    };
+    // Nothing is revealed, so indexes 0 to 24 are watched.
+    chain.receive_confirmed(&at(25).await, 9_000);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 0);
+    chain.receive_confirmed(&at(24).await, 4_000);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 4_000);
+    // Index 24 is revealed now, which moves the window over index 25.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 13_000);
+}
+
+#[tokio::test]
+async fn a_derived_account_is_watched_ahead_on_both_keychains() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let xpub = wallet
+        .clone()
+        .export_onchain_wallet_account_xpub(Taproot, 2)
+        .await
+        .unwrap();
+    wallet
+        .clone()
+        .add_onchain_wallet_account(Taproot, 2, xpub)
+        .await
+        .unwrap();
+    wallet.clone().sync().await.unwrap();
+    for keychain in [OnchainKeychainKind::External, OnchainKeychainKind::Internal] {
+        let info = wallet
+            .clone()
+            .address_info_for_account_at_index(Taproot, 2, keychain, 19)
+            .await
+            .unwrap();
+        chain.receive_confirmed(&info.address, 1_000);
+    }
+    let result = wallet.clone().sync().await.unwrap();
+    assert!(result
+        .synced_accounts
+        .iter()
+        .all(|account| account.kind == OnchainSyncKind::Incremental));
+    assert_eq!(
+        wallet
+            .clone()
+            .get_balance_for_onchain_wallet_account(Taproot, 2)
+            .await
+            .unwrap()
+            .total_sats,
+        2_000
+    );
+}
+
+/// The address of account 0 of `address_type` at index 0, from a wallet of its own.
+async fn first_address_of(chain: &Arc<FakeChain>, address_type: OnchainAddressType) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let other = open_with(
+        dir.path(),
+        chain,
+        MNEMONIC,
+        Network::Regtest,
+        config(address_type),
+    )
+    .unwrap();
+    let address = other.clone().new_address().await.unwrap();
+    other.stop().await.unwrap();
+    address
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_does_not_join_one_planned_before_an_account_was_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    let taproot = first_address_of(&chain, Taproot).await;
+    chain.receive_confirmed(&taproot, 7_000);
+
+    let (started, release) = pause_next_call(&chain);
+    let first = tokio::spawn(wallet.clone().sync());
+    wait_for(started).await;
+    wallet
+        .clone()
+        .add_address_type_to_monitor(Taproot)
+        .await
+        .unwrap();
+    let second = tokio::spawn(wallet.clone().sync());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+
+    assert!(!first.await.unwrap().unwrap().joined);
+    let second = second.await.unwrap().unwrap();
+    // The first sync never asked about the new account, so the second ran on its own.
+    assert!(!second.joined);
+    assert_eq!(second.synced_accounts.len(), 2);
+    assert_eq!(balance(&wallet).await.total_sats, 7_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_sync_does_not_join_one_planned_before_an_address_was_revealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    // Far enough that only a revealed address finds it, not the scripts watched ahead.
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 40)
+        .await
+        .unwrap();
+    wallet.clone().sync().await.unwrap();
+
+    let (started, release) = pause_next_call(&chain);
+    let first = tokio::spawn(wallet.clone().sync());
+    wait_for(started).await;
+    wallet
+        .clone()
+        .reveal_receive_addresses_to(NativeSegwit, 80)
+        .await
+        .unwrap();
+    let address = wallet
+        .clone()
+        .address_info_for_type_at_index(NativeSegwit, OnchainKeychainKind::External, 80)
+        .await
+        .unwrap()
+        .address;
+    chain.receive_confirmed(&address, 5_000);
+    let second = tokio::spawn(wallet.clone().sync());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+
+    first.await.unwrap().unwrap();
+    assert!(!second.await.unwrap().unwrap().joined);
+    assert_eq!(balance(&wallet).await.total_sats, 5_000);
+
+    // A new address counts as a change too, also when its write fails.
+    let (started, release) = pause_next_call(&chain);
+    let first = tokio::spawn(wallet.clone().sync());
+    wait_for(started).await;
+    let store = wallet.store_for_test();
+    store.fail_writes(true);
+    wallet.clone().new_address().await.unwrap_err();
+    store.fail_writes(false);
+    drop(store);
+    let second = tokio::spawn(wallet.clone().sync());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    first.await.unwrap().unwrap();
+    assert!(!second.await.unwrap().unwrap().joined);
+}
+
+/// Waits until a full scan has asked about `count` scripts.
+async fn wait_for_scripts(chain: &Arc<FakeChain>, count: usize) {
+    let started = std::time::Instant::now();
+    while chain.scripts_asked.load(Ordering::SeqCst) < count {
+        assert!(started.elapsed() < WAIT, "the scan did not start");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stopping_ends_a_running_full_scan_between_two_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    // The scan would go on for 100,000 scripts per keychain, 1 ms each.
+    chain.every_script_used.store(true, Ordering::SeqCst);
+    let scan = tokio::spawn(wallet.clone().full_scan(None));
+    wait_for_scripts(&chain, 50).await;
+    wallet.clone().stop().await.unwrap();
+    let result = tokio::time::timeout(WAIT, scan)
+        .await
+        .expect("the scan went on");
+    assert_eq!(result.unwrap(), Err(OnchainWalletError::WalletStopped));
+    assert!(chain.scripts_asked.load(Ordering::SeqCst) < 5_000);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_server_change_ends_a_running_full_scan_between_two_scripts() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut config = config(NativeSegwit);
+    config.address_types_to_monitor = vec![Taproot];
+    let wallet = open_with(dir.path(), &chain, MNEMONIC, Network::Regtest, config).unwrap();
+    chain.every_script_used.store(true, Ordering::SeqCst);
+    let scan = tokio::spawn(wallet.clone().full_scan(None));
+    wait_for_scripts(&chain, 50).await;
+    wallet
+        .clone()
+        .set_electrum_server("tcp://other.example:50001".into())
+        .await
+        .unwrap();
+    let result = tokio::time::timeout(WAIT, scan)
+        .await
+        .expect("the scan went on");
+    assert_eq!(result.unwrap(), Err(OnchainWalletError::SyncSuperseded));
+    // The second account was not asked about at all.
+    assert_eq!(chain.calls().len(), 1);
+
+    // The wallet syncs on the new server as if the scan never ran.
+    chain.every_script_used.store(false, Ordering::SeqCst);
+    let next = wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        kinds(&next),
+        vec![OnchainSyncKind::FullScan, OnchainSyncKind::FullScan]
+    );
+}
+
+#[tokio::test]
+async fn a_server_that_reports_a_payment_at_every_script_cannot_scan_for_ever() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.set_full_scan_script_limit_for_test(300);
+    chain.every_script_used.store(true, Ordering::SeqCst);
+    assert!(matches!(
+        wallet.clone().sync().await,
+        Err(OnchainWalletError::SyncFailed { .. })
+    ));
+    // The first keychain ended at the limit; the result was dropped.
+    assert_eq!(chain.scripts_asked.load(Ordering::SeqCst), 600);
+    assert_eq!(
+        wallet.clone().status().await.unwrap().latest_sync_timestamp,
+        None
+    );
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 0);
+
+    // An honest server: the same wallet scans to the end.
+    chain.every_script_used.store(false, Ordering::SeqCst);
+    let result = wallet.clone().sync().await.unwrap();
+    assert_eq!(kinds(&result), vec![OnchainSyncKind::FullScan]);
+}
+
+#[tokio::test]
+async fn a_long_honest_full_scan_below_the_limit_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.set_full_scan_script_limit_for_test(300);
+    // 250 used addresses, each within the stop gap of the one before.
+    let infos = wallet
+        .clone()
+        .address_infos_for_type(NativeSegwit, OnchainKeychainKind::External, 0, 250)
+        .await
+        .unwrap();
+    for info in &infos {
+        chain.receive(&info.address, 1_000);
+    }
+    let result = wallet.clone().sync().await.unwrap();
+    assert_eq!(kinds(&result), vec![OnchainSyncKind::FullScan]);
+    assert_eq!(balance(&wallet).await.total_sats, 250_000);
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 250);
+}
+
+#[tokio::test]
+async fn amounts_that_overflow_together_are_refused_and_the_wallet_keeps_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    let max = bitcoin::Amount::MAX_MONEY.to_sat();
+    // Each amount is possible; 9,000 of them are more than 64 bits hold.
+    for _ in 0..9_000 {
+        chain.receive(&address, max);
+    }
+    assert!(matches!(
+        wallet.clone().sync().await,
+        Err(OnchainWalletError::SyncFailed { .. })
+    ));
+    assert_eq!(balance(&wallet).await.total_sats, 0);
+    assert!(wallet.clone().list_utxos().await.unwrap().is_empty());
+    assert!(wallet.clone().list_transactions().await.unwrap().is_empty());
+    wallet.clone().new_address().await.unwrap();
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(balance(&wallet).await.total_sats, 0);
+}
+
+#[tokio::test]
+async fn the_output_bound_counts_what_earlier_syncs_stored() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    let max = bitcoin::Amount::MAX_MONEY.to_sat();
+    for _ in 0..600 {
+        chain.receive(&address, max);
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+    // Sending the same transactions again adds nothing.
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().full_scan(None).await.unwrap();
+
+    // 600 more would pass the bound of 1,000 times all bitcoin.
+    for _ in 0..600 {
+        chain.receive(&address, max);
+    }
+    assert!(matches!(
+        wallet.clone().sync().await,
+        Err(OnchainWalletError::SyncFailed { .. })
+    ));
+    assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+    assert_eq!(wallet.clone().list_transactions().await.unwrap().len(), 600);
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(dir.path(), &chain);
+    assert_eq!(balance(&wallet).await.total_sats, 600 * max);
+}
+
+#[tokio::test]
+async fn one_call_reveals_at_most_ten_thousand_addresses_ahead() {
+    use super::super::wallet::MAX_REVEAL_AHEAD;
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let reveal = |index| {
+        wallet
+            .clone()
+            .reveal_receive_addresses_to(NativeSegwit, index)
+    };
+
+    // Nothing is revealed yet: indexes 0 to 9,999 are 10,000 addresses.
+    assert_eq!(
+        reveal(MAX_REVEAL_AHEAD).await,
+        Err(OnchainWalletError::RevealLimitExceeded {
+            max_index: MAX_REVEAL_AHEAD - 1
+        })
+    );
+    assert_eq!(
+        reveal(100_000).await,
+        Err(OnchainWalletError::RevealLimitExceeded {
+            max_index: MAX_REVEAL_AHEAD - 1
+        })
+    );
+    assert_eq!(wallet.clone().new_address_info().await.unwrap().index, 0);
+
+    // A wallet that needs more follows `max_index` in steps.
+    let target = 12_345;
+    let mut steps = 0;
+    loop {
+        match reveal(target).await {
+            Ok(()) => break,
+            Err(OnchainWalletError::RevealLimitExceeded { max_index }) => {
+                reveal(max_index).await.unwrap();
+                steps += 1;
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+    assert_eq!(steps, 1);
+    assert_eq!(
+        wallet.clone().new_address_info().await.unwrap().index,
+        target + 1
+    );
+    // Revealing to an index already revealed is always allowed.
+    reveal(5).await.unwrap();
+    assert_eq!(
+        wallet.clone().reveal_receive_addresses_to(Taproot, 3).await,
+        Err(OnchainWalletError::AccountNotRegistered)
+    );
+}
+
 #[tokio::test]
 async fn a_long_history_is_listed_in_time_linear_in_its_length() {
     let dir = tempfile::tempdir().unwrap();
