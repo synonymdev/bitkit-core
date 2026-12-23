@@ -1363,8 +1363,14 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     
     /**
      * Forgets a broadcast a sync marked `Dropped`. The wallet keeps nothing of the
-     * transaction after this, so it can no longer be sent again or replaced; a node that
-     * still has it can still confirm it. Only a dropped broadcast can be dismissed.
+     * transaction after this, so it can no longer be sent again or replaced, and a new
+     * send to the same address is no longer made to spend one of its coins. A node that
+     * still has the transaction can still confirm it: a payment sent to the recipient
+     * after this may then come on top of it.
+     *
+     * A broadcast whose outcome is still `Unknown` two weeks after its last attempt can be
+     * dismissed too. The wallet stops counting the transaction and its coins are free
+     * again, with the same risk. Any other broadcast is refused.
      */
     func dismissDroppedBroadcast(txid: String) async throws 
     
@@ -1923,8 +1929,14 @@ open func calculateTotalFee(address: String, amountSats: UInt64, feeRate: Onchai
     
     /**
      * Forgets a broadcast a sync marked `Dropped`. The wallet keeps nothing of the
-     * transaction after this, so it can no longer be sent again or replaced; a node that
-     * still has it can still confirm it. Only a dropped broadcast can be dismissed.
+     * transaction after this, so it can no longer be sent again or replaced, and a new
+     * send to the same address is no longer made to spend one of its coins. A node that
+     * still has the transaction can still confirm it: a payment sent to the recipient
+     * after this may then come on top of it.
+     *
+     * A broadcast whose outcome is still `Unknown` two weeks after its last attempt can be
+     * dismissed too. The wallet stops counting the transaction and its coins are free
+     * again, with the same risk. Any other broadcast is refused.
      */
 open func dismissDroppedBroadcast(txid: String)async throws   {
     return
@@ -29469,6 +29481,21 @@ public enum OnchainWalletError: Swift.Error {
     case TransactionAlreadyBroadcast(txid: String
     )
     /**
+     * The send pays an address that the broadcast `txid`, listed as `Dropped`, also pays,
+     * and cannot spend one of that transaction's coins. Both could then confirm and pay
+     * the recipient twice. Answer the dropped broadcast first: send it again with
+     * `rebroadcast_transaction`, replace it with `bump_fee_by_rbf`, or give it up with
+     * `dismiss_dropped_broadcast`, after which sends to the address are free again.
+     */
+    case DroppedBroadcastPaysAddress(txid: String
+    )
+    /**
+     * The transaction spends an output of `parent_txid`, which a sync dropped. Sending
+     * the child alone would be refused. Send the parent again first.
+     */
+    case ParentTransactionDropped(parentTxid: String
+    )
+    /**
      * A pending transaction of this wallet spends an output of the one to replace and
      * would be cancelled with it. `descendant_txid` is the last transaction of that chain:
      * raise its fee instead, by replacing it or with a child, and miners take the chain.
@@ -29598,26 +29625,32 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
         case 36: return .TransactionAlreadyBroadcast(
             txid: try FfiConverterString.read(from: &buf)
             )
-        case 37: return .TransactionHasDescendant(
+        case 37: return .DroppedBroadcastPaysAddress(
+            txid: try FfiConverterString.read(from: &buf)
+            )
+        case 38: return .ParentTransactionDropped(
+            parentTxid: try FfiConverterString.read(from: &buf)
+            )
+        case 39: return .TransactionHasDescendant(
             descendantTxid: try FfiConverterString.read(from: &buf)
             )
-        case 38: return .TransactionFeeUnknown
-        case 39: return .UneconomicalOutputs
-        case 40: return .ReplacementFeeTooLow(
+        case 40: return .TransactionFeeUnknown
+        case 41: return .UneconomicalOutputs
+        case 42: return .ReplacementFeeTooLow(
             minSatPerKwu: try FfiConverterUInt64.read(from: &buf)
             )
-        case 41: return .NoChangeOutput
-        case 42: return .TransactionTooLarge
-        case 43: return .TransactionVerificationFailed(
+        case 43: return .NoChangeOutput
+        case 44: return .TransactionTooLarge
+        case 45: return .TransactionVerificationFailed(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 44: return .SigningFailed
-        case 45: return .PreparedSendCancelled
-        case 46: return .PreparedSendExpired
-        case 47: return .PreparedSendAlreadyBroadcast
-        case 48: return .FeeEstimateUnavailable
-        case 49: return .InputsAlreadySpent
-        case 50: return .Internal(
+        case 46: return .SigningFailed
+        case 47: return .PreparedSendCancelled
+        case 48: return .PreparedSendExpired
+        case 49: return .PreparedSendAlreadyBroadcast
+        case 50: return .FeeEstimateUnavailable
+        case 51: return .InputsAlreadySpent
+        case 52: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -29787,63 +29820,73 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
             FfiConverterString.write(txid, into: &buf)
             
         
-        case let .TransactionHasDescendant(descendantTxid):
+        case let .DroppedBroadcastPaysAddress(txid):
             writeInt(&buf, Int32(37))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .ParentTransactionDropped(parentTxid):
+            writeInt(&buf, Int32(38))
+            FfiConverterString.write(parentTxid, into: &buf)
+            
+        
+        case let .TransactionHasDescendant(descendantTxid):
+            writeInt(&buf, Int32(39))
             FfiConverterString.write(descendantTxid, into: &buf)
             
         
         case .TransactionFeeUnknown:
-            writeInt(&buf, Int32(38))
+            writeInt(&buf, Int32(40))
         
         
         case .UneconomicalOutputs:
-            writeInt(&buf, Int32(39))
+            writeInt(&buf, Int32(41))
         
         
         case let .ReplacementFeeTooLow(minSatPerKwu):
-            writeInt(&buf, Int32(40))
+            writeInt(&buf, Int32(42))
             FfiConverterUInt64.write(minSatPerKwu, into: &buf)
             
         
         case .NoChangeOutput:
-            writeInt(&buf, Int32(41))
+            writeInt(&buf, Int32(43))
         
         
         case .TransactionTooLarge:
-            writeInt(&buf, Int32(42))
+            writeInt(&buf, Int32(44))
         
         
         case let .TransactionVerificationFailed(reason):
-            writeInt(&buf, Int32(43))
+            writeInt(&buf, Int32(45))
             FfiConverterString.write(reason, into: &buf)
             
         
         case .SigningFailed:
-            writeInt(&buf, Int32(44))
-        
-        
-        case .PreparedSendCancelled:
-            writeInt(&buf, Int32(45))
-        
-        
-        case .PreparedSendExpired:
             writeInt(&buf, Int32(46))
         
         
-        case .PreparedSendAlreadyBroadcast:
+        case .PreparedSendCancelled:
             writeInt(&buf, Int32(47))
         
         
-        case .FeeEstimateUnavailable:
+        case .PreparedSendExpired:
             writeInt(&buf, Int32(48))
         
         
-        case .InputsAlreadySpent:
+        case .PreparedSendAlreadyBroadcast:
             writeInt(&buf, Int32(49))
         
         
-        case let .Internal(reason):
+        case .FeeEstimateUnavailable:
             writeInt(&buf, Int32(50))
+        
+        
+        case .InputsAlreadySpent:
+            writeInt(&buf, Int32(51))
+        
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(52))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -41636,7 +41679,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_total_fee() != 29266) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 22769) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 50048) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_estimate_fee_rates() != 28422) {
