@@ -145,39 +145,71 @@ All amounts are satoshis. A fee rate is `OnchainFeeRate(sat_per_kwu)`: 250 is 1 
 | Call | Does |
 |---|---|
 | `send_to_address(address, amount_sats, fee_rate, utxos_to_spend)` | pays one address, from the named outputs exactly when given |
-| `send_all_to_address(address, fee_rate)` | spends every spendable output into one output, fee taken from it |
-| `prepare_send_to_address`, `prepare_send_all_to_address` | the same, signed and not sent: a `PreparedOnchainSend` with `txid`, `inputs`, `recipient_amount_sats`, `mining_fee_sats`, `broadcast` and `cancel` |
+| `send_all_to_address(address, fee_rate, utxos_to_spend)` | spends every spendable output, or every named one, into one output, fee taken from it |
+| `prepare_send_to_address`, `prepare_send_all_to_address` | the same, signed and not sent: a `PreparedOnchainSend` with `txid`, `inputs`, `recipient_amount_sats`, `mining_fee_sats`, `fee_rate`, `weight_units`, `left_out_inputs`, `left_out_sats`, `broadcast` and `cancel` |
 | `calculate_total_fee`, `calculate_send_all_fee` | the fee such a send would pay now |
+| `quote_send_all(address, fee_rate, utxos_to_spend)` | the fee of a send of everything, what arrives, and how many coins and satoshis it leaves in the wallet |
 | `list_spendable_outputs`, `select_utxos_with_algorithm` | the outputs a send may spend, and a selection among them or among given ones |
-| `bump_fee_by_rbf(txid, fee_rate)` | replaces a pending payment of the wallet by one that pays `fee_rate` |
-| `accelerate_by_cpfp(txid, fee_rate, destination_address)` | spends the wallet's outputs of a pending transaction, incoming ones included, in a child |
-| `calculate_cpfp_fee_rate(parent_txid, urgent)`, `calculate_cpfp_fee_rate_for_target` | the child's rate that brings parent and child to the server's estimate (2 blocks when urgent, else 6) or to a given rate |
+| `bump_fee_by_rbf(txid, fee_rate)`, `prepare_bump_fee_by_rbf` | replaces a pending transaction of the wallet by one that pays `fee_rate`, or prepares that replacement |
+| `accelerate_by_cpfp(txid, fee_rate, destination_address)`, `prepare_accelerate_by_cpfp` | spends the wallet's outputs of a pending transaction, incoming ones included, in a child, or prepares that child |
+| `calculate_cpfp_fee_rate(parent_txid, urgent, destination_address)`, `calculate_cpfp_fee_rate_for_target` | the child's rate that brings the package to the server's estimate (2 blocks when urgent, else 6) or to a given rate |
 | `estimate_fee_rates(target_blocks)` | the server's estimates, asked for now; `fee_rate` is `None` where the server has none |
 | `rebroadcast_transaction(txid)` | hands a pending transaction to the server again, unchanged |
 | `list_pending_broadcasts()` | the wallet's own transactions that are not confirmed yet |
 
-**What is spendable.** Confirmed outputs (coinbase after 100 blocks) and the wallet's own
-unconfirmed change. Unconfirmed outputs received from others count only with
-`include_untrusted_pending_in_spendable`. `accelerate_by_cpfp` spends an incoming unconfirmed
-output either way. There is no reserve.
+**What is spendable.** Confirmed outputs (coinbase after 100 blocks) and unconfirmed outputs
+of transactions only this wallet could have made: every input is the wallet's, back to
+confirmed coins. Change is the usual case. Every other unconfirmed output is untrusted,
+whichever address it pays to, a change address included, and counts only with
+`include_untrusted_pending_in_spendable`. The balance (`trusted_pending_sats`,
+`untrusted_pending_sats`, `spendable_sats`) and the sends read the same rule, so a send
+spends exactly what `spendable_sats` counts. `accelerate_by_cpfp` spends an incoming
+unconfirmed output either way; the child's output is untrusted like its parent. There is no
+reserve.
+
+**Coins not worth their fee.** A coin that holds no more than its own input costs at the
+fee rate asked for is left out: of the coins a payment is selected from, of the coins a fee
+bump adds, and of a send of everything. `send_all_to_address` therefore delivers the most the
+wallet can deliver at that rate, and the coins it leaves stay in the balance;
+`quote_send_all` and a prepared send say how many they are and what they hold, so the app can
+explain the rest. When no coin is worth sending the call fails with `UneconomicalOutputs`.
+Outputs named in `utxos_to_spend` of a payment are spent as named. A send of everything that
+would be over 400,000 weight units fails with `TransactionTooLarge`: name a part of the
+outputs per send.
+
+**Change.** Change goes to the lowest address of the primary account's change keychain that
+no transaction pays which is confirmed, pending, prepared or of unknown outcome. A quote, a
+cancelled or expired prepared send, a send that failed before the broadcast and one the
+server refused take no address, so no number of them moves the change of the next send past
+what a restore from the seed looks through. An address paid by a transaction that may be in
+the network is not used for another one. A fee bump keeps the change address of the
+transaction it replaces. Change below the dust limit of its own script goes to the fee.
 
 **Checks.** The address must parse and be of the wallet's network, the amount at least the
 address's dust limit, the fee rate between 250 and 1,250,000 sat/kwu (1 and 5,000 sat/vB).
 Every transaction signals replace-by-fee. After signing, the transaction is read back against
-the request (inputs owned and signed, the payment output and its amount, any other output the
-wallet's own change, the fee and its rate, the weight) and is not broadcast when it differs:
-`TransactionVerificationFailed`.
+the layout it was signed from (exactly the planned inputs, owned and signed; each payment
+output and its amount; at most one other output, to the planned change address or
+destination; a fee of at least the whole rate asked for and at most that plus signature
+rounding and change too small to make; for a replacement also the replaced fee plus 1 sat/vB;
+the weight) and is not broadcast when it differs: `TransactionVerificationFailed`.
 
 **Held coins.** A built transaction holds its inputs until it is broadcast, cancelled or, for
 a prepared send, 10 minutes old. No other send, selection or fee bump is given a held coin, so
-two sends at once never spend the same one. A send that fails or is cancelled frees its coins
-and gives its change address back. A prepared send lives in memory: `stop` or a restart
-forgets it, and nothing of it was sent.
+two sends at once never spend the same one. A send that fails or is cancelled frees its
+coins. A prepared send lives in memory: `stop` or a restart forgets it, and nothing of it
+was sent. A prepared fee bump holds only the coins it adds: the transaction it would replace
+stays as it is, can be bumped or boosted another way meanwhile, and of several bumps prepared
+for it the first to be broadcast wins (the others fail with `InputsAlreadySpent`).
 
-**Fee quotes.** Coin selection draws at random among the coins that fit, so
-`calculate_total_fee` without `utxos_to_spend` can differ from what a later send pays. A
-prepared send's `mining_fee_sats` is exact, and so is a quote for named outputs or for a send
-of everything.
+**Fee quotes and the review screen.** Coin selection draws at random among the coins that
+fit, so `calculate_total_fee` without `utxos_to_spend` can differ from what a later send
+pays. For the screen where the user confirms a payment, a fee bump or a child, use the
+prepared call (`prepare_send_to_address`, `prepare_send_all_to_address`,
+`prepare_bump_fee_by_rbf`, `prepare_accelerate_by_cpfp`): it shows the fee, rate, weight and
+amount of the very transaction that `broadcast` then sends. The quotes are for showing a
+fee before the user has decided: one for named outputs or for a send of everything is exact
+while the wallet's coins do not change. `Accepted` and `Unknown` carry the fee paid.
 
 ### Broadcast outcomes
 
@@ -188,9 +220,9 @@ next open. The connection is checked first, so a server that cannot be reached f
 
 | Result | When | The wallet afterwards |
 |---|---|---|
-| `Accepted { txid }` | the server took it, or says it already has it | transaction listed, inputs spent, change spendable |
+| `Accepted { txid, fee_sats }` | the server took it, or says it already has it | transaction listed, inputs spent, change spendable |
 | `Rejected { txid, reason }` | the server answered with a refusal it names (`FeeTooLow`, `Conflict`, `MissingInputs`, `TooLongMempoolChain`, `Policy`, `Invalid`) | as before the send: not listed, inputs free, row deleted |
-| `Unknown { txid }` | no answer, a broken connection, an answer the wallet does not recognise | as `Accepted`, row kept as `Unknown` |
+| `Unknown { txid, fee_sats }` | no answer, a broken connection, an answer the wallet does not recognise | as `Accepted`, row kept as `Unknown` |
 
 An unknown transaction may be in the network, so it and its inputs stay. Then:
 
@@ -210,12 +242,31 @@ A fee bump that is rejected, or dropped this way, puts the original payment back
 `bump_fee_by_rbf` needs a pending transaction whose inputs are all the wallet's, that signals
 replace-by-fee, whose outputs no pending transaction of the wallet spends, and a rate at least
 1 sat/vB above its current one. The replacement keeps the payment outputs and takes the fee
-from the change; it adds a confirmed output when the change is too small. The transaction it
-replaces leaves the list at once.
+from the change. When the change does not reach, it adds the largest confirmed outputs that
+are worth their fee at the new rate, from any account, and what they leave becomes change,
+also when the original had none. A transaction whose only output is the wallet's (a child
+made by `accelerate_by_cpfp`, a send of everything to an own address) pays the higher fee out
+of that output. A send of everything to someone else has nothing to take the fee from: with
+no confirmed output to add it fails with `NoChangeOutput`. The transaction it replaces
+leaves the list at once.
+
+When a pending transaction of the wallet spends an output of the one to bump, replacing it
+would cancel that transaction too. The call fails with
+`TransactionHasDescendant { descendant_txid }`, which names the last transaction of that
+chain: bump that one, by RBF or with a child, and miners take the chain with it.
 
 `accelerate_by_cpfp` without a fee rate reads the server's 2-block estimate and fails with
-`FeeEstimateUnavailable` when there is none. The child pays to the wallet's next change
-address unless a destination is given.
+`FeeEstimateUnavailable` when there is none. The child pays to a change address of the wallet
+unless a destination is given.
+
+`calculate_cpfp_fee_rate` counts the child, sized for the destination it will pay to, the
+parent, and the parent's unconfirmed ancestors whose fees the wallet knows, which are its own
+transactions. It does not see an ancestor paid from coins of others, nor other descendants of
+those ancestors, so below an incoming payment that itself waits on a cheap parent the rate
+can be too low; a second, higher bump of the child corrects that. When the wallet does not
+know the parent's own fee (an incoming payment whose inputs the server did not hand out) the
+call fails with `TransactionFeeUnknown`, and so does `accelerate_by_cpfp` without a rate:
+pass a rate.
 
 ## Moving a wallet from ldk-node
 
@@ -282,15 +333,18 @@ of one leaves the state before it.
 | `ZeroAmount`, `AmountBelowDust { min_sats }` | the amount is zero or below the address's dust limit | raise the amount |
 | `FeeRateTooLow { min_sat_per_kwu }`, `FeeRateTooHigh { max_sat_per_kwu }` | the fee rate is outside 250 to 1,250,000 sat/kwu | change the rate |
 | `InsufficientFunds` | the spendable or chosen outputs do not cover amount and fee | lower the amount or the rate |
+| `UneconomicalOutputs` | a send of everything where no coin holds more than its fee, or what is left is below the dust limit | lower the rate |
 | `NoSpendableOutputs` | nothing to send, or the transaction has no output of the wallet to spend | nothing to do |
 | `UtxoNotSpendable` | a named output is unknown, spent, immature, untrusted or held by another send | list the spendable outputs again |
 | `TransactionTooLarge` | the transaction would be over 400,000 weight units | send in parts, or name fewer outputs |
 | `TransactionNotFound` | the wallet has no such transaction, or it was replaced or dropped | sync |
 | `TransactionAlreadyConfirmed` | a fee bump or rebroadcast of a confirmed transaction | nothing to do |
 | `TransactionNotOwned` | a fee bump by RBF of a transaction with inputs of someone else | use `accelerate_by_cpfp` |
-| `TransactionNotReplaceable` | it does not signal replace-by-fee, or a pending transaction spends its outputs | use `accelerate_by_cpfp` |
+| `TransactionNotReplaceable` | it does not signal replace-by-fee | use `accelerate_by_cpfp` |
+| `TransactionHasDescendant { descendant_txid }` | a pending transaction of the wallet spends its outputs | bump `descendant_txid` instead |
+| `TransactionFeeUnknown` | the wallet does not know every input of the parent, so not its fee | pass a fee rate to `accelerate_by_cpfp` |
 | `ReplacementFeeTooLow { min_sat_per_kwu }` | the new rate is not 1 sat/vB above the current one | use at least `min_sat_per_kwu` |
-| `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output to add | use `accelerate_by_cpfp` |
+| `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output worth adding | use `accelerate_by_cpfp` |
 | `FeeEstimateUnavailable` | the server has no estimate for the target | pass a fee rate |
 | `InputsAlreadySpent` | an input of a prepared or stored transaction was spent meanwhile | build the send again |
 | `PreparedSendCancelled`, `PreparedSendExpired`, `PreparedSendAlreadyBroadcast` | the prepared send was cancelled, is over 10 minutes old, or was sent | prepare again |
