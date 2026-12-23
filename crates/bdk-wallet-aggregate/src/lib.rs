@@ -2857,6 +2857,66 @@ mod tests {
 		assert!(replacement_fee >= original_fee + minimum_fee_increase);
 	}
 
+	/// The primary changed after the payment, so its change is on the old primary's keychain.
+	#[test]
+	fn rbf_reduces_the_change_of_a_payment_built_before_the_primary_changed() {
+		let mut old_primary_persister = NoopPersister;
+		let mut old_primary =
+			create_empty_wallet_from_xprv(&mut old_primary_persister, test_xprv_from_byte(0x81));
+		let funding = fund_wallet(&mut old_primary, Amount::from_sat(100_000), 0x82);
+		let funding_outpoint = OutPoint { txid: funding.compute_txid(), vout: 0 };
+		let mut new_primary_persister = NoopPersister;
+		let mut new_primary =
+			create_empty_wallet_from_xprv(&mut new_primary_persister, test_xprv_from_byte(0x83));
+		confirm_transactions(&mut [&mut old_primary, &mut new_primary], &[funding]);
+
+		let mut psbt = {
+			let mut builder = old_primary.build_tx();
+			builder
+				.add_utxo(funding_outpoint)
+				.unwrap()
+				.add_recipient(recipient_script(), Amount::from_sat(40_000))
+				.fee_rate(FeeRate::from_sat_per_kwu(250))
+				.manually_selected_only();
+			builder.finish().unwrap()
+		};
+		assert!(old_primary.sign(&mut psbt, SignOptions::default()).unwrap());
+		let original_tx = psbt.extract_tx().unwrap();
+		let change = original_tx
+			.output
+			.iter()
+			.find(|output| output.script_pubkey != recipient_script())
+			.unwrap()
+			.clone();
+		old_primary.apply_unconfirmed_txs([(original_tx.clone(), 2)]);
+
+		let mut aggregate = AggregateWallet::new(
+			old_primary,
+			old_primary_persister,
+			0u8,
+			vec![(1u8, new_primary, new_primary_persister)],
+		);
+		aggregate.set_primary(1).unwrap();
+
+		let fee_rate = FeeRate::from_sat_per_kwu(2_500);
+		let (replacement, original_fee) =
+			aggregate.build_rbf(original_tx.compute_txid(), fee_rate).unwrap();
+
+		assert_eq!(replacement.input.len(), 1);
+		assert_eq!(replacement.input[0].previous_output, funding_outpoint);
+		assert!(replacement.output.iter().any(|output| {
+			output.script_pubkey == recipient_script() && output.value == Amount::from_sat(40_000)
+		}));
+		let new_change = replacement
+			.output
+			.iter()
+			.find(|output| output.script_pubkey == change.script_pubkey)
+			.unwrap();
+		let new_fee = aggregate.calculate_tx_fee(&replacement).unwrap();
+		assert_eq!(change.value - new_change.value, new_fee - original_fee);
+		assert!(new_fee >= fee_rate.fee_wu(replacement.weight()).unwrap());
+	}
+
 	fn cross_wallet_dust_rbf_fixture(
 		confirm_spare: bool,
 	) -> (AggregateWallet<u8, NoopPersister>, Transaction, OutPoint, ScriptBuf) {
