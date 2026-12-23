@@ -8,8 +8,8 @@ use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 use super::super::errors::OnchainWalletError;
 use super::super::persister::AccountPersister;
 use super::super::store::{
-    delete_store, AccountWrite, BroadcastRow, BroadcastWrite, SideWrite, Store, SCHEMA_VERSION,
-    STORE_FILE_NAME,
+    delete_store, AccountWrite, BroadcastRow, BroadcastWrite, RetiredRow, SideWrite, Store,
+    SCHEMA_VERSION, STORE_FILE_NAME,
 };
 use super::super::types::{
     OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
@@ -521,6 +521,11 @@ fn broadcast_row(n: u8, state: OnchainBroadcastState, kind: OnchainBroadcastKind
         last_attempt_at: 2_000 + u64::from(n),
         attempts: u32::from(n),
         confirmed: false,
+        conflicted: false,
+        payments: vec![
+            Txid::from_byte_array([n; 32]),
+            Txid::from_byte_array([0xaa; 32]),
+        ],
     }
 }
 
@@ -583,9 +588,26 @@ fn broadcasts_are_stored_replaced_and_deleted() {
         store.load_broadcasts().unwrap(),
         vec![expected[0].clone(), rows[3].clone()]
     );
+    // What the row was is not kept: tracked again, it is one a server lists.
+    let mut retired = rows[2].clone();
+    retired.state = OnchainBroadcastState::Accepted;
     assert_eq!(
         store.load_retired_broadcasts().unwrap(),
-        vec![Arc::clone(&rows[2].tx)]
+        vec![RetiredRow {
+            row: retired.clone(),
+            dismissed: false
+        }]
+    );
+    // Dismissed, it is still kept, and marked.
+    store
+        .write_batch(&[], &[BroadcastWrite::Dismiss(rows[2].txid)])
+        .unwrap();
+    assert_eq!(
+        store.load_retired_broadcasts().unwrap(),
+        vec![RetiredRow {
+            row: retired,
+            dismissed: true
+        }]
     );
     store
         .write_batch(&[], &[BroadcastWrite::Delete(rows[2].txid)])

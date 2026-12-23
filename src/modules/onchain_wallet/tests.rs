@@ -1,6 +1,8 @@
 mod addresses;
 mod broadcasts;
 mod building;
+mod guard;
+mod payments;
 mod regtest;
 mod runtime;
 mod send;
