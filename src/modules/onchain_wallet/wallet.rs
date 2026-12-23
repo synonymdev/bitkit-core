@@ -30,14 +30,15 @@ use crate::onchain::Network as CoreNetwork;
 
 mod build;
 mod coins;
+mod select;
 mod send;
 
 /// The pure fee functions, for the tests.
 #[cfg(test)]
 pub(super) mod send_for_test {
     pub(in super::super) use super::send::{
-        cpfp_child_rate, rate_from_btc_per_kvb, VerifyForTest, MAX_FEE_RATE_SAT_PER_KWU,
-        MIN_FEE_RATE_SAT_PER_KWU,
+        cpfp_child_rate, left_to_lift, rate_from_btc_per_kvb, Ancestor, VerifyForTest,
+        MAX_FEE_RATE_SAT_PER_KWU, MIN_FEE_RATE_SAT_PER_KWU,
     };
 }
 
@@ -567,7 +568,7 @@ impl OnchainWallet {
             primary_account,
             additional,
         );
-        let sends = send::SendBook::new(store.load_broadcasts()?);
+        let sends = send::SendBook::new(store.load_broadcasts()?, store.load_retired_broadcasts()?);
         let mut state = WalletState {
             aggregate,
             primary: config.address_type,
