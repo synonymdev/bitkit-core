@@ -1925,3 +1925,59 @@ async fn a_payment_onto_a_coin_of_a_lost_transaction_takes_as_few_coins_as_pay_i
     assert!(inputs.len() <= 53, "{} inputs", inputs.len());
     prepared.cancel().await.unwrap();
 }
+
+/// With coins of two address types, the layout from one type alone is not taken when
+/// that one cannot pay what the lost transaction on its coin asks.
+#[tokio::test]
+async fn a_layout_of_one_address_type_that_cannot_pay_its_rival_is_not_taken() {
+    use OnchainAddressType::{NativeSegwit, Taproot};
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open_mixed(dir.path(), &chain);
+    fund_type(&wallet, &chain, Taproot, 100_000).await;
+    fund_type(&wallet, &chain, NativeSegwit, 50_000).await;
+    wallet.clone().sync().await.unwrap();
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let large = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+    // A payment from the large coin at 50 sat/vB, lost.
+    let lost = wallet
+        .clone()
+        .send_to_address(
+            address_of(0x51),
+            20_000,
+            rate(50),
+            Some(vec![outpoint(large)]),
+        )
+        .await
+        .unwrap();
+    let OnchainSendResult::Accepted {
+        fee_sats: lost_fee, ..
+    } = lost
+    else {
+        panic!("{lost:?}");
+    };
+    chain.drop_tx(txid(&lost));
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    // The large coin alone holds this, and never with what the lost payment asks on
+    // top. With the other coin the wallet pays it at a little above the lost one's rate.
+    let amount = 100_000 - lost_fee - 20;
+    let named = named_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), amount, rate(2), None)
+            .await,
+    );
+    assert!(named < rate(60).sat_per_kwu, "{named}");
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), amount, kwu(named), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs().len(), 2);
+    prepared.cancel().await.unwrap();
+}

@@ -2234,14 +2234,16 @@ impl OnchainWallet {
                     // The coin that brings most is not the cheapest to spend when the
                     // coins are of several address types: a legacy input costs more
                     // than twice a taproot one. The coins of each type alone are laid
-                    // out too, and the cheapest layout is taken.
+                    // out too, and the cheapest layout is taken. Not with a coin a lost
+                    // transaction spends in the pool: a layout of one type that cannot
+                    // pay what its rival asks would displace one that can.
                     let mut kinds: Vec<u64> = pool
                         .iter()
                         .map(|offer| offer.candidate.coin.weight())
                         .collect();
                     kinds.sort_unstable();
                     kinds.dedup();
-                    if kinds.len() > 1 {
+                    if kinds.len() > 1 && !pool.iter().any(|offer| offer.contested) {
                         for kind in kinds {
                             let alike: Vec<&Offer> = pool
                                 .iter()
