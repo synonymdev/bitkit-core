@@ -344,6 +344,13 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   app it starts over.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
+- When a dropped transaction was a fee bump or a follow-up payment, the wallets count the
+  transaction behind it again. The same sync takes that one out too unless the server
+  lists it, and marks its entry `Dropped`: it was replaced at the server, or lost with the
+  one in front. This goes on until taking one out brings no other back. So **an entry is
+  `Accepted` only while a server lists its transaction**, and a payment whose transactions
+  the server all lost has none. An entry that was `Dropped` already and comes to count
+  again this way is taken out at once, without two more misses.
 - `rebroadcast_transaction` sends the same signed transaction again.
 
 The second request is for the history of one script of the transaction, one of the wallet's
@@ -374,7 +381,8 @@ and the signed transaction is gone, so the payment has to be made again. The rul
 payment is not paid twice (below) no longer knows it either.
 
 The same holds for a transaction the server accepted and later dropped from its mempool.
-A fee bump that is rejected, or dropped this way, puts the original payment back.
+A fee bump that is rejected puts the original payment back. One that is dropped does so
+only when a server lists the original.
 
 ### Dropped broadcasts
 
@@ -404,6 +412,7 @@ A `Dropped` entry ends in one of these ways:
 | What happens | The entry |
 |---|---|
 | a sync sees the transaction at the server again | `Accepted` |
+| a sync sees another transaction of its payment that spends one of its coins at the server | off the list, kept unlisted for the rule below; a lost fee bump of the listed transaction stays listed, since sending it again replaces that one |
 | the transaction confirms | off the list; the transaction is in `list_transactions` |
 | a fee bump of it, or a new send to its address that spends one of its coins, is accepted by a server | off the list: the new transaction is the payment's entry |
 | a transaction spending one of its coins, or a coin of a transaction it descends from, confirms | off the list, and deleted when that block is six deep |
@@ -455,11 +464,14 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   - `UnsettledBroadcastPaysAddress { txid }` when a transaction of the payment has no
     outcome yet: its broadcast is running, or it is `Unknown`. Its coins are spent as far
     as the wallet counts, so nothing can share them. **Sync and try again**; after two
-    syncs it is `Accepted` (the payment is made) or `Dropped`.
+    syncs a minute apart, or with a new block between them, it is `Accepted` (the payment
+    is made) or `Dropped`.
   - `DroppedBroadcastPaysAddress { txid }` when the coins of a dropped transaction are
     named away, spent, or held by a prepared send. Answer the entry first:
     `rebroadcast_transaction`, `bump_fee_by_rbf` or `dismiss_dropped_broadcast`.
-  `txid` is an entry of `list_pending_broadcasts` whenever the payment has one.
+  `txid` is an entry of `list_pending_broadcasts` whenever the payment has one that is
+  not `Accepted`. It is never an entry a server lists: that one belongs to a payment that
+  is settled, and nothing can be done with it.
 - So a second send to an address right after a first one whose answer was lost fails until
   a sync has settled the first, and of two sends to one address at the same moment one
   fails. A payment to an address whose earlier payment is `Accepted` or confirmed is a new
@@ -469,7 +481,10 @@ that is `Dropped`, one that a fee bump replaced. The rule:
 - A transaction that takes the place of earlier ones of its payment becomes the payment's
   only entry in `list_pending_broadcasts` once a server has accepted it. The earlier ones
   are kept, unlisted, and still count for the rule should the new one be dropped too.
-  When a server lists one of them again, it is tracked and listed again.
+  When a server lists one of them again, it is tracked and listed again, and the dropped
+  transactions of the payment on its coins leave the list in turn, also ones made after
+  it: none of them can be sent again or bumped over the listed one. A lost fee bump of
+  the listed transaction is the exception and stays listed.
 - `dismiss_dropped_broadcast` takes a transaction out of the rule, with the earlier ones
   of its payment that it took the place of. It also accepts the txid of an unlisted one.
 - A dropped transaction whose coin a payment to someone else took cannot confirm while
@@ -712,13 +727,30 @@ cargo test --lib modules::onchain_wallet
 ```
 
 `tests/payments.rs` checks the rule of "One payment, paid once" on random histories: sends,
-named coins, sends of everything, prepared sends, sends whose answer is awaited, fee bumps,
-rebroadcasts, dismissals, syncs and restarts, against a server that forgets transactions
-and gets them back and a miner that confirms anything ever handed over. A failure prints
-its seed and history. More histories:
+named coins, sends of everything, children, prepared sends and fee bumps, sends whose
+answer is awaited, writes that fail, a stop during a broadcast, fee bumps, rebroadcasts,
+dismissals, syncs, restarts and reorgs, against a server that forgets transactions and
+gets them back and a miner that confirms anything ever handed over, up to six blocks
+deep. Two oracles judge every new transaction. One takes a payment as settled from the
+wallet's list, as an app does. The other reads the fake server and chain alone: a payment
+no server listed for as many syncs as the wallet needs to drop a transaction, each a
+minute after the one before, is not settled whatever the wallet lists, with no margin on
+that number. After quiet syncs the list must say what the server has and a settled
+payment must leave a new send alone, and an app that does what each error says must get
+its payment out. A failure prints its seed, its history, the stored rows and the model.
+Transactions are not built the same way twice, so a seed repeats the calls, not the
+txids. More histories:
 
 ```bash
-cargo test --lib no_history_pays_a_payment_twice_long -- --ignored
+PAYMENTS_SEEDS=100000..100200 cargo test --lib no_history_pays_a_payment_twice_long -- --ignored
+```
+
+`tests/stress.rs` runs random calls from several tasks at once, with failing writes and a
+wallet stopped part way, and checks that the wallet settles and that the store holds what
+memory holds. More rounds:
+
+```bash
+STRESS_ROUNDS=12 cargo test --lib random_calls_from_several_tasks_keep_the_wallet_whole_long -- --ignored
 ```
 
 `tests/fee_rule.rs` checks the fee rule of "Replacing what a node may still hold" the same
@@ -743,3 +775,8 @@ bitcoind itself and fails without its setup: a node started with `persistmempool
 that a restart empties the mempool, and the restart command in
 `ONCHAIN_WALLET_RESTART_BITCOIND` (`docker restart bitcoin`). Skip it otherwise
 (`--skip node_restart`), and start the node with its usual arguments again afterwards.
+
+The tests pay from the node's own wallet. They mine 101 blocks for it only on a chain of
+fewer than 1,000 blocks: regtest halves the block reward every 150 blocks, so on an older
+chain mining adds no coins, and a node wallet that ran dry (`Insufficient funds` from
+`sendtoaddress`) needs a new chain.
