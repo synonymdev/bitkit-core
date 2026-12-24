@@ -35,7 +35,7 @@ use OnchainBroadcastRejection as Rejection;
 
 // ── What the histories reach ────────────────────────────────────────────
 
-const NAMES: [&str; 33] = [
+const NAMES: [&str; 35] = [
     "histories",
     "steps",
     "new_payment_ok",
@@ -56,6 +56,8 @@ const NAMES: [&str; 33] = [
     "restart_with_unsettled_payment",
     "restart_during_broadcast",
     "opened_without_a_type",
+    "away_audits",
+    "started_away",
     "type_removed",
     "server_changed",
     "awaited_rebroadcast_ok",
@@ -70,7 +72,7 @@ const NAMES: [&str; 33] = [
     "settled_addresses_quoted",
     "max_versions_of_one_payment",
 ];
-static COUNTS: [AtomicU64; 33] = [const { AtomicU64::new(0) }; 33];
+static COUNTS: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
 
 fn count(name: &str) {
     count_by(name, 1);
@@ -466,6 +468,10 @@ struct Options {
     strict_margin: u32,
     steps: usize,
     audit: bool,
+    /// The list and a new send are also checked while the Taproot type is away, and one
+    /// history in three starts with it away. Off for the kept seeds, whose histories
+    /// would not be the ones that found something otherwise.
+    away: bool,
 }
 
 struct Run {
@@ -673,6 +679,11 @@ impl Run {
             }
             self.model.update_liveness(&self.chain);
             self.sync(true, "unloaded").await;
+        }
+        if self.options.away && self.broken.is_none() {
+            if let Err(broken) = Box::pin(self.audit(true)).await {
+                self.broken = Some(format!("while the type is away: {broken}"));
+            }
         }
     }
 
@@ -949,7 +960,9 @@ impl Run {
     }
 
     /// The reporting check: after quiet syncs the wallet's list says what the server has.
-    async fn audit(&mut self) -> Result<(), String> {
+    /// With `away` the Taproot type is hidden, and `list_transactions` leaves out what only
+    /// that account sees.
+    async fn audit(&mut self, away: bool) -> Result<(), String> {
         for _ in 0..self.misses + 2 {
             if !self.sync(true, "audit").await {
                 return Ok(());
@@ -1029,6 +1042,10 @@ impl Run {
                      refused with {error:?}"
                 ));
             }
+        }
+        if away {
+            count("away_audits");
+            return Ok(());
         }
         let listed: HashMap<String, OnchainBroadcastState> = rows
             .iter()
@@ -1719,7 +1736,7 @@ impl Run {
                 if self.dice.one_in(2) {
                     self.insist(rate).await?;
                 } else if self.options.audit {
-                    self.audit().await?;
+                    self.audit(false).await?;
                 }
             }
             _ => {
@@ -1823,6 +1840,16 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
     };
     run.tune();
     count("histories");
+    if options.away && seed % 3 == 0 {
+        // The app turned the type off before the history starts. It is back at the
+        // first restart.
+        run.wallet
+            .clone()
+            .remove_address_type_from_monitor(Taproot)
+            .await
+            .unwrap();
+        count("started_away");
+    }
     let mut outcome = Ok(());
     for step in 0..options.steps {
         count("steps");
@@ -1840,7 +1867,7 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
         outcome = run.final_checks();
     }
     if outcome.is_ok() && options.audit {
-        outcome = run.audit().await;
+        outcome = run.audit(false).await;
     }
     if outcome.is_err() {
         // What the store holds, for whoever reads the failure.
@@ -1907,6 +1934,7 @@ const PROMISED: Options = Options {
     strict_margin: 0,
     steps: 70,
     audit: true,
+    away: true,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1940,6 +1968,8 @@ async fn no_history_pays_a_payment_twice_3() {
         ("insist_runs", 5),
         ("audits", 40),
         ("opened_without_a_type", 5),
+        ("away_audits", 20),
+        ("started_away", 10),
         ("type_removed", 20),
         ("server_changed", 20),
         ("awaited_rebroadcast_ok", 5),
@@ -1960,14 +1990,20 @@ async fn no_history_pays_a_payment_twice_3() {
 ///   taken out, and with it the transaction it spends from;
 /// - 320035: an account kept a transaction that had lost to a block only another
 ///   account knew of, and with it the dropped transactions it spends from;
-/// - 300265, 301057, 300826, 311067: other shapes of these.
+/// - 300265, 301057, 300826, 311067: other shapes of these;
+/// - 720044: a payment of a type that was turned off, in a block, was listed as dropped.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_histories_that_found_something_hold() {
+    let as_found = Options {
+        away: false,
+        ..PROMISED
+    };
     for seed in [
         2_038, 300_504, 310_124, 300_056, 310_259, 320_035, 300_265, 301_057, 300_826, 311_067,
     ] {
-        histories(seed, 1, PROMISED).await;
+        histories(seed, 1, as_found).await;
     }
+    histories(720_044, 1, PROMISED).await;
 }
 
 /// More histories, for a run after a change to how payments are guarded:

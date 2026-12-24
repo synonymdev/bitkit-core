@@ -34,6 +34,16 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
     // The rule the app runs with: a transaction is dropped at the second miss, a minute
     // after the first. Half the syncs below come that minute later.
     wallet.set_misses_before_drop_for_test(2);
+    // A second address type, which the tasks turn off and on.
+    wallet
+        .clone()
+        .add_address_type_to_monitor(OnchainAddressType::Taproot)
+        .await
+        .unwrap();
+    for _ in 0..5 {
+        fund_type(&wallet, &chain, OnchainAddressType::Taproot, 60_000).await;
+    }
+    wallet.clone().sync().await.unwrap();
     let mut handles = Vec::new();
     for task in 0..tasks {
         let wallet = wallet.clone();
@@ -59,7 +69,7 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                     3 => FakeBroadcast::Panic,
                     _ => FakeBroadcast::Accept,
                 };
-                match pick(18) {
+                match pick(19) {
                     0 | 1 => {
                         chain.plan_broadcasts(&[plan]);
                         if let Err(e) = wallet
@@ -176,6 +186,20 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                             note("send all", e);
                         }
                     }
+                    17 => {
+                        let taproot = OnchainAddressType::Taproot;
+                        let changed = if pick(2) == 0 {
+                            wallet
+                                .clone()
+                                .remove_address_type_from_monitor(taproot)
+                                .await
+                        } else {
+                            wallet.clone().add_address_type_to_monitor(taproot).await
+                        };
+                        if let Err(e) = changed {
+                            note("type", e);
+                        }
+                    }
                     16 => {
                         if let Err(e) = wallet.clone().new_address().await {
                             note("address", e);
@@ -227,6 +251,11 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
     };
     wallet.store_for_test().fail_writes(false);
     wallet.store_for_test().fail_commits(false);
+    // The type ends turned on, as the wallet opened from the store below has it.
+    let _ = wallet
+        .clone()
+        .add_address_type_to_monitor(OnchainAddressType::Taproot)
+        .await;
     chain.broadcast_plan.lock().unwrap().clear();
     wallet
         .clone()
@@ -332,7 +361,19 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
     let mut memory_txs = listed(&wallet).await;
     memory_txs.sort();
     let memory_retired = retired_rows(&wallet);
-    let (_copy, reopened) = open_copy_of(dir.path(), &chain);
+    let (copy, closed) = open_copy_of(dir.path(), &chain);
+    closed.clone().stop().await.unwrap();
+    drop(closed);
+    let mut both = config(OnchainAddressType::NativeSegwit);
+    both.address_types_to_monitor = vec![OnchainAddressType::Taproot];
+    let reopened = open_with(
+        copy.path(),
+        &chain,
+        MNEMONIC,
+        bitcoin::Network::Regtest,
+        both,
+    )
+    .unwrap();
     let mut disk_txs = listed(&reopened).await;
     disk_txs.sort();
     assert_eq!(pending(&reopened).await, memory_rows, "rows differ on disk");
