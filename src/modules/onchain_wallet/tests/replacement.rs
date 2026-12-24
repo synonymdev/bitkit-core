@@ -417,8 +417,8 @@ async fn a_payment_to_someone_else_leaves_the_coins_of_a_dropped_payment_alone()
     accepted(&paid);
     let replacement = chain.last_broadcast();
     assert!(fee_of(&chain, &replacement) >= fee_of(&chain, &dropped) + vsize(&replacement));
-    // The uncontested coin went in first, and the contested one made up the rest.
-    assert_eq!(replacement.input.len(), 2);
+    // The coin that brings most pays it alone.
+    assert_eq!(replacement.input.len(), 1);
 }
 
 #[tokio::test]

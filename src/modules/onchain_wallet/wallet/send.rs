@@ -1927,46 +1927,6 @@ impl OnchainWallet {
         false
     }
 
-    /// Puts `contested`, coins that transactions this wallet handed out also spend, in the
-    /// order a transaction that already spends `fixed` takes them: each time the coin
-    /// that adds least to what a node asks for the replacement, then the one that
-    /// brings most after its own fee. A small coin under a cheap transaction comes
-    /// before a large one under an expensive one.
-    fn cheapest_rivals_first(
-        rivals: &Rivals,
-        fixed: &[OutPoint],
-        mut contested: Vec<Coin>,
-        rate: FeeRate,
-    ) -> Vec<Coin> {
-        /// With more coins than this they are taken by what they bring.
-        const MAX_RANKED: usize = 24;
-        contested
-            .sort_by_key(|coin| (std::cmp::Reverse(coin.effective_value(rate)), coin.outpoint));
-        if contested.len() > MAX_RANKED {
-            return contested;
-        }
-        let beside = Beside::default();
-        let mut taken: Vec<OutPoint> = fixed.to_vec();
-        let mut ordered = Vec::with_capacity(contested.len());
-        while !contested.is_empty() {
-            let asked = |coin: &Coin| {
-                let with = taken.iter().copied().chain(std::iter::once(coin.outpoint));
-                rivals
-                    .floor(with, &beside)
-                    .map_or((0, 0), |floor| (floor.fee, floor.top_sat_per_kvb))
-            };
-            let next = contested
-                .iter()
-                .enumerate()
-                .min_by_key(|(position, coin)| (asked(coin), *position))
-                .map_or(0, |(position, _)| position);
-            let coin = contested.remove(next);
-            taken.push(coin.outpoint);
-            ordered.push(coin);
-        }
-        ordered
-    }
-
     /// [`Self::draft_payment_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
     /// lowest rate it can be made at.
     fn draft_payment(
@@ -2124,10 +2084,8 @@ impl OnchainWallet {
                 };
                 let confirmed = |offer: &Offer| offer.class == CoinClass::Confirmed;
                 // Of the coins a transaction of this wallet also spends, those that bring
-                // more than that transaction makes the payment pay, and the place of
-                // each among them: the ones that cost least to take first.
+                // less than that transaction makes the payment pay.
                 let mut not_worth: HashSet<OutPoint> = HashSet::new();
-                let mut place: HashMap<OutPoint, usize> = HashMap::new();
                 if offers.iter().any(|offer| offer.contested) {
                     let (base, contested): (Vec<&Offer>, Vec<&Offer>) = offers
                         .iter()
@@ -2141,7 +2099,7 @@ impl OnchainWallet {
                     };
                     let mut beside = forced.clone();
                     beside.extend(coins(&base));
-                    let (worth, left) = Self::worth_their_rivals(
+                    let (_, left) = Self::worth_their_rivals(
                         &rivals,
                         &view,
                         beside,
@@ -2150,19 +2108,6 @@ impl OnchainWallet {
                         rate,
                     );
                     not_worth.extend(left.iter().map(|coin| coin.outpoint));
-                    let fixed: Vec<OutPoint> = forced.iter().map(|coin| coin.outpoint).collect();
-                    let worth: Vec<Coin> = worth
-                        .into_iter()
-                        .filter(|coin| {
-                            rivals.spends(&coin.outpoint) && !fixed.contains(&coin.outpoint)
-                        })
-                        .collect();
-                    place.extend(
-                        Self::cheapest_rivals_first(&rivals, &fixed, worth, rate)
-                            .iter()
-                            .enumerate()
-                            .map(|(position, coin)| (coin.outpoint, position)),
-                    );
                 }
                 // The best set among `pool`, or whether coins that would have covered the
                 // amount were passed over for the unconfirmed chain before them.
@@ -2177,12 +2122,7 @@ impl OnchainWallet {
                         let mut order = among.to_vec();
                         order.sort_by_key(|offer| {
                             let coin = &offer.candidate.coin;
-                            (
-                                offer.contested,
-                                place.get(&coin.outpoint).copied().unwrap_or(0),
-                                std::cmp::Reverse(coin.effective_value(rate)),
-                                coin.outpoint,
-                            )
+                            (std::cmp::Reverse(coin.effective_value(rate)), coin.outpoint)
                         });
                         let mut order = order.into_iter();
                         let mut chain = Chain::new(&view);
@@ -2705,15 +2645,14 @@ impl OnchainWallet {
             .filter(|coin| coin.is_economical(rate))
             .collect();
         // One that another stored transaction spends would make that one a rival too:
-        // those come last, the ones that cost least to take first.
-        let (mut spare, contested): (Vec<Coin>, Vec<Coin>) = spare
-            .drain(..)
-            .partition(|coin| !rivals.spends(&coin.outpoint));
-        spare.sort_by_key(|coin| (std::cmp::Reverse(coin.value()), coin.outpoint));
-        let fixed: Vec<OutPoint> = inputs.iter().map(|coin| coin.outpoint).collect();
-        spare.extend(Self::cheapest_rivals_first(
-            &rivals, &fixed, contested, rate,
-        ));
+        // those come last.
+        spare.sort_by_key(|coin| {
+            (
+                rivals.spends(&coin.outpoint),
+                std::cmp::Reverse(coin.value()),
+                coin.outpoint,
+            )
+        });
         // Without an output to take the fee from and without a coin to add, the
         // transaction has nothing a bump could use. With coins that did not reach, it is
         // the funds that are short.

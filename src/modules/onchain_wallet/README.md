@@ -623,9 +623,10 @@ Which coins a call takes depends on the rate: coins drop out and change disappea
 rate goes up. So the wallet tries the rates on a ladder of eighths between the rate asked
 for and the first one that worked, and then the rates around the lowest of them. A rate
 that works only in a window narrower than a step of that ladder can be missed. A payment whose coins cannot pay what the transactions
-on them ask at any rate takes another coin. Among coins that lost transactions also spend,
-the ones that cost least to replace come first. With other coins to choose from, a lower
-rate may still be possible with `utxos_to_spend`.
+on them ask at any rate takes another coin. In step 4 the coins that bring most after
+their own fee come first, whether a lost transaction spends them or not, so the payment
+takes as few coins as pay it. With other coins to choose from, a lower rate may still be
+possible with `utxos_to_spend`.
 
 With `utxos_to_spend`, and in a send of everything that the rule does not force, the
 wallet does not check that a replacement adds no unconfirmed coin. A node that still
