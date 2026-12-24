@@ -129,6 +129,25 @@ impl Rivals {
         self.by_coin.contains_key(outpoint)
     }
 
+    /// Whether every rival that spends one of `inputs` also spends an output of each of
+    /// the transactions `parents`. Nodes do not let a replacement spend an unconfirmed
+    /// coin unless a transaction it replaces spent from the same transaction, and a node
+    /// can hold any one of the rivals without the others.
+    pub(super) fn all_spend_from(
+        &self,
+        inputs: impl Iterator<Item = OutPoint>,
+        parents: &[Txid],
+    ) -> bool {
+        self.direct(inputs)
+            .iter()
+            .filter_map(|at| self.rows.get(*at))
+            .all(|rival| {
+                parents
+                    .iter()
+                    .all(|parent| rival.inputs.iter().any(|outpoint| outpoint.txid == *parent))
+            })
+    }
+
     /// The coins among `coins` that a rival spends, in groups: two coins are in one group
     /// when a rival spends both, or when the rivals on them share another coin or spend
     /// from one another. What a group costs to spend is one question; coins of different

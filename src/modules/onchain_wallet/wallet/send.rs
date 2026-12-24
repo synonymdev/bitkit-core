@@ -1952,13 +1952,16 @@ impl OnchainWallet {
     ///    step 1 when both pay: the fee of each, plus what it would cost to bring the
     ///    transactions before the change to the rate, and the cheaper is taken.
     /// 3. Unconfirmed coins of others, when the wallet spends those at all.
-    /// 4. Confirmed coins that a transaction this wallet handed out earlier also spends,
-    ///    one a sync dropped or the app dismissed. A node that kept that one asks the
-    ///    payment to replace it, so these come last, and only with confirmed coins: nodes
-    ///    do not let a replacement add unconfirmed ones.
+    /// 4. Coins that a transaction this wallet handed out earlier also spends, one a sync
+    ///    dropped or the app dismissed. A node that kept that one asks the payment to
+    ///    replace it, so these come last, and with confirmed coins only beside them:
+    ///    nodes do not let a replacement add an unconfirmed coin. An unconfirmed coin
+    ///    that the earlier transaction spent is none it adds, and is taken while every
+    ///    earlier transaction on the payment's coins spent from the same transaction:
+    ///    a node can hold any one of them without the others.
     ///
     /// A payment to an address of an unsettled payment has to spend a coin of it, and
-    /// adds confirmed coins only, as in step 4.
+    /// adds coins as in step 4.
     ///
     /// In a step two sets are laid out and the one with the lower fee is taken: the coins
     /// that bring most after their own fee, as few as pay the amount, and the set Branch
@@ -2085,7 +2088,7 @@ impl OnchainWallet {
                 if offers.iter().any(|offer| offer.contested) {
                     let (base, contested): (Vec<&Offer>, Vec<&Offer>) = offers
                         .iter()
-                        .filter(|offer| confirmed(offer))
+                        .filter(|offer| confirmed(offer) || offer.contested)
                         .partition(|offer| !offer.contested);
                     let coins = |offers: &[&Offer]| -> Vec<Coin> {
                         offers
@@ -2139,6 +2142,10 @@ impl OnchainWallet {
                     let mut inputs = forced.clone();
                     let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
                     let mut passed_over = 0u64;
+                    // The transactions whose unconfirmed outputs were taken from the pool,
+                    // kept when the set can have a rival on it.
+                    let replaces = !forced.is_empty() || pool.iter().any(|offer| offer.contested);
+                    let mut unconfirmed_parents: Vec<Txid> = Vec::new();
                     // The first set that pays the amount, kept in case no larger one
                     // pays what the rivals on its coins ask either.
                     let mut short_of_rivals: Option<(Vec<Coin>, Plan)> = None;
@@ -2173,9 +2180,34 @@ impl OnchainWallet {
                         match order.next() {
                             Some(offer) => {
                                 let coin = &offer.candidate.coin;
+                                // A replacement must not add an unconfirmed coin: with
+                                // this coin, every rival on the set has to have spent
+                                // from the parents of its unconfirmed ones.
+                                let checked = replaces && (offer.contested || !confirmed(offer));
+                                let mut parents = Vec::new();
+                                if checked {
+                                    parents.clone_from(&unconfirmed_parents);
+                                    if !confirmed(offer) {
+                                        parents.push(coin.outpoint.txid);
+                                    }
+                                }
+                                let adds_none = parents.is_empty()
+                                    || rivals.all_spend_from(
+                                        inputs
+                                            .iter()
+                                            .map(|taken| taken.outpoint)
+                                            .chain(std::iter::once(coin.outpoint)),
+                                        &parents,
+                                    );
+                                if !adds_none {
+                                    continue;
+                                }
                                 if chain.take(coin.outpoint.txid) {
                                     value = value.saturating_add(coin.value());
                                     inputs.push(coin.clone());
+                                    if checked {
+                                        unconfirmed_parents = parents;
+                                    }
                                 } else {
                                     passed_over = passed_over.saturating_add(coin.value());
                                 }
@@ -2251,7 +2283,8 @@ impl OnchainWallet {
                     && (!forced.is_empty() || offers.iter().any(|offer| offer.contested))
                 {
                     match pay_from(pool(&|offer| {
-                        confirmed(offer) && !not_worth.contains(&offer.candidate.coin.outpoint)
+                        (confirmed(offer) || offer.contested)
+                            && !not_worth.contains(&offer.candidate.coin.outpoint)
                     })) {
                         Ok(set) => found = Some(set),
                         Err(by_chain) => chain_full |= by_chain,

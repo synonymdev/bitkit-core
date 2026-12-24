@@ -1332,3 +1332,178 @@ async fn a_payment_no_rate_makes_fails_for_its_funds_and_names_no_rate() {
         .await
         .unwrap();
 }
+
+/// A wallet with a confirmed coin of 200,000 and the unconfirmed change of a payment a
+/// server has. Returns the wallet, the change and the confirmed coin.
+async fn with_change_and_a_confirmed_coin(
+    dir: &std::path::Path,
+    chain: &Arc<FakeChain>,
+) -> (Arc<OnchainWallet>, OnchainOutPoint, OnchainOutPoint) {
+    let wallet = funded(dir, chain, &[1_000_000, 200_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x41), 100_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    let coins = spendable(&wallet).await;
+    assert_eq!(coins.len(), 2);
+    let change = coins.iter().find(|coin| !coin.is_confirmed).map(outpoint);
+    let confirmed = coins.iter().find(|coin| coin.is_confirmed).map(outpoint);
+    (wallet, change.unwrap(), confirmed.unwrap())
+}
+
+/// Sends everything of `coins` to `address`, at the rate the call names when the one
+/// asked for is too low, and has the server lose it.
+async fn lose_a_send_of(
+    wallet: &Arc<OnchainWallet>,
+    chain: &Arc<FakeChain>,
+    address: String,
+    coins: &[&OnchainOutPoint],
+) {
+    let coins: Vec<OnchainOutPoint> = coins.iter().map(|coin| (*coin).clone()).collect();
+    let send = |at: OnchainFeeRate| {
+        wallet
+            .clone()
+            .send_all_to_address(address.clone(), at, Some(coins.clone()))
+    };
+    let sent = match send(rate(1)).await {
+        Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
+            send(kwu(min_sat_per_kwu)).await
+        }
+        other => other,
+    };
+    let sent = accepted(&sent.unwrap());
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_change_a_lost_payment_spent_pays_someone_else() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x41), 100_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    // A second payment from the change, which the server loses.
+    let second = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x42), 50_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(second);
+    wallet.clone().sync().await.unwrap();
+    let coins = spendable(&wallet).await;
+    assert_eq!(coins.len(), 1);
+    assert!(!coins[0].is_confirmed);
+
+    // The change is the wallet's whole balance. A payment to someone else replaces the
+    // lost one for a node that kept it, and the change is no unconfirmed coin it adds:
+    // the lost payment spent it.
+    let min = min_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(address_of(0x43), 30_000, rate(2), None)
+            .await
+            .unwrap_err(),
+    );
+    assert_one_sat_per_vbyte_above(min, 500);
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(address_of(0x43), 30_000, kwu(min), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs(), vec![outpoint(&coins[0])]);
+    accepted(&prepared.broadcast().await.unwrap());
+}
+
+#[tokio::test]
+async fn unconfirmed_change_is_not_added_beside_a_rival_that_did_not_spend_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, change, confirmed) = with_change_and_a_confirmed_coin(dir.path(), &chain).await;
+    // Two lost sends, one on each coin.
+    lose_a_send_of(&wallet, &chain, address_of(0x44), &[&confirmed]).await;
+    lose_a_send_of(&wallet, &chain, address_of(0x42), &[&change]).await;
+    assert_eq!(spendable(&wallet).await.len(), 2);
+
+    // A payment that needs both coins would replace both sends. A node that kept only
+    // the one on the confirmed coin sees the change as an unconfirmed coin the
+    // replacement adds, and refuses it: the two are not spent together.
+    assert_eq!(
+        wallet
+            .clone()
+            .prepare_send_to_address(address_of(0x43), 1_000_000, rate(5), None)
+            .await
+            .err(),
+        Some(OnchainWalletError::InsufficientFunds)
+    );
+    // An amount the change pays is paid from it alone.
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(address_of(0x43), 500_000, rate(5), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs(), vec![change.clone()]);
+    prepared.cancel().await.unwrap();
+    // Named, they are spent as named.
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(
+            address_of(0x43),
+            1_000_000,
+            rate(5),
+            Some(vec![change, confirmed]),
+        )
+        .await
+        .unwrap();
+    prepared.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn unconfirmed_change_is_added_when_every_rival_on_the_coins_spent_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, change, confirmed) = with_change_and_a_confirmed_coin(dir.path(), &chain).await;
+    // A lost send of the change, and a lost send of both coins.
+    lose_a_send_of(&wallet, &chain, address_of(0x42), &[&change]).await;
+    lose_a_send_of(&wallet, &chain, address_of(0x45), &[&change, &confirmed]).await;
+    assert_eq!(spendable(&wallet).await.len(), 2);
+
+    // Whichever of the two a node kept spent the change: a payment from both coins
+    // adds no unconfirmed coin to either.
+    let pay = |at: OnchainFeeRate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(address_of(0x43), 1_000_000, at, None)
+    };
+    let min = min_rate(pay(rate(1)).await.err().unwrap());
+    let prepared = pay(kwu(min)).await.unwrap();
+    let mut inputs = prepared.inputs();
+    inputs.sort_by_key(|coin| (coin.txid.clone(), coin.vout));
+    let mut both = vec![change.clone(), confirmed.clone()];
+    both.sort_by_key(|coin| (coin.txid.clone(), coin.vout));
+    assert_eq!(inputs, both);
+    prepared.cancel().await.unwrap();
+
+    // A third lost send, of the confirmed coin alone, did not spend it.
+    lose_a_send_of(&wallet, &chain, address_of(0x46), &[&confirmed]).await;
+    assert_eq!(
+        pay(rate(1)).await.err(),
+        Some(OnchainWalletError::InsufficientFunds)
+    );
+}
