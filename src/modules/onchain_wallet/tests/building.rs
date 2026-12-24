@@ -1753,6 +1753,22 @@ async fn own_change_behind_a_slow_transaction_is_weighed_against_the_confirmed_c
         .iter()
         .all(|input| input.previous_output.txid != first));
 
+    // 14,000 takes two confirmed coins, about 4,800 sats of fees. From the change it is
+    // one input and 2,800, but with the 2,700 the slow transaction lacks it is dearer: the
+    // confirmed coins pay.
+    let middle = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x46), 14_000, rate(20), None)
+            .await
+            .unwrap(),
+    );
+    let middle_tx = chain.tx(middle).unwrap();
+    assert!(middle_tx
+        .input
+        .iter()
+        .all(|input| input.previous_output.txid != first));
+
     // 350,000 takes about forty of the small coins, 57,000 sats of fees. From the change
     // it is one input, and bringing the slow transaction to 20 sat/vB would cost about
     // 2,700 more: far cheaper, so the change pays.
