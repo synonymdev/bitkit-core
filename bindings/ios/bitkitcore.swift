@@ -29522,8 +29522,9 @@ public enum OnchainWalletError: Swift.Error {
      */
     case TransactionMayFundChannel
     /**
-     * The send would spend unconfirmed coins whose chain of unconfirmed transactions is
-     * as long as nodes relay. Wait for a confirmation, or name confirmed outputs.
+     * The coins that would pay the send are unconfirmed, at the end of a chain of
+     * unconfirmed transactions as long as nodes relay. Wait for a confirmation, or name
+     * confirmed outputs. An amount those coins would not pay either is `InsufficientFunds`.
      */
     case TooManyUnconfirmedAncestors
     /**
@@ -29551,7 +29552,11 @@ public enum OnchainWalletError: Swift.Error {
      */
     case UneconomicalOutputs
     /**
-     * A replacement must pay at least `min_sat_per_kwu`.
+     * The transaction would spend a coin that a transaction this wallet handed out
+     * earlier spends too, and a node that kept that one takes the new one only at
+     * `min_sat_per_kwu` or more. From every call that builds or quotes a transaction,
+     * not only from a fee bump. The wallet never pays more than the rate it is asked
+     * for: ask again with this rate.
      */
     case ReplacementFeeTooLow(minSatPerKwu: UInt64
     )
