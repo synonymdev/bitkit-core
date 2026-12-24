@@ -1244,14 +1244,22 @@ impl<'a, 'b> Chain<'a, 'b> {
 /// that is not in a block and did not lose to one that is. A dismissed one counts too: the
 /// wallet gave it up, a node that kept it did not. `also` is a transaction without a
 /// stored row, with its fee: one being replaced that this wallet did not broadcast.
-fn rivals(state: &WalletState, also: Option<(&Transaction, u64)>) -> Rivals {
+///
+/// Where a transaction stands is asked of `view`, for tracked and retired rows alike: a
+/// retired row keeps no record of it, and a tracked row's is as old as the last sync.
+fn rivals(state: &WalletState, view: &Counted<'_>, also: Option<(&Transaction, u64)>) -> Rivals {
     Rivals::new(
         state
             .sends
             .broadcasts
             .values()
             .chain(state.sends.retired.values().map(|retired| &retired.row))
-            .filter(|row| !row.confirmed && !row.conflicted)
+            .filter(|row| {
+                !matches!(
+                    tx_state(view, &row.tx),
+                    TxState::Confirmed | TxState::Conflicted { confirmed: true }
+                )
+            })
             .map(|row| (row.tx.as_ref(), row.fee_sats))
             .chain(also),
     )
@@ -1774,7 +1782,8 @@ impl OnchainWallet {
             script_pubkey: recipient.clone(),
         }];
         let (change_script, account, index) = self.next_change(state);
-        let rivals = rivals(state, None);
+        let view = Counted::new(&state.aggregate);
+        let rivals = rivals(state, &view, None);
         // Where the change sits says nothing about which output it is.
         let change_at = usize::from(rand::random::<bool>());
         let layout = |inputs: &[Coin]| {
@@ -1786,7 +1795,6 @@ impl OnchainWallet {
                 rate,
             )
         };
-        let view = Counted::new(&state.aggregate);
 
         let (must_spend, _) = Self::coins_of_unsettled_payments(
             state,
@@ -2087,7 +2095,7 @@ impl OnchainWallet {
         };
         let plan = build::plan(&inputs, &[], Remainder::Required(destination), 0, rate)
             .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
-        let replaced_fee = Self::fee_to_beat(&rivals(state, None), &inputs, rate, &plan)?;
+        let replaced_fee = Self::fee_to_beat(&rivals(state, &view, None), &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -2248,7 +2256,8 @@ impl OnchainWallet {
         // A node may hold another transaction this wallet handed out that spends one of
         // these coins: an earlier bump that a sync dropped, say. The replacement has to
         // beat the best paid of them, or that node refuses it.
-        let rivals = rivals(state, Some((&original, original_fee)));
+        let view = Counted::new(&state.aggregate);
+        let rivals = rivals(state, &view, Some((&original, original_fee)));
         let replaced_rate = rivals
             .floor(original_inputs.iter().copied())
             .map_or(rate_of(original_fee, original.weight().to_wu()), |floor| {
@@ -2395,7 +2404,8 @@ impl OnchainWallet {
         if inputs.is_empty() {
             return Err(OnchainWalletError::NoSpendableOutputs);
         }
-        Chain::new(&Counted::new(&state.aggregate)).take_all(&inputs)?;
+        let view = Counted::new(&state.aggregate);
+        Chain::new(&view).take_all(&inputs)?;
         // An output that costs more to spend than it holds would lower what the child has
         // left to pay with.
         let inputs: Vec<Coin> = inputs
@@ -2424,7 +2434,7 @@ impl OnchainWallet {
         };
         let plan = build::plan(&inputs, &[], Remainder::Required(&remainder), 0, rate)
             .map_err(|_| OnchainWalletError::InsufficientFunds)?;
-        let replaced_fee = Self::fee_to_beat(&rivals(state, None), &inputs, rate, &plan)?;
+        let replaced_fee = Self::fee_to_beat(&rivals(state, &view, None), &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,

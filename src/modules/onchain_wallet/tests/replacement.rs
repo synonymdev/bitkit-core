@@ -661,3 +661,159 @@ async fn a_prepared_fee_bump_whose_original_got_a_child_names_the_child() {
     assert_eq!(chain.broadcast_count(), broadcasts);
     assert_eq!(rows(&wallet), "accepted:cpfp:1,accepted:send:1");
 }
+
+/// What the store keeps of the transactions that are tracked no more, oldest first.
+fn kept(wallet: &Arc<OnchainWallet>) -> String {
+    wallet.store_for_test().query_for_test(
+        "SELECT COALESCE(group_concat(state || ':' || kind, ','), '')
+         FROM (SELECT * FROM broadcasts WHERE state IN ('retired', 'dismissed') ORDER BY rowid)",
+    )
+}
+
+#[tokio::test]
+async fn a_dismissed_transaction_that_lost_to_a_block_is_no_rival_from_that_block_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000, 100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    // A send of everything at 80 sat/vB that the server loses, and the user dismisses.
+    let all = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(address_of(0x51), rate(80), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(all);
+    wallet.clone().sync().await.unwrap();
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(all.to_string())
+        .await
+        .unwrap();
+    assert_eq!(kept(&wallet), "dismissed:send_all");
+
+    // While it can confirm, a payment from one of its coins has to beat it.
+    let second = Some(vec![outpoint(&coins[1])]);
+    let quote = |coin: Option<Vec<OnchainOutPoint>>| {
+        wallet
+            .clone()
+            .calculate_total_fee(address_of(0x53), 10_000, rate(1), coin)
+    };
+    assert!(min_rate(quote(second.clone()).await.unwrap_err()) > 20_000);
+
+    // A payment from the first coin replaces it and confirms: it can confirm no more.
+    let first = Some(vec![outpoint(&coins[0])]);
+    let min = min_rate(quote(first.clone()).await.unwrap_err());
+    let paid = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x52), 10_000, kwu(min), first)
+            .await
+            .unwrap(),
+    );
+    chain.confirm(paid);
+    wallet.clone().sync().await.unwrap();
+    // The row is kept while the block can be undone, and from the first block on the
+    // other two coins are spent at the rate asked for.
+    for _ in 0..3 {
+        assert_eq!(kept(&wallet), "dismissed:send_all");
+        let fee = quote(second.clone()).await.unwrap();
+        assert!(fee < 200, "{fee}");
+        let everything = wallet
+            .clone()
+            .quote_send_all(address_of(0x54), rate(1), None)
+            .await
+            .unwrap();
+        assert!(everything.fee_sats < 400, "{everything:?}");
+        chain.mine();
+        wallet.clone().sync().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_retired_fee_bump_that_lost_to_a_block_is_no_rival_from_that_block_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 400_000, 300_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let of = |sats: u64| -> Vec<OnchainOutPoint> {
+        coins
+            .iter()
+            .filter(|coin| coin.value_sats == sats)
+            .map(outpoint)
+            .collect()
+    };
+    // A payment that leaves little change, so that a fee bump has to add a coin.
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x61), 49_000, rate(1), Some(of(50_000)))
+            .await
+            .unwrap(),
+    );
+    let original = chain.last_broadcast();
+    wallet.clone().sync().await.unwrap();
+    // The fee bump at 60 sat/vB adds the largest coin.
+    let bump = accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), rate(60))
+            .await
+            .unwrap(),
+    );
+    let bump_tx = chain.last_broadcast();
+    assert_eq!(bump_tx.input.len(), 2);
+    let added = bump_tx
+        .input
+        .iter()
+        .map(|input| input.previous_output)
+        .find(|outpoint| !inputs(&original).contains(outpoint))
+        .unwrap();
+    assert_eq!(named(&[added]), Some(of(400_000)));
+    wallet.clone().sync().await.unwrap();
+    // A second bump takes its place on the server, so the first is tracked no more.
+    let second = accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(bump.to_string(), rate(80))
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(kept(&wallet), "retired:send,retired:rbf");
+    // The server loses the second, and a node that kept the original relays it back.
+    chain.drop_tx(second);
+    assert!(chain.relay(&original));
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+
+    // While the bumps can confirm, a payment from the coin they added has to beat them.
+    let quote = || {
+        wallet
+            .clone()
+            .calculate_total_fee(address_of(0x62), 350_000, rate(1), Some(of(400_000)))
+    };
+    assert!(min_rate(quote().await.unwrap_err()) > 15_000);
+
+    // The original confirms: neither bump can confirm any more, and the row of the first
+    // is kept while the block can be undone.
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    for _ in 0..3 {
+        assert!(kept(&wallet).contains("retired:rbf"), "{}", kept(&wallet));
+        let fee = quote().await.unwrap();
+        assert!(fee < 200, "{fee}");
+        let everything = wallet
+            .clone()
+            .quote_send_all(address_of(0x63), rate(1), None)
+            .await
+            .unwrap();
+        assert!(everything.fee_sats < 300, "{everything:?}");
+        chain.mine();
+        wallet.clone().sync().await.unwrap();
+    }
+}
