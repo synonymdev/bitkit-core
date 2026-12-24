@@ -4443,7 +4443,9 @@ impl OnchainWallet {
                 .and_then(|draft| draft.check_weight().map(|()| draft.plan.fee));
             match fee {
                 // As ldk-node: an amount the balance covers but not with its fee on top is
-                // a "send everything", and costs what that costs.
+                // a "send everything", and costs what that costs. An amount below what
+                // that delivers is no such amount: the payment failed for which coins go
+                // together, and the send of everything would not be the same payment.
                 Err(OnchainWalletError::InsufficientFunds) if chosen.is_none() => {
                     let spendable: u64 = self
                         .spendable_coins(state)
@@ -4455,6 +4457,9 @@ impl OnchainWallet {
                     }
                     let draft = self.draft_drain(state, &recipient, rate, None)?;
                     draft.check_weight()?;
+                    if amount_sats <= draft.recipient_amount() {
+                        return Err(OnchainWalletError::InsufficientFunds);
+                    }
                     Ok(draft.plan.fee)
                 }
                 other => other,
