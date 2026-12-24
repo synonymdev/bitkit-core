@@ -1881,3 +1881,47 @@ async fn a_chain_that_is_full_is_named_only_when_its_coins_would_have_paid() {
             .unwrap(),
     );
 }
+
+/// A payment that needs a coin a lost transaction spent takes it with as few of the
+/// other coins as pay the amount, not with every one of them.
+#[tokio::test]
+async fn a_payment_onto_a_coin_of_a_lost_transaction_takes_as_few_coins_as_pay_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut coins = vec![1_000_000u64; 100];
+    coins.push(50_000_000);
+    let wallet = funded(dir.path(), &chain, &coins).await;
+    wallet.set_eviction_grace_for_test(0);
+    let all = spendable(&wallet).await;
+    let big = all
+        .iter()
+        .find(|coin| coin.value_sats == 50_000_000)
+        .unwrap();
+    let sent = wallet
+        .clone()
+        .send_to_address(
+            address_of(0x51),
+            100_000,
+            rate(50),
+            Some(vec![outpoint(big)]),
+        )
+        .await
+        .unwrap();
+    chain.drop_tx(txid(&sent));
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    // More than the hundred small coins hold: the large one has to go in.
+    let amount = 100_500_000u64;
+    let prepared = at_the_rate_named(rate(1), |rate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(recipient(), amount, rate, None)
+    })
+    .await
+    .unwrap();
+    let inputs = prepared.inputs();
+    assert!(inputs.contains(&outpoint(big)));
+    // The large coin, fifty-one of the others for the amount, and one for the fee.
+    assert!(inputs.len() <= 53, "{} inputs", inputs.len());
+    prepared.cancel().await.unwrap();
+}
