@@ -58,11 +58,10 @@ pub(super) const DEFAULT_PREPARED_TTL_SECS: u64 = 600;
 pub(super) const DEFAULT_EVICTION_GRACE_SECS: u64 = 30;
 /// How many syncs must find the server without a tracked transaction before it
 /// is dropped. They need not follow each other, and the second counts only after
-/// [`MISS_GAP_SECS`] or a new block.
+/// [`MISS_GAP_SECS`].
 pub(super) const DEFAULT_MISSES_BEFORE_DROP: u32 = 2;
-/// How far apart two syncs that miss a transaction have to be for the second to drop it,
-/// unless a block came in between. A server that was restarted has its mempool back by
-/// then, or has a new block to show for the time.
+/// How far apart two syncs that miss a transaction have to be for the second to drop it.
+/// A server that was restarted has its mempool back by then.
 const MISS_GAP_SECS: u64 = 60;
 /// How long a broadcast with no known outcome must be untouched before it can be
 /// dismissed: two weeks, after which nodes drop an unconfirmed transaction by default.
@@ -116,9 +115,10 @@ pub(super) struct SendBook {
     /// fee bump replaced, one the app dismissed. The change address of each stays taken,
     /// and one that was not dismissed still counts as a version of its payment.
     retired: HashMap<Txid, RetiredRow>,
-    /// The tracked transactions a sync found the server without, each with when that was.
-    /// A sync drops one only when an earlier sync missed it too, long enough before.
-    missed: HashMap<Txid, Miss>,
+    /// The tracked transactions a sync found the server without, each with the time of
+    /// the first such sync. A sync drops one only when an earlier sync missed it too,
+    /// long enough before.
+    missed: HashMap<Txid, u64>,
     /// Row changes a failed write left behind. They go out with the next write, in order.
     unwritten: Vec<BroadcastWrite>,
     /// How many broadcasts are handing each transaction to a server right now. A count,
@@ -128,14 +128,6 @@ pub(super) struct SendBook {
     unreported: Vec<SendEffect>,
     #[cfg(test)]
     reported_for_test: Vec<SendEffect>,
-}
-
-/// The first sync that found the server without a tracked transaction.
-#[derive(Debug, Clone, Copy)]
-struct Miss {
-    at: u64,
-    /// The height of the chain then.
-    tip: u32,
 }
 
 /// [`SendBook::mark`].
@@ -4251,11 +4243,10 @@ impl OnchainWallet {
     }
 
     /// Of the transactions a sync found the server without, the ones an earlier sync missed
-    /// too, at least [`MISS_GAP_SECS`] before or before the block that is the tip now. One
-    /// sync is not enough to drop a payment and free its coins, and neither are two right
-    /// after each other: a server that was just restarted has an empty mempool for a
-    /// moment. `seen` are the transactions this sync found the server with, and `tip` is
-    /// the height the sync brings.
+    /// too, at least [`MISS_GAP_SECS`] before. One sync is not enough to drop a payment
+    /// and free its coins, and neither are two right after each other: a server that was
+    /// just restarted has an empty mempool for a moment. `seen` are the transactions this
+    /// sync found the server with.
     ///
     /// A miss is kept until the transaction is seen again or dropped. A sync that did not
     /// ask about it, because it asks about a few per sync, says nothing either way.
@@ -4264,28 +4255,26 @@ impl OnchainWallet {
         state: &mut WalletState,
         lost: HashSet<Txid>,
         seen: &HashSet<Txid>,
-        tip: u32,
     ) -> HashSet<Txid> {
         let needed = self.misses_before_drop.load(Ordering::Acquire);
         let now = now_secs();
-        let tip = tip.max(tip_height(&state.aggregate));
         let missed = &mut state.sends.missed;
         missed.retain(|txid, _| !seen.contains(txid));
         let mut twice = HashSet::new();
         for txid in lost {
             // A clock that was set back would make the wait for the second miss as long
             // as the step back: the miss counts from now instead.
-            if let Some(miss) = missed.get_mut(&txid) {
-                miss.at = miss.at.min(now);
+            if let Some(at) = missed.get_mut(&txid) {
+                *at = (*at).min(now);
             }
             let again = missed
                 .get(&txid)
-                .is_some_and(|miss| now.saturating_sub(miss.at) >= MISS_GAP_SECS || tip > miss.tip);
+                .is_some_and(|at| now.saturating_sub(*at) >= MISS_GAP_SECS);
             if needed <= 1 || again {
                 missed.remove(&txid);
                 twice.insert(txid);
             } else {
-                missed.entry(txid).or_insert(Miss { at: now, tip });
+                missed.entry(txid).or_insert(now);
             }
         }
         twice
@@ -4855,8 +4844,8 @@ impl OnchainWallet {
     /// stopped wallet has none.
     pub(in super::super) fn age_misses_for_test(&self, secs: u64) {
         let aged = self.with_state(|state| {
-            for miss in state.sends.missed.values_mut() {
-                miss.at = miss.at.saturating_sub(secs);
+            for at in state.sends.missed.values_mut() {
+                *at = at.saturating_sub(secs);
             }
             Ok(())
         });
@@ -4871,8 +4860,8 @@ impl OnchainWallet {
     /// much leaves them.
     pub(in super::super) fn postdate_misses_for_test(&self, secs: u64) {
         self.with_state(|state| {
-            for miss in state.sends.missed.values_mut() {
-                miss.at = miss.at.saturating_add(secs);
+            for at in state.sends.missed.values_mut() {
+                *at = at.saturating_add(secs);
             }
             Ok(())
         })

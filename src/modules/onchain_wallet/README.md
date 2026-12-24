@@ -349,11 +349,9 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
 - A sync whose server lists no such transaction marks it `Dropped` and frees its inputs only
   when the server confirms that in a second request, the last broadcast attempt ended
   30 seconds ago or more, none runs or started during the sync, **and an earlier sync
-  missed the transaction too, at least 60 seconds before or before the block this sync
-  brings**. Until then it stays. A server that was just restarted has an empty mempool for
+  missed the transaction too, at least 60 seconds before**. Until then it stays. A server that was just restarted has an empty mempool for
   a moment: one sync against it frees no coin, and neither do two right after each other,
-  as when the app comes to the foreground and the user refreshes. A new block that the
-  server shows without the transaction says its mempool is not merely loading. The first
+  as when the app comes to the foreground and the user refreshes. The first
   miss is kept until the server lists the transaction again or the wallet drops it, also
   through syncs that did not ask about it. A broadcast or rebroadcast of the transaction
   that the server accepts forgets it, and `set_electrum_server` with another server
@@ -505,7 +503,7 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   - `UnsettledBroadcastPaysAddress { txid }` when a transaction of the payment has no
     outcome yet: its broadcast is running, or it is `Unknown`. Its coins are spent as far
     as the wallet counts, so nothing can share them. **Sync and try again**; after two
-    syncs a minute apart, or with a new block between them, it is `Accepted` (the payment
+    syncs a minute apart it is `Accepted` (the payment
     is made) or `Dropped`.
   - `DroppedBroadcastPaysAddress { txid }` when the coins of a dropped transaction are
     named away, spent, or held by a prepared send. Answer the entry first:
