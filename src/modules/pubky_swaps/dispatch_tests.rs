@@ -315,6 +315,9 @@ fn a_quote_is_priced_and_a_wrong_or_costly_one_refused() {
     ] {
         refused(changed("to", json!(to)), "delivers to");
     }
+    for profiles in [json!([]), json!(["taproot_boltz"])] {
+        refused(changed("lock_profiles", profiles), "no p2wsh");
+    }
     for blocks in [0, 71, 289, u64::MAX] {
         refused(
             changed("htlc_timeout_blocks", json!(blocks)),
@@ -460,8 +463,15 @@ fn a_preimage_that_may_be_public_is_claimed_past_the_window() {
         ));
     }
     saved.published = true;
-    let sent = standing(own, Default::default(), Some(&saved));
+    let sent = standing(own.clone(), Default::default(), Some(&saved));
     assert!(matches!(step(sent, 0, TIMEOUT), Next::Claim { .. }));
+    // It can still pay the payee, so a payment that failed back doesn't end it.
+    let returned = PubkySwapClaimFacts {
+        payment_failed: true,
+        ..Default::default()
+    };
+    let sent = standing(own, returned, Some(&saved));
+    assert!(matches!(step(sent, 999, TIP), Next::Claim { .. }));
 }
 
 #[test]
@@ -484,6 +494,21 @@ fn a_returned_payment_or_a_doubtful_record_stops_a_first_claim() {
         let doubt = standing(json!({ flag: true }), Default::default(), None);
         let ask = Next::Report(PubkySwapDispatchState::NeedsConfirmation);
         assert_eq!(step(doubt, 999, TIP), ask);
+        // Also past the window, which a claim the user knows of lifts.
+        assert_eq!(step(doubt, 999, TIMEOUT - 6), ask);
+        for lost in [false, true] {
+            let answered = PubkySwapClaimFacts {
+                user_confirmed: true,
+                claim_may_be_lost: lost,
+                ..Default::default()
+            };
+            let next = step(
+                standing(json!({ flag: true }), answered, None),
+                999,
+                TIMEOUT - 6,
+            );
+            assert_eq!(matches!(next, Next::Claim { .. }), lost);
+        }
         let confirmed = PubkySwapClaimFacts {
             user_confirmed: true,
             ..Default::default()
@@ -494,16 +519,32 @@ fn a_returned_payment_or_a_doubtful_record_stops_a_first_claim() {
 }
 
 #[test]
-fn the_claim_pays_only_the_payees_verified_address() {
-    let payee = |record: Value, address: Option<&str>| {
+fn the_claim_pays_only_the_payees_verified_output() {
+    let payee = |record: Value, verified: Option<PubkySwapPayTo>| {
         let record = Record::parse(&record.to_string()).unwrap();
-        payee_of(&record, address).map(|payee| payee.map(|(a, sat)| (a.to_string(), sat)))
+        payee_of(&record, verified.as_ref(), Network::Regtest)
+            .map(|payee| payee.map(|(a, sat)| (a.to_string(), sat)))
     };
     let mut record = Swap::new().record;
     let exact = Some((PAYEE.to_string(), DELIVERED));
-    assert_eq!(payee(record.clone(), Some(PAYEE)).unwrap(), exact);
-    refused(payee(record.clone(), Some(&address(4))), "verified address");
-    refused(payee(record.clone(), None), "verified address");
+    let to = |address: String, amount_sat| {
+        Some(PubkySwapPayTo {
+            address,
+            amount_sat,
+        })
+    };
+    for same in [PAYEE.to_string(), PAYEE.to_uppercase()] {
+        assert_eq!(payee(record.clone(), to(same, DELIVERED)).unwrap(), exact);
+    }
+    let others = [
+        to(address(4), DELIVERED),
+        to(PAYEE.into(), DELIVERED - 1),
+        to(PAYEE.into(), DELIVERED + 1),
+        None,
+    ];
+    for other in others {
+        refused(payee(record.clone(), other), "verified one");
+    }
     record["user_resolved"] = json!(true);
     assert_eq!(payee(record, None).unwrap(), None);
     assert_eq!(
@@ -614,7 +655,7 @@ impl Wallet {
         advance_blocking(&AdvanceRequest {
             record: swap.record(),
             facts,
-            payee_address: Some(PAYEE.into()),
+            pay_to: Some(pay_to()),
             payout_address: address(payout),
             electrum_url: self.electrum_url.clone(),
             mnemonic: SEED.into(),
@@ -734,6 +775,24 @@ fn a_replaced_lockup_gets_a_new_claim_and_keeps_the_window() {
         timeout_block_height: TIMEOUT,
     };
     assert_eq!(wallet.advance(&swap, 2, Default::default()), too_late);
+}
+
+#[test]
+fn a_payment_cannot_have_both_settled_and_failed_back() {
+    let advanced = advance_blocking(&AdvanceRequest {
+        record: Swap::new().record(),
+        facts: PubkySwapClaimFacts {
+            payment_settled: true,
+            payment_failed: true,
+            ..Default::default()
+        },
+        pay_to: Some(pay_to()),
+        payout_address: address(2),
+        electrum_url: String::new(),
+        mnemonic: SEED.into(),
+        bip39_passphrase: None,
+    });
+    refused(advanced, "both settled and failed");
 }
 
 #[test]

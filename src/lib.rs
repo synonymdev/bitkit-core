@@ -3308,7 +3308,9 @@ pub fn pubky_swaps_dispatch_check_quote(
 }
 
 /// Check a provider's new contract before recording and paying it. `record` is the swap's record
-/// as JSON, and `contract` the kept message Paykit's `swap_held` returned. The lockup is derived
+/// as JSON. `contract` is the kept `swap.contract` as the record will hold it: an answer of Paykit's
+/// `swap_held` as it is where its kind is `swap.contract`, and the `contract` in its body where it
+/// is a `swap.status`. The lockup is derived
 /// from the wallet's own keys, and the hold invoice, amount and timeout are checked against the
 /// quote and the chain. Write the contract, the `swap_id` and the `lockup` into the record, and pay
 /// only as Paykit's `swap_fund_payment` says. Not for a contract recovered after a provider loss,
@@ -3340,15 +3342,15 @@ pub async fn pubky_swaps_dispatch_check_contract(
 /// Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
 /// `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
 /// one signs and saves it and answers `CommitClaim`, and once the record holds its txid the next
-/// one sends it. `payee_address` is the payee's address as the app verified it, which must match
-/// the record's; the rest of the lockup goes to `payout_address`, the wallet's own. Call again
+/// one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
+/// its address and amount must match the record's. The rest of the lockup goes to `payout_address`, the wallet's own. Call again
 /// until the claim or the provider's refund has 6 confirmations.
 #[uniffi::export]
 #[allow(clippy::too_many_arguments)]
 pub async fn pubky_swaps_dispatch_advance(
     record: String,
     facts: PubkySwapClaimFacts,
-    payee_address: Option<String>,
+    pay_to: Option<PubkySwapPayTo>,
     payout_address: String,
     electrum_url: String,
     mnemonic: String,
@@ -3359,7 +3361,7 @@ pub async fn pubky_swaps_dispatch_advance(
             pubky_swaps::dispatch_advance(pubky_swaps::AdvanceRequest {
                 record,
                 facts,
-                payee_address,
+                pay_to,
                 payout_address,
                 electrum_url,
                 mnemonic,

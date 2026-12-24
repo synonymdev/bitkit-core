@@ -47,6 +47,8 @@ const TIMEOUT_TOLERANCE: u64 = 3;
 const HOLD_SLACK_BLOCKS: u64 = 72;
 /// The blocks a quote may give its lockup (swap spec Section 5, Timeout and confirmation bounds).
 const TIMEOUT_BLOCKS: std::ops::RangeInclusive<u64> = 72..=288;
+/// The one lockup the wallet builds.
+const LOCK_PROFILE: &str = "p2wsh";
 /// The least blocks a claim has to confirm, from the lockup's confirmation to the abort margin.
 const CLAIM_BLOCKS: u64 = 36;
 /// From here on the script reads a timeout as a Unix time (BIP 65).
@@ -107,7 +109,7 @@ pub struct PubkySwapClaimFacts {
     /// The record as read is an upload after a provider loss, or copies of it conflict
     /// (`upload_current` or `divergent` in Paykit's `SwapRecordRead`).
     pub record_in_doubt: bool,
-    /// The user confirmed claiming a swap from before a provider loss.
+    /// The user answered `NeedsConfirmation` and wants the swap claimed.
     pub user_confirmed: bool,
     /// Another device, or this one before a restore, may have broadcast a claim of this swap that
     /// its record doesn't show (swap spec Section 6, a lost claim).
@@ -131,7 +133,9 @@ pub enum PubkySwapDispatchState {
     /// The claim is signed and saved, and not broadcast. Take the swap's claim, write `txid` to
     /// the record's `observed.claim_txid`, then call again with the record as written.
     CommitClaim { txid: String },
-    /// The record can't rule out another claim: ask the user, then set `user_confirmed`.
+    /// The record can't rule out another claim, also this close to the timeout. Ask the user
+    /// whether another device, or this one before a restore, was claiming the swap. Then set
+    /// `user_confirmed`, and `claim_may_be_lost` unless the user says none was.
     NeedsConfirmation,
     /// The claim is due, but no server took it this time: call again.
     ClaimPending { txid: String },
@@ -141,7 +145,9 @@ pub enum PubkySwapDispatchState {
     Claimed { txid: String, confirmations: u32 },
     /// The provider took its lockup back, so the payment returns. It is final at 6 confirmations.
     Refunded { txid: String, confirmations: u32 },
-    /// The Lightning payment failed back, so the lockup is the provider's: nothing is claimed.
+    /// The Lightning payment failed back, so the lockup is the provider's and this device sends no
+    /// claim. One another device sent can still confirm: the payee's attempt has failed only as
+    /// swap spec Section 6 (`failed_back`) says.
     PaymentReturned,
     /// Too close to the timeout to reveal the preimage: nothing is claimed and the payment
     /// returns.
@@ -175,6 +181,7 @@ struct Quote {
     fee_rate_sat_vb: u64,
     htlc_timeout_blocks: u64,
     required_confirmations: u32,
+    lock_profiles: Vec<String>,
     valid_until: u64,
 }
 
@@ -332,9 +339,15 @@ fn mainnet() -> PubkySwapError {
     PubkySwapError::invalid("Swap routes are not available on mainnet yet.")
 }
 
-/// Checks a quote's terms: its total is its parts, its fees are within the wallet's bound, and its
-/// timeout leaves the claim time to confirm without holding the payment too long.
+/// Checks a quote's terms: it offers the lockup the wallet builds, its total is its parts, its fees
+/// are within the wallet's bound, and its timeout leaves the claim time to confirm without holding
+/// the payment too long.
 fn check_terms(quote: &Quote, network: Network) -> Result<(), PubkySwapError> {
+    if !quote.lock_profiles.iter().any(|p| p == LOCK_PROFILE) {
+        return Err(PubkySwapError::validation(
+            "the quote offers no p2wsh lockup",
+        ));
+    }
     let fees = quote
         .service_fee_sat
         .0
@@ -603,7 +616,7 @@ fn derive_lockup(
     if commit.quote_id != quote.quote_id || contract.quote_id != quote.quote_id {
         return refuse("the quote, commit and contract are not of one swap");
     }
-    if commit.lock_profile != "p2wsh" || contract.lock_profile != "p2wsh" {
+    if commit.lock_profile != LOCK_PROFILE || contract.lock_profile != LOCK_PROFILE {
         return refuse("the contract is not the P2WSH one the wallet claims");
     }
     if contract.onchain_amount_sat != quote.amount_sat {
@@ -705,7 +718,7 @@ fn check_contract_at(
     Ok(PubkySwapDispatchContract {
         lockup: serde_json::json!({
             "address": lockup.address.to_string(),
-            "lock_profile": "p2wsh",
+            "lock_profile": LOCK_PROFILE,
             "amount_sat": quote.amount_sat.0.to_string(),
             "timeout_block_height": contract.timeout_block_height,
         })
@@ -872,11 +885,17 @@ fn next(terms: &Terms, standing: Standing, tip: u32, history: &[(i32, Transactio
             },
         });
     }
+    // A claim this device sent can still confirm, so it goes on also after the payment failed back:
+    // answering `PaymentReturned` could have the payee paid twice.
     if !standing.sent_here {
         if standing.failed_back {
             return Next::Report(State::PaymentReturned);
         }
         if !standing.preimage_public && !claim_start_is_safe(tip, terms.timeout) {
+            // The user may know of a claim the record lost, which lifts the window.
+            if standing.needs_confirmation {
+                return Next::Report(State::NeedsConfirmation);
+            }
             return Next::Report(State::TooLate {
                 timeout_block_height,
             });
@@ -895,11 +914,12 @@ fn next(terms: &Terms, standing: Standing, tip: u32, history: &[(i32, Transactio
     Next::Claim { outpoint, value }
 }
 
-/// Where the claim pays (swap spec Section 6, `paykit`): the payee's exact output as the app
-/// verified it, or the wallet for a swap that pays no attempt or that the user resolved.
+/// Where the claim pays (swap spec Section 6, `paykit`): the payee's exact output, its address and
+/// amount as the app verified them, or the wallet for a swap that pays no attempt or that the user resolved.
 fn payee_of<'a>(
     record: &'a Record,
-    payee_address: Option<&str>,
+    verified: Option<&PubkySwapPayTo>,
+    network: Network,
 ) -> Result<Option<(&'a str, u64)>, PubkySwapError> {
     let link = record
         .paykit
@@ -912,9 +932,16 @@ fn payee_of<'a>(
         .pay_to
         .as_ref()
         .ok_or_else(|| PubkySwapError::validation("the record names no output for its payee"))?;
-    if payee_address.map(str::trim) != Some(pay_to.address.trim()) {
+    let script = |address: &str| parse_address(address, network).map(|a| a.script_pubkey());
+    let same = match verified {
+        Some(to) if to.amount_sat == pay_to.amount_sat.0 => {
+            script(&to.address)? == script(&pay_to.address)?
+        }
+        _ => false,
+    };
+    if !same {
         return Err(PubkySwapError::validation(
-            "the record's output is not the payee's verified address",
+            "the record's output is not the payee's verified one",
         ));
     }
     Ok(Some((&pay_to.address, pay_to.amount_sat.0)))
@@ -976,7 +1003,7 @@ fn publish(
 pub struct AdvanceRequest {
     pub record: String,
     pub facts: PubkySwapClaimFacts,
-    pub payee_address: Option<String>,
+    pub pay_to: Option<PubkySwapPayTo>,
     pub payout_address: String,
     pub electrum_url: String,
     pub mnemonic: String,
@@ -984,6 +1011,11 @@ pub struct AdvanceRequest {
 }
 
 fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, PubkySwapError> {
+    if request.facts.payment_settled && request.facts.payment_failed {
+        return Err(PubkySwapError::invalid(
+            "The payment can't have both settled and failed back.",
+        ));
+    }
     let record = Record::parse(&request.record)?;
     let quote = record.quote()?;
     let network = network_of(&quote)?;
@@ -1032,7 +1064,7 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
     let mut claim = match saved {
         Some(saved) if saved.published && saved.spends(outpoint) => saved,
         saved => {
-            let payee = payee_of(&record, request.payee_address.as_deref())?;
+            let payee = payee_of(&record, request.pay_to.as_ref(), network)?;
             let outputs = Outputs::new(payee, &request.payout_address, network)?;
             match saved {
                 Some(mut saved) if saved.spends(outpoint) && saved.pays(outputs.payee.as_ref()) => {

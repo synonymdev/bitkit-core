@@ -146,11 +146,12 @@ the record as JSON and does what needs the seed or the chain.
   call, given the record as written, broadcasts it. So no other device of the user gives a swap up
   while its preimage may be public.
 - **The payee gets the exact amount.** The claim pays `paykit.pay_to` and the rest to the wallet, above
-  dust. The app passes the payee's address as it verified it, and a record that names another is
-  refused. A swap that pays no attempt, or that the user resolved, pays the wallet alone.
+  dust. The app passes the payee's address and amount as it verified them, and a record that names
+  another output is refused. A swap that pays no attempt, or that the user resolved, pays the wallet alone.
 - **When it doesn't claim.** Within 6 blocks of the timeout, once the payment failed back, or on a
-  record from before a provider loss until the user confirms. A preimage that may be public already
-  lifts the first limit.
+  record from before a provider loss until the user confirms, which it asks also within the 6
+  blocks. A preimage that may be public already lifts the first limit. A claim this device sent goes
+  on in every case, since it can still confirm and pay the payee.
 - **Restores** need no provider list: the record holds everything, and its `owner_ref` gives the
   keys. A saved claim is not in the backup, so a `claim_txid` this device has no file for counts as
   sent.

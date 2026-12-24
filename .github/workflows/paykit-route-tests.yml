@@ -29,3 +29,5 @@ jobs:
           sudo apt-get install -y libdbus-1-dev pkg-config protobuf-compiler
       - name: Run paykit route tests
         run: cargo test --locked --lib modules::paykit_route
+      - name: Run pubky swaps tests
+        run: cargo test --locked --lib modules::pubky_swaps

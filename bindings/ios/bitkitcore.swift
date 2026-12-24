@@ -11543,7 +11543,7 @@ public struct PubkySwapClaimFacts {
      */
     public var recordInDoubt: Bool
     /**
-     * The user confirmed claiming a swap from before a provider loss.
+     * The user answered `NeedsConfirmation` and wants the swap claimed.
      */
     public var userConfirmed: Bool
     /**
@@ -11572,7 +11572,7 @@ public struct PubkySwapClaimFacts {
          * (`upload_current` or `divergent` in Paykit's `SwapRecordRead`).
          */recordInDoubt: Bool, 
         /**
-         * The user confirmed claiming a swap from before a provider loss.
+         * The user answered `NeedsConfirmation` and wants the swap claimed.
          */userConfirmed: Bool, 
         /**
          * Another device, or this one before a restore, may have broadcast a claim of this swap that
@@ -26367,7 +26367,9 @@ public enum PubkySwapDispatchState {
     case commitClaim(txid: String
     )
     /**
-     * The record can't rule out another claim: ask the user, then set `user_confirmed`.
+     * The record can't rule out another claim, also this close to the timeout. Ask the user
+     * whether another device, or this one before a restore, was claiming the swap. Then set
+     * `user_confirmed`, and `claim_may_be_lost` unless the user says none was.
      */
     case needsConfirmation
     /**
@@ -26391,7 +26393,9 @@ public enum PubkySwapDispatchState {
     case refunded(txid: String, confirmations: UInt32
     )
     /**
-     * The Lightning payment failed back, so the lockup is the provider's: nothing is claimed.
+     * The Lightning payment failed back, so the lockup is the provider's and this device sends no
+     * claim. One another device sent can still confirm: the payee's attempt has failed only as
+     * swap spec Section 6 (`failed_back`) says.
      */
     case paymentReturned
     /**
@@ -34404,15 +34408,15 @@ public func pubkySwapsCommitRoute(quoteId: String, electrumUrl: String, mnemonic
  * Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
  * `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
  * one signs and saves it and answers `CommitClaim`, and once the record holds its txid the next
- * one sends it. `payee_address` is the payee's address as the app verified it, which must match
- * the record's; the rest of the lockup goes to `payout_address`, the wallet's own. Call again
+ * one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
+ * its address and amount must match the record's. The rest of the lockup goes to `payout_address`, the wallet's own. Call again
  * until the claim or the provider's refund has 6 confirmations.
  */
-public func pubkySwapsDispatchAdvance(record: String, facts: PubkySwapClaimFacts, payeeAddress: String?, payoutAddress: String, electrumUrl: String, mnemonic: String, bip39Passphrase: String?)async throws  -> PubkySwapDispatchState  {
+public func pubkySwapsDispatchAdvance(record: String, facts: PubkySwapClaimFacts, payTo: PubkySwapPayTo?, payoutAddress: String, electrumUrl: String, mnemonic: String, bip39Passphrase: String?)async throws  -> PubkySwapDispatchState  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_advance(FfiConverterString.lower(record),FfiConverterTypePubkySwapClaimFacts_lower(facts),FfiConverterOptionString.lower(payeeAddress),FfiConverterString.lower(payoutAddress),FfiConverterString.lower(electrumUrl),FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(bip39Passphrase)
+                uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_advance(FfiConverterString.lower(record),FfiConverterTypePubkySwapClaimFacts_lower(facts),FfiConverterOptionTypePubkySwapPayTo.lower(payTo),FfiConverterString.lower(payoutAddress),FfiConverterString.lower(electrumUrl),FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(bip39Passphrase)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -34424,7 +34428,9 @@ public func pubkySwapsDispatchAdvance(record: String, facts: PubkySwapClaimFacts
 }
 /**
  * Check a provider's new contract before recording and paying it. `record` is the swap's record
- * as JSON, and `contract` the kept message Paykit's `swap_held` returned. The lockup is derived
+ * as JSON. `contract` is the kept `swap.contract` as the record will hold it: an answer of Paykit's
+ * `swap_held` as it is where its kind is `swap.contract`, and the `contract` in its body where it
+ * is a `swap.status`. The lockup is derived
  * from the wallet's own keys, and the hold invoice, amount and timeout are checked against the
  * quote and the chain. Write the contract, the `swap_id` and the `lockup` into the record, and pay
  * only as Paykit's `swap_fund_payment` says. Not for a contract recovered after a provider loss,
@@ -36173,10 +36179,10 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_commit_route() != 4882) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_advance() != 15231) {
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_advance() != 16901) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_contract() != 4689) {
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_contract() != 21533) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_quote() != 37141) {

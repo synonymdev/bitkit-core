@@ -1570,7 +1570,7 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_swaps_commit_route(RustBuffer quote_id,
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SWAPS_DISPATCH_ADVANCE
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SWAPS_DISPATCH_ADVANCE
-uint64_t uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_advance(RustBuffer record, RustBuffer facts, RustBuffer payee_address, RustBuffer payout_address, RustBuffer electrum_url, RustBuffer mnemonic, RustBuffer bip39_passphrase
+uint64_t uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_advance(RustBuffer record, RustBuffer facts, RustBuffer pay_to, RustBuffer payout_address, RustBuffer electrum_url, RustBuffer mnemonic, RustBuffer bip39_passphrase
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SWAPS_DISPATCH_CHECK_CONTRACT
