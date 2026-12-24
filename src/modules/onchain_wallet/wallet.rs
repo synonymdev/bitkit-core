@@ -1153,8 +1153,12 @@ impl OnchainWallet {
         self.with_state(|state| {
             let mut server = lock_or_recover(&self.server, "onchain wallet server");
             if server.url != url {
-                // What the old server missed says nothing of the new one.
-                state.sends.forget_misses();
+                // What the old server missed says nothing of the new one. A write that
+                // fails is repeated with the next one.
+                let forgotten = state.sends.forget_misses();
+                if Self::commit(state, forgotten, Vec::new()).is_err() {
+                    log::warn!("onchain wallet: the misses of the old server are not stored as forgotten yet");
+                }
                 server.url = url;
                 server.generation += 1;
                 server.source = None;
@@ -1284,7 +1288,7 @@ impl OnchainWallet {
     /// write is repeated with the next one.
     fn reconcile_broadcasts(&self) {
         let reconciled = self.with_state(|state| {
-            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+            self.settle_broadcasts(state, &HashSet::new(), &send::Misses::default(), None)
         });
         if let Err(error) = reconciled {
             log::warn!("onchain wallet: stored broadcasts were not reconciled");
@@ -1554,7 +1558,8 @@ impl OnchainWallet {
                 seen.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
                 seen.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
             }
-            let lost = self.lost_twice(state, lost, &seen);
+            let misses = self.lost_twice(state, lost, &seen);
+            let lost = &misses.twice;
             let counted_before = state.sends.counted(&state.aggregate);
             // What the server said of a transaction before this wallet replaced it, or
             // sent another in its place, is out of date.
@@ -1569,7 +1574,7 @@ impl OnchainWallet {
                 update
                     .tx_update
                     .evicted_ats
-                    .retain(|(txid, _)| Self::may_evict(state, *txid, &lost));
+                    .retain(|(txid, _)| Self::may_evict(state, *txid, lost));
                 update
                     .tx_update
                     .seen_ats
@@ -1591,7 +1596,7 @@ impl OnchainWallet {
             // one write. When it fails everything stays applied in memory and staged, and
             // the next write stores it; no account is marked synced, so nothing is skipped
             // after a restart.
-            match self.settle_broadcasts(state, &observed, &lost, Some(&counted_before)) {
+            match self.settle_broadcasts(state, &observed, &misses, Some(&counted_before)) {
                 Ok(()) => {
                     for synced in &synced_accounts {
                         if let Some(meta) = state.meta.get_mut(&synced.account) {

@@ -30,10 +30,10 @@ pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
 /// Version of the schema below, kept in `PRAGMA user_version`. A later version adds a
 /// migration step in [`Store::migrate`]; a store with a higher version is refused.
 ///
-/// Version 1 was the schema of builds from before the first release, which changed
-/// without a new number. No release wrote it and nothing migrates it: such a store is
-/// refused as corrupt, and the app deletes it and scans again.
-pub(super) const SCHEMA_VERSION: u32 = 2;
+/// Versions 1 and 2 were schemas of builds from before the first release. No release
+/// wrote them and nothing migrates them: such a store is refused as corrupt, and the app
+/// deletes it and scans again.
+pub(super) const SCHEMA_VERSION: u32 = 3;
 
 /// Rows of one account above which a load rewrites them as one.
 const COMPACT_ROWS_ON_LOAD: usize = 32;
@@ -69,7 +69,8 @@ const SCHEMA: &str = "
         created_at INTEGER NOT NULL,
         last_attempt_at INTEGER NOT NULL,
         attempts INTEGER NOT NULL,
-        payments TEXT NOT NULL
+        payments TEXT NOT NULL,
+        missed_at INTEGER
     );
 ";
 
@@ -141,6 +142,10 @@ pub(super) struct BroadcastRow {
     pub created_at: u64,
     pub last_attempt_at: u64,
     pub attempts: u32,
+    /// When a sync first found the server without the transaction, until one finds it
+    /// there, it is sent again or it is dropped. A later sync drops it only when this
+    /// is long enough ago, which it can be in a later session of the app.
+    pub missed_at: Option<u64>,
     /// The transaction is in a block. The row stays for a few more blocks, so that a
     /// reorg that unconfirms the transaction finds it tracked. Stored as its own state.
     pub confirmed: bool,
@@ -332,7 +337,7 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(OnchainWalletError::StoreUnsupportedVersion { found: version });
         }
-        // Version 1: see `SCHEMA_VERSION`.
+        // Versions 1 and 2: see `SCHEMA_VERSION`.
         if version != 0 && version < SCHEMA_VERSION {
             return Err(OnchainWalletError::corrupt(
                 "the store was written by a development version of this library",
@@ -611,8 +616,8 @@ impl Store {
                     tx.execute(
                         "INSERT OR REPLACE INTO broadcasts (txid, raw_tx, state, kind,
                              replaces_txid, fee_sats, created_at, last_attempt_at, attempts,
-                             payments)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                             payments, missed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                         params![
                             row.txid.to_string(),
                             bitcoin::consensus::serialize(row.tx.as_ref()),
@@ -624,20 +629,23 @@ impl Store {
                             stored_secs(row.last_attempt_at),
                             row.attempts,
                             payments_text(&row.payments),
+                            row.missed_at.map(stored_secs),
                         ],
                     )
                     .map_err(sql_error)?;
                 }
                 BroadcastWrite::Retire(txid) => {
                     tx.execute(
-                        "UPDATE broadcasts SET state = 'retired' WHERE txid = ?1",
+                        "UPDATE broadcasts SET state = 'retired', missed_at = NULL
+                         WHERE txid = ?1",
                         params![txid.to_string()],
                     )
                     .map_err(sql_error)?;
                 }
                 BroadcastWrite::Dismiss(txid) => {
                     tx.execute(
-                        "UPDATE broadcasts SET state = 'dismissed' WHERE txid = ?1",
+                        "UPDATE broadcasts SET state = 'dismissed', missed_at = NULL
+                         WHERE txid = ?1",
                         params![txid.to_string()],
                     )
                     .map_err(sql_error)?;
@@ -685,7 +693,7 @@ impl Store {
         let mut statement = connection
             .prepare(
                 "SELECT txid, raw_tx, state, kind, replaces_txid, fee_sats, created_at,
-                     last_attempt_at, attempts, payments
+                     last_attempt_at, attempts, payments, missed_at
                  FROM broadcasts ORDER BY created_at, txid",
             )
             .map_err(sql_error)?;
@@ -702,6 +710,7 @@ impl Store {
             let last_attempt_at: i64 = row.get(7).map_err(sql_error)?;
             let attempts: u32 = row.get(8).map_err(sql_error)?;
             let payments: String = row.get(9).map_err(sql_error)?;
+            let missed_at: Option<i64> = row.get(10).map_err(sql_error)?;
 
             let bad = || OnchainWalletError::corrupt("unreadable stored broadcast");
             let txid: Txid = txid.parse().map_err(|_| bad())?;
@@ -748,6 +757,10 @@ impl Store {
                 created_at: u64::try_from(created_at).map_err(|_| bad())?,
                 last_attempt_at: u64::try_from(last_attempt_at).map_err(|_| bad())?,
                 attempts,
+                missed_at: match missed_at {
+                    Some(at) => Some(u64::try_from(at).map_err(|_| bad())?),
+                    None => None,
+                },
                 confirmed,
                 conflicted,
                 payments,

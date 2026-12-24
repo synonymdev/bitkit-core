@@ -364,8 +364,10 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   miss is kept until the server lists the transaction again or the wallet drops it, also
   through syncs that did not ask about it. A broadcast or rebroadcast of the transaction
   that the server accepts forgets it, and `set_electrum_server` with another server
-  forgets every miss: what one server lacks says nothing of the next. It is kept in
-  memory: after a restart of the app it starts over.
+  forgets every miss: what one server lacks says nothing of the next. Its time is stored
+  with the entry, so the second miss can come in a later session of the app: a wallet
+  that is only ever open for a moment drops a lost payment too. A wallet that is opened
+  with another server URL than it was closed with keeps the stored misses.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
 - When a dropped transaction was a fee bump or a follow-up payment, the wallets count the
@@ -738,10 +740,10 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 | `wallet_meta` | one row: `network`, `seed_id`, `created_at` |
 | `accounts` | `address_type`, `account_index`, `last_full_scan_at`, `last_sync_at` |
 | `changesets` | `account_id`, `data` (JSON), appended in order and merged on load |
-| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, `conflicted` for one that lost to a confirmed transaction not yet six deep, `retired` for one that is listed no more but can still confirm, counts for its payment and keeps its change address taken, `dismissed` for one the app dismissed, which only keeps its change address), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts`, `payments` (the txids of the first transaction of each payment it belongs to) |
+| `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, `conflicted` for one that lost to a confirmed transaction not yet six deep, `retired` for one that is listed no more but can still confirm, counts for its payment and keeps its change address taken, `dismissed` for one the app dismissed, which only keeps its change address), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts`, `payments` (the txids of the first transaction of each payment it belongs to), `missed_at` (when a sync first found the server without the transaction, empty once a server has it, it is sent again or it is dropped) |
 
-`PRAGMA user_version` is the schema version (2). Version 1 was written only by builds from
-before the first release and is refused as `StoreCorrupt`: delete the store and scan again.
+`PRAGMA user_version` is the schema version (3). Versions 1 and 2 were written only by builds
+from before the first release and are refused as `StoreCorrupt`: delete the store and scan again.
 The wallet has one write: the staged change
 sets of every account, the sync times queued with them and the `broadcasts` rows go out in
 one transaction, whichever call makes it (a send, a sync, a new address, `stop`). So a sync

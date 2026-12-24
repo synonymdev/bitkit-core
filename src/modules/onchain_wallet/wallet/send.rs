@@ -49,6 +49,8 @@ mod building;
 mod calls;
 mod settling;
 
+pub(super) use settling::Misses;
+
 /// 1 sat/vB, the lowest rate nodes relay by default.
 pub(in super::super) const MIN_FEE_RATE_SAT_PER_KWU: u64 = 250;
 /// 5,000 sat/vB. No block has needed a rate near it; a higher one is a rate typed in the
@@ -120,10 +122,6 @@ pub(super) struct SendBook {
     /// fee bump replaced, one the app dismissed. The change address of each stays taken,
     /// and one that was not dismissed still counts as a version of its payment.
     retired: HashMap<Txid, RetiredRow>,
-    /// The tracked transactions a sync found the server without, each with the time of
-    /// the first such sync. A sync drops one only when an earlier sync missed it too,
-    /// long enough before.
-    missed: HashMap<Txid, u64>,
     /// Row changes a failed write left behind. They go out with the next write, in order.
     unwritten: Vec<BroadcastWrite>,
     /// How many broadcasts are handing each transaction to a server right now. A count,
@@ -184,7 +182,6 @@ impl SendBook {
                 .into_iter()
                 .map(|retired| (retired.row.txid, retired))
                 .collect(),
-            missed: HashMap::new(),
             unwritten: Vec::new(),
             in_flight: HashMap::new(),
             unreported: Vec::new(),
@@ -464,9 +461,22 @@ impl SendBook {
         }
     }
 
-    /// Forgets which transactions a sync found the server without.
-    pub(super) fn forget_misses(&mut self) {
-        self.missed.clear();
+    /// The writes that forget which transactions a sync found the server without.
+    pub(super) fn forget_misses(&self) -> Vec<BroadcastWrite> {
+        let mut rows: Vec<&BroadcastRow> = self
+            .broadcasts
+            .values()
+            .filter(|row| row.missed_at.is_some())
+            .collect();
+        rows.sort_by_key(|row| row.txid);
+        rows.into_iter()
+            .map(|row| {
+                BroadcastWrite::Put(BroadcastRow {
+                    missed_at: None,
+                    ..row.clone()
+                })
+            })
+            .collect()
     }
 
     /// The tracked transactions the wallets do not count and that are not marked dropped

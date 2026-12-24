@@ -2175,3 +2175,72 @@ async fn a_refused_bump_of_a_confirmed_payment_does_not_come_back_after_a_reorg(
     assert!(!now.contains(&original.to_string()), "{now:?}");
     assert_eq!(balance(&wallet).await.spendable_sats, 100_000);
 }
+
+/// As the app does it: open, sync a few times within a minute, close.
+async fn short_session(dir: &std::path::Path, chain: &Arc<FakeChain>) -> String {
+    let wallet = open(dir, chain);
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    let rows = stored_rows(&wallet);
+    wallet.age_misses_for_test(59);
+    wallet.clone().stop().await.unwrap();
+    rows
+}
+
+#[tokio::test]
+async fn a_lost_send_is_dropped_by_an_app_that_is_never_open_for_a_minute() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let sent = accepted(&send(&wallet, recipient(), 40_000).await);
+    chain.drop_tx(sent);
+    wallet.clone().stop().await.unwrap();
+    drop(wallet);
+
+    // The first session misses it, and the miss is stored with its time.
+    assert_eq!(short_session(dir.path(), &chain).await, "accepted:send:1");
+    // The next one comes 59 seconds after that miss: still too early.
+    assert_eq!(short_session(dir.path(), &chain).await, "accepted:send:1");
+    // And the one after it is the second miss, more than a minute after the first.
+    assert_eq!(short_session(dir.path(), &chain).await, "dropped:send:1");
+}
+
+#[tokio::test]
+async fn a_stored_miss_is_forgotten_with_the_server_it_came_from() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let sent = accepted(&send(&wallet, recipient(), 40_000).await);
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    let missed = |wallet: &OnchainWallet| {
+        wallet
+            .store_for_test()
+            .query_for_test("SELECT count(*) FROM broadcasts WHERE missed_at IS NOT NULL")
+    };
+    assert_eq!(missed(&wallet), "1");
+    wallet
+        .clone()
+        .set_electrum_server("tcp://127.0.0.1:60002".into())
+        .await
+        .unwrap();
+    assert_eq!(missed(&wallet), "0");
+
+    // Opened again more than a minute later, the first sync is the first miss.
+    wallet.clone().stop().await.unwrap();
+    drop(wallet);
+    let wallet = open(dir.path(), &chain);
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert_eq!(missed(&wallet), "1");
+    // A server that has the transaction again forgets the miss in the store too.
+    assert!(chain.relay(&chain.last_broadcast()));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(missed(&wallet), "0");
+}

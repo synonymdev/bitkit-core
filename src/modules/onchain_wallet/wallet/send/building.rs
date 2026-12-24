@@ -682,11 +682,9 @@ impl OnchainWallet {
                             .or_insert_with(|| Self::waits_behind(state, txid));
                         // A transaction of this wallet that no server is known to have,
                         // or that the last sync missed, is not one to build on first.
-                        let unsure =
-                            state.sends.missed.contains_key(&txid)
-                                || state.sends.broadcasts.get(&txid).is_some_and(|row| {
-                                    row.state != OnchainBroadcastState::Accepted
-                                });
+                        let unsure = state.sends.broadcasts.get(&txid).is_some_and(|row| {
+                            row.missed_at.is_some() || row.state != OnchainBroadcastState::Accepted
+                        });
                         unsure || left_to_lift(before, rate.to_sat_per_kwu()).1 > 0
                     };
                     offers.push(Offer {

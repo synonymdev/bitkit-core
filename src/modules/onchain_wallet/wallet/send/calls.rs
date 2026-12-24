@@ -333,10 +333,19 @@ impl OnchainWallet {
     /// stopped wallet has none.
     pub(in super::super::super) fn age_misses_for_test(&self, secs: u64) {
         let aged = self.with_state(|state| {
-            for at in state.sends.missed.values_mut() {
-                *at = at.saturating_sub(secs);
-            }
-            Ok(())
+            let writes = state
+                .sends
+                .broadcasts
+                .values()
+                .filter(|row| row.missed_at.is_some())
+                .map(|row| {
+                    BroadcastWrite::Put(BroadcastRow {
+                        missed_at: row.missed_at.map(|at| at.saturating_sub(secs)),
+                        ..row.clone()
+                    })
+                })
+                .collect();
+            Self::commit(state, writes, Vec::new())
         });
         assert!(matches!(
             aged,
@@ -349,8 +358,8 @@ impl OnchainWallet {
     /// much leaves them.
     pub(in super::super::super) fn postdate_misses_for_test(&self, secs: u64) {
         self.with_state(|state| {
-            for at in state.sends.missed.values_mut() {
-                *at = at.saturating_add(secs);
+            for row in state.sends.broadcasts.values_mut() {
+                row.missed_at = row.missed_at.map(|at| at.saturating_add(secs));
             }
             Ok(())
         })
@@ -367,7 +376,7 @@ impl OnchainWallet {
     #[cfg(test)]
     pub(in super::super::super) fn settle_for_test(&self) {
         self.with_state(|state| {
-            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+            self.settle_broadcasts(state, &HashSet::new(), &Misses::default(), None)
         })
         .unwrap();
     }

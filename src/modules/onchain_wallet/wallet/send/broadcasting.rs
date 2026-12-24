@@ -31,6 +31,7 @@ impl OnchainWallet {
                         row.state = OnchainBroadcastState::Accepted;
                         row.confirmed = false;
                         row.conflicted = false;
+                        row.missed_at = None;
                         state
                             .sends
                             .retired
@@ -38,12 +39,10 @@ impl OnchainWallet {
                     } else if let Some(retired) = state.sends.retired.get_mut(txid) {
                         retired.dismissed |= dismissed;
                     }
-                    state.sends.missed.remove(txid);
                 }
                 BroadcastWrite::Delete(txid) => {
                     state.sends.broadcasts.remove(txid);
                     state.sends.retired.remove(txid);
-                    state.sends.missed.remove(txid);
                 }
             }
         }
@@ -271,6 +270,7 @@ impl OnchainWallet {
                                 created_at: now,
                                 last_attempt_at: now,
                                 attempts: 0,
+                                missed_at: None,
                                 confirmed: false,
                                 conflicted: false,
                                 payments: vec![replaced],
@@ -343,6 +343,7 @@ impl OnchainWallet {
             created_at,
             last_attempt_at: now,
             attempts: 1,
+            missed_at: None,
             confirmed: false,
             conflicted: false,
             payments,
@@ -587,7 +588,7 @@ impl OnchainWallet {
                             row.state = OnchainBroadcastState::Accepted;
                             // The server has it now: a sync that missed it before says
                             // nothing any more.
-                            state.sends.missed.remove(&txid);
+                            row.missed_at = None;
                             // What it took the place of is tracked no more: the
                             // transaction it replaced, and a dropped one of the same
                             // payment whose coin it spends.
@@ -901,7 +902,7 @@ impl OnchainWallet {
                         row.state = OnchainBroadcastState::Accepted;
                         // The server has it now: a sync that missed it before says
                         // nothing any more.
-                        state.sends.missed.remove(&txid);
+                        row.missed_at = None;
                         writes.extend(
                             state
                                 .sends
