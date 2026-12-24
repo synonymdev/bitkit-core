@@ -232,8 +232,9 @@ spendable balance covers but not with its fee on top, `calculate_total_fee` with
 `utxos_to_spend` returns the fee of sending everything, where the send fails with
 `InsufficientFunds`. An app that shows a fee for "the whole balance" before it knows the
 fee gets a number this way; send it with `send_all_to_address`. This holds for amounts
-above what a send of everything delivers at that rate. Every other failure of the send is
-the failure of the quote.
+above what a send of everything delivers at that rate, and only when a send of everything
+can be made at it: otherwise the quote fails with `InsufficientFunds` like the send. Every
+other failure of the send is the failure of the quote.
 
 Nodes relay a transaction with at most 24 unconfirmed transactions before it, and at most
 25 in a row from one unconfirmed transaction. A payment leaves out a coin that would take
@@ -374,7 +375,8 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
 - When a dropped transaction was a fee bump or a follow-up payment, the wallets count the
   transaction behind it again. The same sync takes that one out too unless the server
   lists it, and marks its entry `Dropped`: it was replaced at the server, or lost with the
-  one in front. This goes on until taking one out brings no other back. So **an entry is
+  one in front. This goes on until taking one out brings no other back, also in a sync
+  that got an answer for only some of the transactions it asked about. So **an entry is
   `Accepted` only while a server lists its transaction**, and a payment whose transactions
   the server all lost has none. An entry that was `Dropped` already and comes to count
   again this way is taken out at once, without two more misses.
@@ -635,9 +637,14 @@ children, and can be above what a node would ask where children have children of
 own.
 
 The rate named is one at which the call makes its transaction: the wallet asks itself
-again at each rate a refusal names until the transaction is made. It is not always the
+again at each rate a refusal names until the transaction is made. After 16 refusals it
+stops and names the last rate it tried, which was refused too: the call at that rate
+names the next. The rate named is not always the
 lowest such rate. Which coins a call takes depends on the rate: coins drop out and change
 disappears as the rate goes up, and a rate below the one named can work with other coins.
+With coins under two unrelated lost transactions at very different rates, the coin that
+brings most is taken first and can be the one under the dearer transaction: naming the
+outputs in `utxos_to_spend` can give a lower rate.
 In the random histories of `tests/fee_rule.rs` a fee at a rate the wallet named was
 never more than twice what a node asks. A payment whose coins cannot pay what the
 transactions on them ask at any rate takes another coin. In step 4 the coins that bring most after

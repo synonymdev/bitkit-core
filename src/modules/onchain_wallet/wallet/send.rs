@@ -1301,10 +1301,11 @@ fn standing_on(view: &Counted<'_>, inputs: &[Coin]) -> Beside {
 /// without change, and need a little more, so it is asked again at each rate a refusal
 /// names until it is made at one.
 ///
-/// The rate named is one the draft was made at. It is not always the lowest such rate:
-/// which coins a draft takes depends on the rate, and a rate below the one a refusal
-/// names can work with other coins. After [`MAX_RATE_ROUNDS`] refusals the last rate
-/// tried is named, and the caller that asks again at it goes on from there.
+/// The rate named is one the draft was made at, or after [`MAX_RATE_ROUNDS`] refusals
+/// the last rate tried, at which it was refused too: the caller that asks again at it
+/// goes on from there. It is not always the lowest rate the draft can be made at: which
+/// coins a draft takes depends on the rate, and a rate below the one a refusal names
+/// can work with other coins.
 ///
 /// The wallet never pays more than the rate it was asked for: the caller gets
 /// `ReplacementFeeTooLow` with this rate, and asks again. When the draft fails for another
