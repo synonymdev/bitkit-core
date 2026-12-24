@@ -337,9 +337,41 @@ impl SendBook {
     /// Within a payment a later transaction has a later `created_at`
     /// ([`Self::created_at_for`]).
     fn replaced_in_payment(&self, row: &BroadcastRow) -> Vec<(Txid, bool)> {
+        self.beside_in_payment(row, false)
+    }
+
+    /// The tracked transactions that cannot confirm beside `row`, which a server lists,
+    /// and that the app can do nothing with: the ones of its payments that spend one of
+    /// its coins, made before it or after it, except its own fee bumps. A follow-up send
+    /// that was lost on its way is one made after: it cannot be sent again over `row`.
+    fn displaced_by_listed(&self, row: &BroadcastRow) -> Vec<Txid> {
+        self.beside_in_payment(row, true)
+            .into_iter()
+            .filter(|(other, tracked)| *tracked && !self.bumps(other, &row.txid))
+            .map(|(other, _)| other)
+            .collect()
+    }
+
+    /// Whether `txid` is a fee bump of `original`, or a bump of one. Such a transaction
+    /// stays listed when a server lost it and lists the original: sending it again
+    /// replaces the original, which is what the user asked for.
+    fn bumps(&self, txid: &Txid, original: &Txid) -> bool {
+        let mut at = *txid;
+        // A chain of bumps is as long as the rows at most.
+        for _ in 0..=self.broadcasts.len().saturating_add(self.retired.len()) {
+            match self.version(&at).and_then(|row| row.replaces) {
+                Some(replaced) if replaced == *original => return true,
+                Some(replaced) => at = replaced,
+                None => return false,
+            }
+        }
+        false
+    }
+
+    fn beside_in_payment(&self, row: &BroadcastRow, later_too: bool) -> Vec<(Txid, bool)> {
         let rival = |other: &BroadcastRow| {
             other.txid != row.txid
-                && other.created_at < row.created_at
+                && (later_too || other.created_at < row.created_at)
                 && other
                     .payments
                     .iter()
@@ -3897,14 +3929,7 @@ impl OnchainWallet {
                     }
                     next.confirmed = false;
                     if next.state == OnchainBroadcastState::Accepted {
-                        replaced_by_accepted.extend(
-                            state
-                                .sends
-                                .replaced_in_payment(row)
-                                .into_iter()
-                                .filter(|(_, tracked)| *tracked)
-                                .map(|(other, _)| other),
-                        );
+                        replaced_by_accepted.extend(state.sends.displaced_by_listed(row));
                     }
                 }
                 // The sync dropped it, which [`Self::may_evict`] allowed.
