@@ -1079,3 +1079,122 @@ async fn a_refusal_never_names_a_transaction_the_server_lists() {
     let rows = pending(&wallet).await;
     assert_eq!(state_of(&rows, two), Some(OnchainBroadcastState::Accepted));
 }
+
+#[tokio::test]
+async fn a_dismissal_takes_the_earlier_version_that_lost_to_a_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 60_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let first_coin = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .map(outpoint)
+        .unwrap();
+    // A payment, and a fee bump of it that never arrives.
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(1), Some(vec![first_coin.clone()]))
+            .await
+            .unwrap(),
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(5))
+            .await
+            .unwrap(),
+    );
+    // The server loses the original too, and a payment to someone else takes the coin
+    // and confirms.
+    chain.drop_tx(original);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(rows_sorted(&wallet), "dropped:rbf:1,dropped:send:1");
+    let other = accepted(
+        &at_the_rate_named(rate(1), |rate| {
+            wallet.clone().send_to_address(
+                address_of(0x44),
+                20_000,
+                rate,
+                Some(vec![first_coin.clone()]),
+            )
+        })
+        .await
+        .unwrap(),
+    );
+    chain.confirm(other);
+    wallet.clone().sync().await.unwrap();
+    // Neither can confirm now, and neither is listed. A reorg could bring them back, so
+    // both hold the address until that block is deep.
+    assert!(pending(&wallet).await.is_empty());
+    assert!(matches!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(1), None)
+            .await,
+        Err(OnchainWalletError::DroppedBroadcastPaysAddress { .. })
+    ));
+
+    // The app gives the bump up. The original it replaced goes with it: the app has no
+    // list to find it in.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(bump.to_string())
+        .await
+        .unwrap();
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+}
+
+#[tokio::test]
+async fn a_dismissal_leaves_the_earlier_version_that_is_in_a_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 60_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let sent = chain.last_broadcast();
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(5))
+            .await
+            .unwrap(),
+    );
+    // A miner has the original, and it confirms.
+    chain.drop_tx(original);
+    assert!(chain.mine_tx(&sent, &[]));
+    wallet.clone().sync().await.unwrap();
+    assert!(pending(&wallet).await.is_empty());
+
+    // The bump lost for good. Giving it up changes nothing for the payment: it is paid,
+    // and a new send to the address is a new payment.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(bump.to_string())
+        .await
+        .unwrap();
+    assert!(stored_rows(&wallet).contains("confirmed:send:1"));
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 30_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+}
