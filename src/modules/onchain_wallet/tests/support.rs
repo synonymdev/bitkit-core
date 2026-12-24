@@ -395,6 +395,18 @@ impl FakeChain {
         self.blocks.lock().unwrap().len() as u32 - 1
     }
 
+    /// The confirmed transaction that spends `outpoint`, with its height.
+    pub(super) fn confirmed_spender(&self, outpoint: OutPoint) -> Option<(Txid, u32)> {
+        let txs = self.txs.lock().unwrap();
+        let position = txs.spends.get(&outpoint).copied()?;
+        if txs.dropped.contains(&position) {
+            return None;
+        }
+        txs.list[position]
+            .2
+            .map(|height| (txs.list[position].1, height))
+    }
+
     pub(super) fn is_confirmed(&self, txid: Txid) -> bool {
         let txs = self.txs.lock().unwrap();
         txs.live(&txid)

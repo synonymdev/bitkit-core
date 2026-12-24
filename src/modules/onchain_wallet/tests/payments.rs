@@ -1,17 +1,25 @@
-//! The rule that keeps one payment from being paid twice, checked on random histories.
+//! The rule of the README's "One payment, paid once", on random histories: no payment is
+//! paid twice, whatever the server loses, refuses or gets back, whatever a miner
+//! confirms, and whenever the app is closed.
 //!
-//! A payment is every transaction made for it: the first send, its fee bumps, and a later
-//! send to the same address that was made while none of them had a settled outcome. While
-//! no server lists one of them and none is in a block, any that was handed to a server may
-//! still confirm. So a new send to one of the payment's addresses must share an input with
-//! each of them, or fail, unless the app dismissed it.
+//! Each history is checked by two oracles. One goes by what the app can see: a payment is
+//! settled while the wallet lists one of its transactions as accepted or confirmed. The
+//! other reads the fake server and chain alone: a payment that no server listed for as
+//! many syncs as the wallet needs to drop a transaction is one the wallet had every
+//! chance to know as unsettled, whatever it lists. A new transaction to an address shares
+//! a coin with every transaction of an unsettled payment to it that can still confirm.
 //!
-//! The test keeps its own record of what was handed over and reads the wallet only through
-//! its exported calls. The server forgets transactions and gets them back, answers are
-//! lost, the wallet restarts, a miner confirms whatever was ever handed over, and the last
-//! block is reorganised away.
+//! Three more checks run inside the histories: after quiet syncs the list says what the
+//! server has, and a settled payment leaves a new send to its address alone; an app that
+//! does what each error says gets its payment out; and at the end no payment has two
+//! confirmed transactions and no two of its transactions can both confirm.
+//!
+//! The histories send, name coins, send everything, make children, prepare sends and
+//! fee bumps, await answers while other calls run, stop the wallet during a broadcast,
+//! fail writes, bump, send again, dismiss, mine up to six deep and reorg.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bitcoin::{ScriptBuf, Transaction, Txid};
@@ -24,7 +32,78 @@ use super::support::*;
 
 use OnchainBroadcastRejection as Rejection;
 
-/// A small generator with a seed, so a failing history can be run again.
+// ── What the histories reach ────────────────────────────────────────────
+
+const NAMES: [&str; 29] = [
+    "histories",
+    "steps",
+    "new_payment_ok",
+    "forced_ok (joined an unsettled payment)",
+    "forced_ok_versions_checked_A",
+    "strict_pairs_checked_B",
+    "joined_several_payments",
+    "refused_dropped",
+    "refused_unsettled",
+    "bump_ok",
+    "bump_of_follow_up_ok",
+    "rebroadcast_ok",
+    "dismiss_ok",
+    "dismiss_unlisted_ok",
+    "cpfp_dest_ok",
+    "cpfp_own_ok",
+    "restart",
+    "restart_with_unsettled_payment",
+    "restart_during_broadcast",
+    "mined",
+    "mined_older_version",
+    "reorg",
+    "six_deep_dead_versions",
+    "failed_commit_ops",
+    "insist_runs",
+    "insist_dismissals",
+    "audits",
+    "settled_addresses_quoted",
+    "max_versions_of_one_payment",
+];
+static COUNTS: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
+
+fn count(name: &str) {
+    count_by(name, 1);
+}
+
+fn count_by(name: &str, by: u64) {
+    let at = NAMES
+        .iter()
+        .position(|n| n.starts_with(name))
+        .unwrap_or_else(|| panic!("no counter {name}"));
+    COUNTS[at].fetch_add(by, Ordering::Relaxed);
+}
+
+fn count_max(name: &str, value: u64) {
+    let at = NAMES.iter().position(|n| n.starts_with(name)).unwrap();
+    COUNTS[at].fetch_max(value, Ordering::Relaxed);
+}
+
+/// What the histories of this process reached so far.
+fn reached() -> String {
+    NAMES
+        .iter()
+        .enumerate()
+        .map(|(at, name)| format!("{name} = {}", COUNTS[at].load(Ordering::Relaxed)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn reached_of(name: &str) -> u64 {
+    let at = NAMES
+        .iter()
+        .position(|n| n.starts_with(name))
+        .unwrap_or_else(|| panic!("no counter {name}"));
+    COUNTS[at].load(Ordering::Relaxed)
+}
+
+// ── Dice ────────────────────────────────────────────────────────────────
+
 struct Dice(u64);
 
 impl Dice {
@@ -34,24 +113,23 @@ impl Dice {
         self.0 ^= self.0 << 17;
         self.0
     }
-
     fn below(&mut self, n: usize) -> usize {
         (self.next() % n.max(1) as u64) as usize
     }
-
     fn one_in(&mut self, n: usize) -> bool {
         self.below(n) == 0
     }
 }
 
-/// A transaction the wallet handed to the server.
+// ── Model ───────────────────────────────────────────────────────────────
+
 struct Handed {
     tx: Transaction,
-    /// The payments it belongs to, as the rule above gives them.
     payments: Vec<usize>,
-    /// Whether a node can have it: some hand-over was not refused.
     in_network: bool,
     dismissed: bool,
+    /// Made as a follow-up or a bump (not the first of its payment).
+    follow_up: bool,
 }
 
 #[derive(Default)]
@@ -59,9 +137,9 @@ struct Model {
     handed: Vec<Handed>,
     by_txid: HashMap<Txid, usize>,
     payments: usize,
-    /// Blocks a transaction of the wallet was confirmed in. Kept low: a row is given up
-    /// six blocks after its transaction confirmed, which is past what this test covers.
-    blocks: usize,
+    /// For the second oracle: per payment, how many counted syncs in a row found no transaction of it
+    /// at the server, with none there in between.
+    streak: HashMap<usize, u32>,
 }
 
 fn script(address: &str) -> ScriptBuf {
@@ -80,29 +158,45 @@ fn shares_input(a: &Transaction, b: &Transaction) -> bool {
     !inputs(a).is_disjoint(&inputs(b))
 }
 
-/// What the app can see of the outcomes: the entries a server lists, and the confirmed
-/// transactions.
-async fn settled_txids(wallet: &Arc<OnchainWallet>) -> HashSet<String> {
-    let mut settled: HashSet<String> = pending(wallet)
-        .await
-        .into_iter()
-        .filter(|row| row.state == OnchainBroadcastState::Accepted)
-        .map(|row| row.txid)
-        .collect();
-    let transactions = wallet.clone().list_transactions().await.unwrap();
-    settled.extend(
-        transactions
-            .into_iter()
-            .filter(|tx| tx.is_confirmed)
-            .map(|tx| tx.txid),
-    );
-    settled
+fn short(txid: &Txid) -> String {
+    txid.to_string()[..8].to_string()
 }
 
 impl Model {
-    /// The payments to `to` that have no settled outcome, by what the app can see.
-    fn unsettled_payments(&self, to: &ScriptBuf, settled: &HashSet<String>) -> Vec<usize> {
-        let live = |handed: &&Handed| handed.in_network && !handed.dismissed;
+    /// Ground truth: the transaction can never confirm, short of a reorg of six blocks:
+    /// a transaction six deep spends one of its coins or a coin of an unconfirmed
+    /// ancestor.
+    fn dead(&self, tx: &Transaction, chain: &FakeChain) -> bool {
+        let tip = chain.tip();
+        let txid = tx.compute_txid();
+        for input in &tx.input {
+            if let Some((spender, height)) = chain.confirmed_spender(input.previous_output) {
+                if spender != txid && tip.saturating_sub(height) + 1 >= 6 {
+                    return true;
+                }
+            }
+            let parent = input.previous_output.txid;
+            if let Some(at) = self.by_txid.get(&parent) {
+                if !chain.is_confirmed(parent) && self.dead(&self.handed[*at].tx, chain) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn stands(&self, handed: &Handed, chain: &FakeChain) -> bool {
+        handed.in_network && !handed.dismissed && !self.dead(&handed.tx, chain)
+    }
+
+    /// The first oracle: the payments to `to` with no settled outcome, by what
+    /// the app can see.
+    fn unsettled_payments(
+        &self,
+        to: &ScriptBuf,
+        settled: &HashSet<String>,
+        chain: &FakeChain,
+    ) -> Vec<usize> {
         let settled_payments: HashSet<usize> = self
             .handed
             .iter()
@@ -112,7 +206,7 @@ impl Model {
         let mut payments: Vec<usize> = self
             .handed
             .iter()
-            .filter(live)
+            .filter(|handed| self.stands(handed, chain))
             .filter(|handed| pays(&handed.tx, to))
             .flat_map(|handed| handed.payments.iter().copied())
             .filter(|payment| !settled_payments.contains(payment))
@@ -122,9 +216,7 @@ impl Model {
         payments
     }
 
-    /// Records what an operation handed over. `payments` are the payments a transaction
-    /// that is new belongs to; one the wallet handed over before keeps its own.
-    fn record(&mut self, new: &[Transaction], refused: bool, payments: &[usize]) {
+    fn record(&mut self, new: &[Transaction], refused: bool, payments: &[usize], follow_up: bool) {
         for tx in new {
             let txid = tx.compute_txid();
             match self.by_txid.get(&txid).copied() {
@@ -136,32 +228,136 @@ impl Model {
                         payments: payments.to_vec(),
                         in_network: !refused,
                         dismissed: false,
+                        follow_up,
                     });
                 }
             }
         }
+        for payment in payments {
+            let versions = self
+                .handed
+                .iter()
+                .filter(|handed| handed.payments.contains(payment))
+                .count();
+            count_max("max_versions_of_one_payment", versions as u64);
+        }
     }
 
-    /// The rule: a new payment shares an input with every transaction of the unsettled
-    /// payments to its address that a node can have.
-    fn check_new_payment(&self, tx: &Transaction, unsettled: &[usize]) -> Result<(), String> {
+    fn check_new_payment(
+        &self,
+        tx: &Transaction,
+        unsettled: &[usize],
+        chain: &FakeChain,
+    ) -> Result<u64, String> {
+        let mut checked = 0;
         for other in &self.handed {
-            let stands = other.in_network
-                && !other.dismissed
+            let stands = self.stands(other, chain)
                 && other
                     .payments
                     .iter()
                     .any(|payment| unsettled.contains(payment));
+            if stands {
+                checked += 1;
+            }
             if stands && !shares_input(tx, &other.tx) {
                 return Err(format!(
-                    "{} was handed over and shares no coin with {}, a transaction of an \
-                     unsettled payment to the same address",
-                    &tx.compute_txid().to_string()[..8],
-                    &other.tx.compute_txid().to_string()[..8]
+                    "by the wallet's list: {} was handed over and shares no coin with {}, a transaction \
+                     of an unsettled payment to the same address",
+                    short(&tx.compute_txid()),
+                    short(&other.tx.compute_txid())
                 ));
             }
         }
-        Ok(())
+        Ok(checked)
+    }
+
+    /// The second oracle, read from the server alone. A payment to `to` that no server listed for
+    /// `needed` counted syncs in a row is one the wallet had every chance to know as
+    /// unsettled, whatever it lists.
+    fn strict_check(
+        &self,
+        tx: &Transaction,
+        to: &ScriptBuf,
+        needed: u32,
+        chain: &FakeChain,
+    ) -> Result<u64, String> {
+        let mut checked = 0;
+        for payment in 1..=self.payments {
+            if self.streak.get(&payment).copied().unwrap_or(0) < needed {
+                continue;
+            }
+            let versions: Vec<&Handed> = self
+                .handed
+                .iter()
+                .filter(|handed| handed.payments.contains(&payment))
+                .collect();
+            if !versions.iter().any(|handed| pays(&handed.tx, to)) {
+                continue;
+            }
+            // A dismissed version takes the payment's earlier ones with it; go by what
+            // stands.
+            for other in versions {
+                if !self.stands(other, chain) {
+                    continue;
+                }
+                checked += 1;
+                if !shares_input(tx, &other.tx) {
+                    return Err(format!(
+                        "by the server alone: {} was handed over and shares no coin with {}, of payment \
+                         {payment} to the same address that no server listed for {needed} \
+                         syncs",
+                        short(&tx.compute_txid()),
+                        short(&other.tx.compute_txid())
+                    ));
+                }
+            }
+        }
+        Ok(checked)
+    }
+
+    fn live_payments(&self, chain: &FakeChain) -> HashSet<usize> {
+        self.handed
+            .iter()
+            .filter(|handed| chain.has_tx(handed.tx.compute_txid()))
+            .flat_map(|handed| handed.payments.iter().copied())
+            .collect()
+    }
+
+    fn update_liveness(&mut self, chain: &FakeChain) {
+        for payment in self.live_payments(chain) {
+            self.streak.insert(payment, 0);
+        }
+    }
+
+    fn on_counted_sync(&mut self, chain: &FakeChain) {
+        let live = self.live_payments(chain);
+        for payment in 1..=self.payments {
+            if live.contains(&payment) {
+                self.streak.insert(payment, 0);
+            } else {
+                *self.streak.entry(payment).or_insert(0) += 1;
+            }
+        }
+    }
+
+    fn dismiss(&mut self, txid: Txid, listed: &HashSet<String>) {
+        let Some(at) = self.by_txid.get(&txid).copied() else {
+            return;
+        };
+        let payments = self.handed[at].payments.clone();
+        let dismissed = self.handed[at].tx.clone();
+        for (other_at, other) in self.handed.iter_mut().enumerate() {
+            let earlier = other_at < at
+                && other
+                    .payments
+                    .iter()
+                    .any(|payment| payments.contains(payment))
+                && shares_input(&other.tx, &dismissed)
+                && !listed.contains(&other.tx.compute_txid().to_string());
+            if other_at == at || earlier {
+                other.dismissed = true;
+            }
+        }
     }
 }
 
@@ -176,13 +372,16 @@ fn plan(dice: &mut Dice) -> FakeBroadcast {
 
 fn no_bug(what: &str, error: &OnchainWalletError) -> Result<(), String> {
     match error {
-        OnchainWalletError::Internal { reason } => Err(format!("{what}: internal error: {reason}")),
+        OnchainWalletError::Internal { .. }
+        | OnchainWalletError::SigningFailed { .. }
+        | OnchainWalletError::TransactionVerificationFailed { .. } => {
+            Err(format!("{what}: bug-class error: {error:?}"))
+        }
         _ => Ok(()),
     }
 }
 
-/// What a send is asked to do.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Order {
     Pay {
         to: String,
@@ -191,162 +390,572 @@ enum Order {
     },
     All {
         to: String,
+        named: Option<Vec<OnchainOutPoint>>,
+    },
+    Child {
+        to: String,
+        parent: String,
     },
 }
 
 impl Order {
     fn to(&self) -> &str {
         match self {
-            Order::Pay { to, .. } | Order::All { to } => to,
+            Order::Pay { to, .. } | Order::All { to, .. } | Order::Child { to, .. } => to,
         }
     }
 }
 
-async fn random_order(dice: &mut Dice, wallet: &Arc<OnchainWallet>) -> Order {
-    let to = address_of(0x30 + dice.below(2) as u8);
-    if dice.one_in(8) {
-        return Order::All { to };
+enum HeldKind {
+    New(Order),
+    Bump(Txid),
+}
+
+#[derive(Clone, Copy)]
+struct Options {
+    /// Counted syncs without a listing after which oracle B holds the wallet to the rule,
+    /// on top of the wallet's own misses.
+    strict_margin: u32,
+    steps: usize,
+    audit: bool,
+}
+
+struct Run {
+    dice: Dice,
+    dir: tempfile::TempDir,
+    chain: Arc<FakeChain>,
+    wallet: Arc<OnchainWallet>,
+    model: Model,
+    held: Vec<(Arc<PreparedOnchainSend>, HeldKind)>,
+    log: Vec<String>,
+    misses: u32,
+    options: Options,
+    blocks: usize,
+    funded_tip: u32,
+}
+
+impl Run {
+    fn tune(&self) {
+        self.wallet.set_eviction_grace_for_test(0);
+        self.wallet.set_unknown_dismiss_age_for_test(0);
+        self.wallet.set_misses_before_drop_for_test(self.misses);
     }
-    let named = if dice.one_in(3) {
-        let coins = spendable(wallet).await;
-        let mut named = Vec::new();
-        for _ in 0..1 + dice.below(2) {
-            if !coins.is_empty() {
-                named.push(outpoint(&coins[dice.below(coins.len())]));
-            }
-        }
-        named.dedup_by(|a, b| a.txid == b.txid && a.vout == b.vout);
-        (!named.is_empty()).then_some(named)
-    } else {
-        None
-    };
-    Order::Pay {
-        to,
-        sats: 9_000 + 1_000 * dice.below(15) as u64,
-        named,
+
+    fn needed(&self) -> u32 {
+        self.misses + self.options.strict_margin
     }
-}
 
-async fn send_now(
-    wallet: &Arc<OnchainWallet>,
-    order: &Order,
-    rate: OnchainFeeRate,
-) -> Result<OnchainSendResult, OnchainWalletError> {
-    // As an app: asked again at the rate a replacement needs.
-    at_the_rate_named(rate, |rate| async move {
-        match order.clone() {
-            Order::Pay { to, sats, named } => {
-                wallet.clone().send_to_address(to, sats, rate, named).await
-            }
-            Order::All { to } => wallet.clone().send_all_to_address(to, rate, None).await,
-        }
-    })
-    .await
-}
-
-async fn prepare(
-    wallet: &Arc<OnchainWallet>,
-    order: &Order,
-    rate: OnchainFeeRate,
-) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
-    at_the_rate_named(rate, |rate| async move {
-        match order.clone() {
-            Order::Pay { to, sats, named } => {
-                wallet
-                    .clone()
-                    .prepare_send_to_address(to, sats, rate, named)
-                    .await
-            }
-            Order::All { to } => {
-                wallet
-                    .clone()
-                    .prepare_send_all_to_address(to, rate, None)
-                    .await
+    /// The wallet's list, as the app reads it after every call.
+    ///
+    /// A transaction the app dismissed is listed again once a server lists it or it is in
+    /// a block. The app sees it there, so it is one of its payment's transactions again.
+    async fn see_list(&mut self) -> Vec<OnchainPendingBroadcast> {
+        let rows = pending(&self.wallet).await;
+        for row in &rows {
+            let listed = row.txid.parse::<Txid>().ok();
+            if let Some(at) = listed.and_then(|txid| self.model.by_txid.get(&txid).copied()) {
+                self.model.handed[at].dismissed = false;
             }
         }
-    })
-    .await
-}
+        rows
+    }
 
-/// One random history. `Err` says which rule broke.
-async fn history(seed: u64, steps: usize, log: &mut Vec<String>) -> Result<(), String> {
-    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-    let dir = tempfile::tempdir().unwrap();
-    let chain = FakeChain::new();
-    let mut wallet = funded(dir.path(), &chain, &[60_000; 7]).await;
-    let misses = 1 + dice.below(2) as u32;
-    let tune = |wallet: &Arc<OnchainWallet>| {
-        wallet.set_eviction_grace_for_test(0);
-        wallet.set_unknown_dismiss_age_for_test(0);
-        wallet.set_misses_before_drop_for_test(misses);
-    };
-    tune(&wallet);
-    let mut model = Model::default();
-    let mut held: Vec<(Arc<PreparedOnchainSend>, Order)> = Vec::new();
+    /// What the app sees as settled: the transactions listed as accepted or confirmed.
+    async fn visible_settled(&mut self) -> HashSet<String> {
+        let mut settled: HashSet<String> = self
+            .see_list()
+            .await
+            .into_iter()
+            .filter(|row| row.state == OnchainBroadcastState::Accepted)
+            .map(|row| row.txid)
+            .collect();
+        let transactions = self.wallet.clone().list_transactions().await.unwrap();
+        settled.extend(
+            transactions
+                .into_iter()
+                .filter(|tx| tx.is_confirmed)
+                .map(|tx| tx.txid),
+        );
+        settled
+    }
 
-    // Hands over what `result` of a new payment says, and checks the rule for it.
-    macro_rules! settle_payment {
-        ($what:expr, $before:expr, $order:expr, $settled:expr, $plan:expr, $result:expr) => {{
-            let to = script($order.to());
-            let unsettled = model.unsettled_payments(&to, &$settled);
-            let new: Vec<Transaction> = chain.broadcasts.lock().unwrap()[$before..].to_vec();
-            // What the wallet was told decides: a refusal it was told of leaves the
-            // transaction with no node.
-            let _ = $plan;
-            let refused = matches!(&$result, Ok(OnchainSendResult::Rejected { .. }));
-            match &$result {
-                Ok(_) => {
-                    let payments = if unsettled.is_empty() {
-                        model.payments += 1;
-                        vec![model.payments]
-                    } else {
-                        unsettled.clone()
-                    };
-                    if !refused {
-                        for tx in &new {
-                            if !model.by_txid.contains_key(&tx.compute_txid()) {
-                                model.check_new_payment(tx, &unsettled)?;
+    fn new_since(&self, before: usize) -> Vec<Transaction> {
+        self.chain.broadcasts.lock().unwrap()[before..].to_vec()
+    }
+
+    async fn random_order(&mut self) -> Order {
+        let to = address_of(0x30 + self.dice.below(2) as u8);
+        let coins = spendable(&self.wallet).await;
+        let mut named = None;
+        if self.dice.one_in(3) && !coins.is_empty() {
+            let mut picked = Vec::new();
+            for _ in 0..1 + self.dice.below(3) {
+                picked.push(outpoint(&coins[self.dice.below(coins.len())]));
+            }
+            picked.sort_by(|a, b| (a.txid.clone(), a.vout).cmp(&(b.txid.clone(), b.vout)));
+            picked.dedup_by(|a, b| a.txid == b.txid && a.vout == b.vout);
+            named = Some(picked);
+        }
+        if self.dice.one_in(8) {
+            return Order::All { to, named };
+        }
+        if self.dice.one_in(12) {
+            let transactions = self.wallet.clone().list_transactions().await.unwrap();
+            let unconfirmed: Vec<String> = transactions
+                .into_iter()
+                .filter(|tx| !tx.is_confirmed)
+                .map(|tx| tx.txid)
+                .collect();
+            if !unconfirmed.is_empty() {
+                let parent = unconfirmed[self.dice.below(unconfirmed.len())].clone();
+                return Order::Child { to, parent };
+            }
+        }
+        Order::Pay {
+            to,
+            sats: 9_000 + 1_000 * self.dice.below(30) as u64,
+            named,
+        }
+    }
+
+    /// Records what a new payment handed over and checks both oracles.
+    fn settle_new(
+        &mut self,
+        what: &str,
+        before: usize,
+        to: &str,
+        settled: &HashSet<String>,
+        plan: FakeBroadcast,
+        result: &Result<OnchainSendResult, OnchainWalletError>,
+    ) -> Result<(), String> {
+        let to = script(to);
+        // What the server holds may have changed inside this step.
+        self.model.update_liveness(&self.chain);
+        let unsettled = self.model.unsettled_payments(&to, settled, &self.chain);
+        let new = self.new_since(before);
+        match result {
+            Ok(outcome) => {
+                let refused = matches!(outcome, OnchainSendResult::Rejected { .. });
+                if refused
+                    && matches!(
+                        plan,
+                        FakeBroadcast::Lose | FakeBroadcast::AcceptAndLoseReply
+                    )
+                {
+                    return Err(format!(
+                        "{what}: reported Rejected, but the server was to {plan:?}"
+                    ));
+                }
+                if new.is_empty() {
+                    return Err(format!("{what}: Ok without a hand-over"));
+                }
+                let payments = if unsettled.is_empty() {
+                    self.model.payments += 1;
+                    vec![self.model.payments]
+                } else {
+                    unsettled.clone()
+                };
+                if !refused {
+                    for tx in &new {
+                        if self.model.by_txid.contains_key(&tx.compute_txid()) {
+                            continue;
+                        }
+                        let checked = self.model.check_new_payment(tx, &unsettled, &self.chain)?;
+                        let strict =
+                            self.model
+                                .strict_check(tx, &to, self.needed(), &self.chain)?;
+                        count("new_payment_ok");
+                        count_by("strict_pairs_checked_B", strict);
+                        if !unsettled.is_empty() {
+                            count("forced_ok");
+                            count_by("forced_ok_versions_checked_A", checked);
+                            if unsettled.len() > 1 {
+                                count("joined_several_payments");
                             }
                         }
                     }
-                    model.record(&new, refused, &payments);
                 }
-                Err(error) => {
-                    chain.broadcast_plan.lock().unwrap().clear();
-                    no_bug($what, error)?;
-                    if !new.is_empty() {
-                        return Err(format!("{}: handed over and failed with {error:?}", $what));
+                self.model
+                    .record(&new, refused, &payments, !unsettled.is_empty());
+            }
+            Err(error) => {
+                self.chain.broadcast_plan.lock().unwrap().clear();
+                no_bug(what, error)?;
+                match error {
+                    OnchainWalletError::DroppedBroadcastPaysAddress { .. } => {
+                        count("refused_dropped")
                     }
+                    OnchainWalletError::UnsettledBroadcastPaysAddress { .. } => {
+                        count("refused_unsettled")
+                    }
+                    _ => {}
+                }
+                if !new.is_empty() {
+                    return Err(format!("{what}: handed over and failed with {error:?}"));
                 }
             }
-        }};
+        }
+        Ok(())
     }
 
-    for step in 0..steps {
-        let rows = pending(&wallet).await;
-        let any_row = (!rows.is_empty()).then(|| rows[dice.below(rows.len())].clone());
-        let any_handed = (!model.handed.is_empty()).then(|| dice.below(model.handed.len()));
-        let before = chain.broadcast_count();
-        let outcome = plan(&mut dice);
-        let rate = rate(1 + dice.below(4) as u64);
-        match dice.below(23) {
-            0..=3 => {
-                let order = random_order(&mut dice, &wallet).await;
-                let settled = settled_txids(&wallet).await;
-                chain.plan_broadcasts(&[outcome]);
-                let result = send_now(&wallet, &order, rate).await;
-                log.push(format!("{step} send {outcome:?} -> {result:?}"));
-                settle_payment!("send", before, order, settled, outcome, result);
+    async fn send_now(
+        wallet: &Arc<OnchainWallet>,
+        order: &Order,
+        rate: OnchainFeeRate,
+    ) -> Result<OnchainSendResult, OnchainWalletError> {
+        match order.clone() {
+            Order::Pay { to, sats, named } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet
+                        .clone()
+                        .send_to_address(to.clone(), sats, rate, named.clone())
+                })
+                .await
+            }
+            Order::All { to, named } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet
+                        .clone()
+                        .send_all_to_address(to.clone(), rate, named.clone())
+                })
+                .await
+            }
+            Order::Child { to, parent } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet
+                        .clone()
+                        .accelerate_by_cpfp(parent.clone(), Some(rate), Some(to.clone()))
+                })
+                .await
+            }
+        }
+    }
+
+    async fn prepare(
+        wallet: &Arc<OnchainWallet>,
+        order: &Order,
+        rate: OnchainFeeRate,
+    ) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
+        match order.clone() {
+            Order::Pay { to, sats, named } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet
+                        .clone()
+                        .prepare_send_to_address(to.clone(), sats, rate, named.clone())
+                })
+                .await
+            }
+            Order::All { to, named } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet
+                        .clone()
+                        .prepare_send_all_to_address(to.clone(), rate, named.clone())
+                })
+                .await
+            }
+            Order::Child { to, parent } => {
+                at_the_rate_named(rate, |rate| {
+                    wallet.clone().prepare_accelerate_by_cpfp(
+                        parent.clone(),
+                        Some(rate),
+                        Some(to.clone()),
+                    )
+                })
+                .await
+            }
+        }
+    }
+
+    /// A sync. One that counts for the second oracle comes a minute after the one before:
+    /// the wallet takes two misses of a transaction only that far apart.
+    async fn sync(&mut self, counted: bool, note: &str) -> bool {
+        if counted {
+            self.wallet.age_misses_for_test(60);
+        }
+        let synced = self.wallet.clone().sync().await;
+        self.log
+            .push(format!("   {note} sync -> {}", synced.is_ok()));
+        self.see_list().await;
+        self.model.update_liveness(&self.chain);
+        if synced.is_ok() && counted {
+            self.model.on_counted_sync(&self.chain);
+        }
+        synced.is_ok()
+    }
+
+    /// A bump's outcome: it spends every coin of its original and joins its payments.
+    fn settle_bump(
+        &mut self,
+        before: usize,
+        original: Txid,
+        plan: FakeBroadcast,
+        result: &Result<OnchainSendResult, OnchainWalletError>,
+    ) -> Result<(), String> {
+        let new = self.new_since(before);
+        match result {
+            Ok(outcome) => {
+                let Some(at) = self.model.by_txid.get(&original).copied() else {
+                    return Err("a bump of a transaction the model never saw".into());
+                };
+                let refused = matches!(outcome, OnchainSendResult::Rejected { .. });
+                if refused
+                    && matches!(
+                        plan,
+                        FakeBroadcast::Lose | FakeBroadcast::AcceptAndLoseReply
+                    )
+                {
+                    return Err(format!(
+                        "bump: reported Rejected, but the server was to {plan:?}"
+                    ));
+                }
+                for tx in &new {
+                    if !inputs(tx).is_superset(&inputs(&self.model.handed[at].tx)) {
+                        return Err("a bump left out a coin of its original".into());
+                    }
+                    for (vout, output) in self.model.handed[at].tx.output.iter().enumerate() {
+                        let external = [script(&address_of(0x30)), script(&address_of(0x31))]
+                            .contains(&output.script_pubkey);
+                        if external && !pays(tx, &output.script_pubkey) {
+                            return Err(format!("a bump dropped the payment output {vout}"));
+                        }
+                    }
+                }
+                let payments = self.model.handed[at].payments.clone();
+                if !refused {
+                    count("bump_ok");
+                    if self.model.handed[at].follow_up {
+                        count("bump_of_follow_up_ok");
+                    }
+                }
+                self.model.record(&new, refused, &payments, true);
+            }
+            Err(error) => {
+                self.chain.broadcast_plan.lock().unwrap().clear();
+                no_bug("bump", error)?;
+                if !new.is_empty() {
+                    return Err(format!("bump: handed over and failed with {error:?}"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The reporting check: after quiet syncs the wallet's list says what the server has.
+    async fn audit(&mut self) -> Result<(), String> {
+        for _ in 0..self.misses + 2 {
+            if !self.sync(true, "audit").await {
+                return Ok(());
+            }
+        }
+        count("audits");
+        let rows = pending(&self.wallet).await;
+        for row in &rows {
+            let txid: Txid = row.txid.parse().unwrap();
+            let live = self.chain.has_tx(txid);
+            match row.state {
+                OnchainBroadcastState::Accepted if !live => {
+                    return Err(format!(
+                        "AUDIT: {} is listed Accepted after quiet syncs and the server does \
+                         not have it",
+                        short(&txid)
+                    ));
+                }
+                OnchainBroadcastState::Dropped if live => {
+                    return Err(format!(
+                        "AUDIT: {} is listed Dropped after quiet syncs and the server has it",
+                        short(&txid)
+                    ));
+                }
+                OnchainBroadcastState::Unknown => {
+                    return Err(format!(
+                        "AUDIT: {} is still Unknown after quiet syncs (server has it: {live})",
+                        short(&txid)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        // A payment the wallet lists as settled leaves a new send to its address alone.
+        let settled = self.visible_settled().await;
+        for byte in [0x30, 0x31] {
+            let to = address_of(byte);
+            if !self
+                .model
+                .unsettled_payments(&script(&to), &settled, &self.chain)
+                .is_empty()
+            {
+                continue;
+            }
+            count("settled_addresses_quoted");
+            let quote = self
+                .wallet
+                .clone()
+                .calculate_total_fee(to, 9_000, rate(1), None)
+                .await;
+            if let Err(
+                error @ (OnchainWalletError::DroppedBroadcastPaysAddress { .. }
+                | OnchainWalletError::UnsettledBroadcastPaysAddress { .. }),
+            ) = quote
+            {
+                return Err(format!(
+                    "AUDIT: every payment to an address is settled and a new send to it is \
+                     refused with {error:?}"
+                ));
+            }
+        }
+        let listed: HashMap<String, OnchainBroadcastState> = rows
+            .iter()
+            .map(|row| (row.txid.clone(), row.state))
+            .collect();
+        let transactions = self.wallet.clone().list_transactions().await.unwrap();
+        for handed in &self.model.handed {
+            let txid = handed.tx.compute_txid();
+            let id = txid.to_string();
+            if self.chain.is_confirmed(txid) {
+                if !transactions
+                    .iter()
+                    .any(|tx| tx.txid == id && tx.is_confirmed)
+                {
+                    return Err(format!(
+                        "AUDIT: {} is confirmed and the wallet does not list it confirmed",
+                        short(&txid)
+                    ));
+                }
+            } else if self.chain.has_tx(txid) && !handed.dismissed {
+                if listed.get(&id) != Some(&OnchainBroadcastState::Accepted) {
+                    return Err(format!(
+                        "AUDIT: the server has {} in its mempool and the wallet lists it as \
+                         {:?}",
+                        short(&txid),
+                        listed.get(&id)
+                    ));
+                }
+                if !transactions.iter().any(|tx| tx.txid == id) {
+                    return Err(format!(
+                        "AUDIT: the server has {} in its mempool and list_transactions lacks it",
+                        short(&txid)
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The liveness check: an app that does what each error says gets its payment out.
+    async fn insist(&mut self, rate: OnchainFeeRate) -> Result<(), String> {
+        count("insist_runs");
+        let to = address_of(0x30 + self.dice.below(2) as u8);
+        let mut last_unsettled: Option<(String, u32)> = None;
+        for round in 0..24 {
+            let settled = self.visible_settled().await;
+            let before = self.chain.broadcast_count();
+            self.chain.plan_broadcasts(&[FakeBroadcast::Accept]);
+            let result = at_the_rate_named(rate, |rate| {
+                self.wallet
+                    .clone()
+                    .send_to_address(to.clone(), 9_000, rate, None)
+            })
+            .await;
+            self.log.push(format!("   insist {round} -> {result:?}"));
+            self.settle_new(
+                "insist",
+                before,
+                &to,
+                &settled,
+                FakeBroadcast::Accept,
+                &result,
+            )?;
+            self.model.update_liveness(&self.chain);
+            match result {
+                Ok(_) => return Ok(()),
+                Err(OnchainWalletError::DroppedBroadcastPaysAddress { txid }) => {
+                    let listed: HashSet<String> = pending(&self.wallet)
+                        .await
+                        .into_iter()
+                        .map(|row| row.txid)
+                        .collect();
+                    let dismissed = self
+                        .wallet
+                        .clone()
+                        .dismiss_dropped_broadcast(txid.clone())
+                        .await;
+                    if let Err(error) = dismissed {
+                        return Err(format!(
+                            "LIVENESS: DroppedBroadcastPaysAddress names {} (listed: {}), and \
+                             dismissing it fails with {error:?}",
+                            &txid[..8],
+                            listed.contains(&txid)
+                        ));
+                    }
+                    count("insist_dismissals");
+                    self.model.dismiss(txid.parse().unwrap(), &listed);
+                }
+                Err(OnchainWalletError::UnsettledBroadcastPaysAddress { txid }) => {
+                    let times = match &last_unsettled {
+                        Some((last, times)) if *last == txid => times + 1,
+                        _ => 1,
+                    };
+                    if times >= 3 {
+                        return Err(format!(
+                            "LIVENESS: UnsettledBroadcastPaysAddress names {} again after {} \
+                             rounds of syncs",
+                            &txid[..8],
+                            times - 1
+                        ));
+                    }
+                    last_unsettled = Some((txid, times));
+                    for _ in 0..self.misses + 1 {
+                        self.sync(true, "insist").await;
+                    }
+                }
+                Err(_) => return Ok(()),
+            }
+        }
+        Err("LIVENESS: 24 rounds of doing what the errors say did not get a payment out".into())
+    }
+
+    async fn step(&mut self, step: usize) -> Result<(), String> {
+        let rows = pending(&self.wallet).await;
+        let any_row = (!rows.is_empty()).then(|| rows[self.dice.below(rows.len())].clone());
+        let any_handed =
+            (!self.model.handed.is_empty()).then(|| self.dice.below(self.model.handed.len()));
+        let before = self.chain.broadcast_count();
+        let outcome = plan(&mut self.dice);
+        let rate = rate(1 + self.dice.below(4) as u64);
+        match self.dice.below(37) {
+            0..=4 => {
+                let order = self.random_order().await;
+                let settled = self.visible_settled().await;
+                let failing = self.dice.one_in(12);
+                if failing {
+                    count("failed_commit_ops");
+                    self.wallet.store_for_test().fail_commits(true);
+                }
+                self.chain.plan_broadcasts(&[outcome]);
+                let result = Self::send_now(&self.wallet, &order, rate).await;
+                self.wallet.store_for_test().fail_commits(false);
+                self.log.push(format!(
+                    "{step} send {order:?} {outcome:?} failing={failing} -> {result:?}"
+                ));
+                if failing && matches!(result, Ok(OnchainSendResult::Rejected { .. })) {
+                    return Err("a send reported Rejected with its write failing".into());
+                }
+                self.settle_new("send", before, order.to(), &settled, outcome, &result)?;
+                if matches!(order, Order::Child { .. })
+                    && matches!(result, Ok(ref sent) if !matches!(sent, OnchainSendResult::Rejected { .. }))
+                {
+                    count("cpfp_dest_ok");
+                }
             }
             // A send whose answer is awaited while other calls run.
-            4 | 5 => {
-                let order = random_order(&mut dice, &wallet).await;
-                let settled = settled_txids(&wallet).await;
-                let (started, release) = pause_next_broadcast(&chain);
+            5..=7 => {
+                let order = self.random_order().await;
+                let settled = self.visible_settled().await;
+                let (started, release) = pause_next_broadcast(&self.chain);
                 let first = order.clone();
-                let sender = wallet.clone();
+                let sender = self.wallet.clone();
                 let mut waiting =
-                    tokio::spawn(async move { send_now(&sender, &first, rate).await });
+                    tokio::spawn(async move { Self::send_now(&sender, &first, rate).await });
                 let reached = tokio::task::spawn_blocking(move || started.recv().is_ok());
                 let early = tokio::select! {
                     biased;
@@ -357,248 +966,470 @@ async fn history(seed: u64, steps: usize, log: &mut Vec<String>) -> Result<(), S
                     result = &mut waiting => Some(result.unwrap()),
                 };
                 if let Some(result) = early {
-                    // It failed before the network.
-                    *chain.broadcast_pause.lock().unwrap() = None;
-                    log.push(format!("{step} send (not sent) -> {result:?}"));
+                    *self.chain.broadcast_pause.lock().unwrap() = None;
+                    self.log
+                        .push(format!("{step} send (not sent) {order:?} -> {result:?}"));
                     match result {
                         Err(error) => no_bug("send", &error)?,
                         Ok(_) => return Err("a send ended without a hand-over".into()),
                     }
-                    continue;
+                    return Ok(());
                 }
-                // Handed over: until its answer is in, a node may have it.
-                let first_tx: Vec<Transaction> =
-                    chain.broadcasts.lock().unwrap()[before..].to_vec();
+                let first_tx = self.new_since(before);
                 let first_txid = first_tx[0].compute_txid();
-                if !model.by_txid.contains_key(&first_txid) {
-                    let unsettled = model.unsettled_payments(&script(order.to()), &settled);
+                let to = script(order.to());
+                if !self.model.by_txid.contains_key(&first_txid) {
+                    self.model.update_liveness(&self.chain);
+                    let unsettled = self.model.unsettled_payments(&to, &settled, &self.chain);
                     let payments = if unsettled.is_empty() {
-                        model.payments += 1;
-                        vec![model.payments]
+                        self.model.payments += 1;
+                        vec![self.model.payments]
                     } else {
                         unsettled.clone()
                     };
-                    model.check_new_payment(&first_tx[0], &unsettled)?;
-                    model.record(&first_tx, false, &payments);
-                }
-                log.push(format!(
-                    "{step} send to {} awaits its answer: {}",
-                    &order.to()[..10],
-                    &first_txid.to_string()[..8]
-                ));
-                // Meanwhile: another payment, or a sync.
-                for _ in 0..1 + dice.below(2) {
-                    if dice.one_in(3) {
-                        let synced = wallet.clone().sync().await;
-                        log.push(format!("{step}   meanwhile sync -> {}", synced.is_ok()));
-                        continue;
+                    let checked =
+                        self.model
+                            .check_new_payment(&first_tx[0], &unsettled, &self.chain)?;
+                    let strict =
+                        self.model
+                            .strict_check(&first_tx[0], &to, self.needed(), &self.chain)?;
+                    count("new_payment_ok");
+                    count_by("strict_pairs_checked_B", strict);
+                    if !unsettled.is_empty() {
+                        count("forced_ok");
+                        count_by("forced_ok_versions_checked_A", checked);
+                        if unsettled.len() > 1 {
+                            count("joined_several_payments");
+                        }
                     }
-                    let second = random_order(&mut dice, &wallet).await;
-                    let second_settled = settled_txids(&wallet).await;
-                    let second_before = chain.broadcast_count();
-                    let second_plan = plan(&mut dice);
-                    chain.plan_broadcasts(&[second_plan]);
-                    let result = send_now(&wallet, &second, rate).await;
-                    log.push(format!(
-                        "{step}   meanwhile send {second_plan:?} -> {result:?}"
-                    ));
-                    settle_payment!(
-                        "send meanwhile",
-                        second_before,
-                        second,
-                        second_settled,
-                        second_plan,
-                        result
-                    );
+                    self.model
+                        .record(&first_tx, false, &payments, !unsettled.is_empty());
                 }
-                chain.plan_broadcasts(&[outcome]);
+                self.log.push(format!(
+                    "{step} send {order:?} awaits its answer: {}",
+                    short(&first_txid)
+                ));
+                let mut stopped = false;
+                for _ in 0..1 + self.dice.below(3) {
+                    match self.dice.below(8) {
+                        0 | 1 => {
+                            self.sync(false, "meanwhile").await;
+                        }
+                        2 => {
+                            // A bump of the one that is awaited, or of another row.
+                            let rows = pending(&self.wallet).await;
+                            if rows.is_empty() {
+                                continue;
+                            }
+                            let row = rows[self.dice.below(rows.len())].clone();
+                            let original: Txid = row.txid.parse().unwrap();
+                            let bump_before = self.chain.broadcast_count();
+                            let bump_plan = plan(&mut self.dice);
+                            self.chain.plan_broadcasts(&[bump_plan]);
+                            let bump_rate = super::send::rate(8 + self.dice.below(40) as u64);
+                            let result = at_the_rate_named(bump_rate, |rate| {
+                                self.wallet.clone().bump_fee_by_rbf(row.txid.clone(), rate)
+                            })
+                            .await;
+                            self.log.push(format!(
+                                "{step}   meanwhile bump {} {bump_plan:?} -> {result:?}",
+                                &row.txid[..8]
+                            ));
+                            self.settle_bump(bump_before, original, bump_plan, &result)?;
+                        }
+                        3 if !stopped && self.dice.one_in(2) => {
+                            // The app is closed while the answer is on its way.
+                            self.held.clear();
+                            self.wallet.clone().stop().await.unwrap();
+                            stopped = true;
+                            count("restart_during_broadcast");
+                            self.log.push(format!("{step}   meanwhile stop"));
+                            break;
+                        }
+                        _ => {
+                            let second = self.random_order().await;
+                            let second_settled = self.visible_settled().await;
+                            let second_before = self.chain.broadcast_count();
+                            let second_plan = plan(&mut self.dice);
+                            self.chain.plan_broadcasts(&[second_plan]);
+                            let result = Self::send_now(&self.wallet, &second, rate).await;
+                            self.log.push(format!(
+                                "{step}   meanwhile send {second:?} {second_plan:?} -> {result:?}"
+                            ));
+                            self.settle_new(
+                                "send meanwhile",
+                                second_before,
+                                second.to(),
+                                &second_settled,
+                                second_plan,
+                                &result,
+                            )?;
+                        }
+                    }
+                }
+                let failing = !stopped && self.dice.one_in(6);
+                if failing {
+                    count("failed_commit_ops");
+                    self.wallet.store_for_test().fail_commits(true);
+                }
+                self.chain.plan_broadcasts(&[outcome]);
                 release.send(()).unwrap();
                 let result = waiting.await.unwrap();
-                log.push(format!("{step} send (awaited) {outcome:?} -> {result:?}"));
+                if !stopped {
+                    self.wallet.store_for_test().fail_commits(false);
+                }
+                self.log.push(format!(
+                    "{step} send (awaited) {outcome:?} failing={failing} stopped={stopped} -> \
+                     {result:?}"
+                ));
                 match &result {
-                    // Refused and taken back: no node has it.
                     Ok(OnchainSendResult::Rejected { .. }) => {
-                        let at = model.by_txid[&first_txid];
-                        model.handed[at].in_network = false;
+                        if failing || stopped {
+                            return Err(
+                                "an awaited send reported Rejected though that was not stored"
+                                    .into(),
+                            );
+                        }
+                        if matches!(
+                            outcome,
+                            FakeBroadcast::Lose | FakeBroadcast::AcceptAndLoseReply
+                        ) {
+                            return Err(format!(
+                                "awaited send: reported Rejected, the server was to {outcome:?}"
+                            ));
+                        }
+                        let at = self.model.by_txid[&first_txid];
+                        self.model.handed[at].in_network = false;
                     }
                     Ok(_) => {}
                     Err(error) => return Err(format!("awaited send failed: {error:?}")),
                 }
+                if stopped {
+                    let old =
+                        std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
+                    drop(old);
+                    self.tune();
+                    self.model.streak.clear();
+                }
             }
-            6 => {
-                let order = random_order(&mut dice, &wallet).await;
-                match prepare(&wallet, &order, rate).await {
-                    Ok(prepared) => held.push((prepared, order)),
+            8 | 9 => {
+                // Prepare a payment, a child or a bump.
+                if self.dice.one_in(4) {
+                    let Some(row) = any_row else { return Ok(()) };
+                    let bump_rate = super::send::rate(8 + self.dice.below(40) as u64);
+                    let prepared = at_the_rate_named(bump_rate, |rate| {
+                        self.wallet
+                            .clone()
+                            .prepare_bump_fee_by_rbf(row.txid.clone(), rate)
+                    })
+                    .await;
+                    match prepared {
+                        Ok(prepared) => self
+                            .held
+                            .push((prepared, HeldKind::Bump(row.txid.parse().unwrap()))),
+                        Err(error) => no_bug("prepare bump", &error)?,
+                    }
+                    return Ok(());
+                }
+                let order = self.random_order().await;
+                match Self::prepare(&self.wallet, &order, rate).await {
+                    Ok(prepared) => self.held.push((prepared, HeldKind::New(order))),
                     Err(error) => no_bug("prepare", &error)?,
                 }
             }
-            7 | 8 => {
-                if held.is_empty() {
-                    continue;
+            10..=12 => {
+                if self.held.is_empty() {
+                    return Ok(());
                 }
-                let (prepared, order) = held.remove(dice.below(held.len()));
-                if dice.one_in(4) {
+                let at = self.dice.below(self.held.len());
+                let (prepared, kind) = self.held.remove(at);
+                if self.dice.one_in(5) {
                     let _ = prepared.cancel().await;
-                    continue;
+                    return Ok(());
                 }
-                let settled = settled_txids(&wallet).await;
-                chain.plan_broadcasts(&[outcome]);
+                let settled = self.visible_settled().await;
+                self.chain.plan_broadcasts(&[outcome]);
                 let result = prepared.clone().broadcast().await;
-                log.push(format!("{step} prepared {outcome:?} -> {result:?}"));
-                settle_payment!("prepared", before, order, settled, outcome, result);
-            }
-            9 | 10 => {
-                let Some(row) = any_row else { continue };
-                let original: Txid = row.txid.parse().unwrap();
-                let Some(at) = model.by_txid.get(&original).copied() else {
-                    continue;
-                };
-                let payments = model.handed[at].payments.clone();
-                chain.plan_broadcasts(&[outcome]);
-                let result =
-                    at_the_rate_named(super::send::rate(8 + dice.below(40) as u64), |rate| {
-                        wallet.clone().bump_fee_by_rbf(row.txid.clone(), rate)
-                    })
-                    .await;
-                log.push(format!(
-                    "{step} bump {} {outcome:?} -> {result:?}",
-                    &row.txid[..8]
-                ));
-                let new: Vec<Transaction> = chain.broadcasts.lock().unwrap()[before..].to_vec();
-                match &result {
-                    Ok(_) => {
-                        // A bump spends every coin of what it replaces.
-                        for tx in &new {
-                            if !inputs(tx).is_superset(&inputs(&model.handed[at].tx)) {
-                                return Err("a bump left out a coin of its original".into());
-                            }
-                        }
-                        let refused = matches!(result, Ok(OnchainSendResult::Rejected { .. }));
-                        model.record(&new, refused, &payments);
+                match kind {
+                    HeldKind::New(order) => {
+                        self.log.push(format!(
+                            "{step} prepared {order:?} {outcome:?} -> {result:?}"
+                        ));
+                        self.settle_new(
+                            "prepared",
+                            before,
+                            order.to(),
+                            &settled,
+                            outcome,
+                            &result,
+                        )?;
                     }
-                    Err(error) => {
-                        chain.broadcast_plan.lock().unwrap().clear();
-                        no_bug("bump", error)?;
+                    HeldKind::Bump(original) => {
+                        self.log.push(format!(
+                            "{step} prepared bump of {} {outcome:?} -> {result:?}",
+                            short(&original)
+                        ));
+                        self.settle_bump(before, original, outcome, &result)?;
                     }
                 }
             }
-            11 => {
-                let Some(row) = any_row else { continue };
-                chain.plan_broadcasts(&[outcome]);
-                let result = wallet
-                    .clone()
-                    .rebroadcast_transaction(row.txid.clone())
-                    .await;
-                log.push(format!(
-                    "{step} rebroadcast {} {outcome:?} -> {result:?}",
-                    &row.txid[..8]
+            13..=15 => {
+                // A bump of a listed row, or of any transaction ever handed over.
+                let target = if self.dice.one_in(5) {
+                    any_handed.map(|at| self.model.handed[at].tx.compute_txid())
+                } else {
+                    any_row.map(|row| row.txid.parse().unwrap())
+                };
+                let Some(original) = target else {
+                    return Ok(());
+                };
+                self.chain.plan_broadcasts(&[outcome]);
+                let bump_rate = super::send::rate(8 + self.dice.below(40) as u64);
+                let result = at_the_rate_named(bump_rate, |rate| {
+                    self.wallet
+                        .clone()
+                        .bump_fee_by_rbf(original.to_string(), rate)
+                })
+                .await;
+                self.log.push(format!(
+                    "{step} bump {} {outcome:?} -> {result:?}",
+                    short(&original)
                 ));
-                let new: Vec<Transaction> = chain.broadcasts.lock().unwrap()[before..].to_vec();
+                self.settle_bump(before, original, outcome, &result)?;
+            }
+            16 | 17 => {
+                let target = if self.dice.one_in(5) {
+                    any_handed.map(|at| self.model.handed[at].tx.compute_txid().to_string())
+                } else {
+                    any_row.map(|row| row.txid)
+                };
+                let Some(txid) = target else { return Ok(()) };
+                self.chain.plan_broadcasts(&[outcome]);
+                let result = self
+                    .wallet
+                    .clone()
+                    .rebroadcast_transaction(txid.clone())
+                    .await;
+                self.log.push(format!(
+                    "{step} rebroadcast {} {outcome:?} -> {result:?}",
+                    &txid[..8]
+                ));
+                let new = self.new_since(before);
                 match &result {
                     Ok(answer) => {
                         let refused = matches!(answer, OnchainRebroadcastResult::Refused { .. });
-                        model.record(&new, refused, &[]);
+                        if new
+                            .iter()
+                            .any(|tx| !self.model.by_txid.contains_key(&tx.compute_txid()))
+                        {
+                            return Err("a rebroadcast handed over a new transaction".into());
+                        }
+                        if !refused {
+                            count("rebroadcast_ok");
+                        }
+                        self.model.record(&new, refused, &[], false);
                     }
                     Err(error) => {
-                        chain.broadcast_plan.lock().unwrap().clear();
+                        self.chain.broadcast_plan.lock().unwrap().clear();
                         no_bug("rebroadcast", error)?;
+                        if !new.is_empty() {
+                            return Err("rebroadcast: handed over and failed".into());
+                        }
                     }
                 }
             }
-            12 => {
-                let Some(row) = any_row else { continue };
+            18 | 19 => {
+                // Dismiss a listed row, or any transaction ever handed over.
+                let unlisted = self.dice.one_in(4);
+                let target = if unlisted {
+                    any_handed.map(|at| self.model.handed[at].tx.compute_txid().to_string())
+                } else {
+                    any_row.map(|row| row.txid)
+                };
+                let Some(txid) = target else { return Ok(()) };
                 let listed: HashSet<String> = rows.iter().map(|row| row.txid.clone()).collect();
-                let result = wallet
+                let result = self
+                    .wallet
                     .clone()
-                    .dismiss_dropped_broadcast(row.txid.clone())
+                    .dismiss_dropped_broadcast(txid.clone())
                     .await;
-                log.push(format!("{step} dismiss {} -> {result:?}", &row.txid[..8]));
+                self.log
+                    .push(format!("{step} dismiss {} -> {result:?}", &txid[..8]));
                 match result {
                     Ok(()) => {
-                        let txid: Txid = row.txid.parse().unwrap();
-                        let Some(at) = model.by_txid.get(&txid).copied() else {
-                            continue;
-                        };
-                        // What it took the place of and the app no longer lists goes
-                        // with it.
-                        let payments = model.handed[at].payments.clone();
-                        let dismissed = model.handed[at].tx.clone();
-                        for (other_at, other) in model.handed.iter_mut().enumerate() {
-                            let earlier = other_at < at
-                                && other
-                                    .payments
-                                    .iter()
-                                    .any(|payment| payments.contains(payment))
-                                && shares_input(&other.tx, &dismissed)
-                                && !listed.contains(&other.tx.compute_txid().to_string());
-                            if other_at == at || earlier {
-                                other.dismissed = true;
-                            }
+                        count("dismiss_ok");
+                        if !listed.contains(&txid) {
+                            count("dismiss_unlisted_ok");
                         }
+                        self.model.dismiss(txid.parse().unwrap(), &listed);
                     }
                     Err(error) => no_bug("dismiss", &error)?,
                 }
             }
-            13..=15 => {
-                let synced = wallet.clone().sync().await;
-                log.push(format!("{step} sync -> {}", synced.is_ok()));
-                if let Err(error) = synced {
-                    no_bug("sync", &error)?;
+            20 => {
+                // A child that pays the wallet itself.
+                let transactions = self.wallet.clone().list_transactions().await.unwrap();
+                let unconfirmed: Vec<String> = transactions
+                    .into_iter()
+                    .filter(|tx| !tx.is_confirmed)
+                    .map(|tx| tx.txid)
+                    .collect();
+                if unconfirmed.is_empty() {
+                    return Ok(());
+                }
+                let parent = unconfirmed[self.dice.below(unconfirmed.len())].clone();
+                self.chain.plan_broadcasts(&[outcome]);
+                let result = at_the_rate_named(rate, |rate| {
+                    self.wallet
+                        .clone()
+                        .accelerate_by_cpfp(parent.clone(), Some(rate), None)
+                })
+                .await;
+                self.log.push(format!(
+                    "{step} child of {} {outcome:?} -> {result:?}",
+                    &parent[..8]
+                ));
+                let new = self.new_since(before);
+                match &result {
+                    Ok(outcome) => {
+                        let refused = matches!(outcome, OnchainSendResult::Rejected { .. });
+                        self.model.payments += 1;
+                        let payments = vec![self.model.payments];
+                        if !refused {
+                            count("cpfp_own_ok");
+                        }
+                        self.model.record(&new, refused, &payments, false);
+                    }
+                    Err(error) => {
+                        self.chain.broadcast_plan.lock().unwrap().clear();
+                        no_bug("child", error)?;
+                    }
                 }
             }
-            // The server's mempool loses one.
-            16 | 17 => {
-                let Some(at) = any_handed else { continue };
-                let txid = model.handed[at].tx.compute_txid();
-                if !chain.is_confirmed(txid) {
-                    chain.drop_tx(txid);
-                    log.push(format!("{step} server forgets {}", &txid.to_string()[..8]));
+            21..=24 => {
+                let failing = self.dice.one_in(10);
+                if failing {
+                    count("failed_commit_ops");
+                    self.wallet.store_for_test().fail_commits(true);
+                }
+                let ok = self.sync(!failing, &format!("{step}")).await;
+                self.wallet.store_for_test().fail_commits(false);
+                let _ = ok;
+            }
+            25 | 26 => {
+                let Some(at) = any_handed else { return Ok(()) };
+                let txid = self.model.handed[at].tx.compute_txid();
+                if !self.chain.is_confirmed(txid) {
+                    self.chain.drop_tx(txid);
+                    self.log
+                        .push(format!("{step} server forgets {}", short(&txid)));
                 }
             }
-            // Another node relays one back to it.
-            18 => {
-                let Some(at) = any_handed else { continue };
-                if model.handed[at].in_network {
-                    let back = chain.relay(&model.handed[at].tx);
-                    let txid = model.handed[at].tx.compute_txid().to_string();
-                    log.push(format!("{step} server gets {} back: {back}", &txid[..8]));
+            27 => {
+                let Some(at) = any_handed else { return Ok(()) };
+                if self.model.handed[at].in_network {
+                    let back = self.chain.relay(&self.model.handed[at].tx);
+                    let txid = self.model.handed[at].tx.compute_txid();
+                    self.log
+                        .push(format!("{step} server gets {} back: {back}", short(&txid)));
                 }
             }
-            // A miner confirms one that was handed over, whatever the server has.
-            19 => {
-                let Some(at) = any_handed else { continue };
-                if model.handed[at].in_network && model.blocks < 3 {
-                    let known: Vec<Transaction> = model
+            28 | 29 => {
+                if self.dice.one_in(3) {
+                    // Blocks without any of the wallet's transactions.
+                    for _ in 0..1 + self.dice.below(3) {
+                        self.chain.mine();
+                    }
+                    self.log
+                        .push(format!("{step} empty blocks, tip {}", self.chain.tip()));
+                    return Ok(());
+                }
+                let Some(at) = any_handed else { return Ok(()) };
+                if self.model.handed[at].in_network && self.blocks < 14 {
+                    let known: Vec<Transaction> = self
+                        .model
                         .handed
                         .iter()
                         .filter(|handed| handed.in_network)
                         .map(|handed| handed.tx.clone())
                         .collect();
-                    let mined = chain.mine_tx(&model.handed[at].tx, &known);
-                    model.blocks += usize::from(mined);
-                    let txid = model.handed[at].tx.compute_txid().to_string();
-                    log.push(format!("{step} miner confirms {}: {mined}", &txid[..8]));
+                    let tx = self.model.handed[at].tx.clone();
+                    let was = self.chain.is_confirmed(tx.compute_txid());
+                    let mined = self.chain.mine_tx(&tx, &known);
+                    self.blocks += usize::from(mined);
+                    if mined && !was {
+                        count("mined");
+                        let payments = &self.model.handed[at].payments;
+                        let newer = self.model.handed[at + 1..]
+                            .iter()
+                            .any(|other| other.payments.iter().any(|p| payments.contains(p)));
+                        if newer {
+                            count("mined_older_version");
+                        }
+                    }
+                    self.log.push(format!(
+                        "{step} miner confirms {}: {mined}",
+                        short(&tx.compute_txid())
+                    ));
                 }
             }
-            20 => {
-                // Nothing is awaited here, so a restart loses no answer.
-                held.clear();
-                wallet.clone().stop().await.unwrap();
-                drop(wallet);
-                wallet = open(dir.path(), &chain);
-                tune(&wallet);
-                log.push(format!("{step} restart"));
+            30 => {
+                let unsettled_before = self
+                    .model
+                    .handed
+                    .iter()
+                    .any(|handed| self.model.stands(handed, &self.chain) && handed.follow_up);
+                self.held.clear();
+                self.wallet.clone().stop().await.unwrap();
+                let old = std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
+                drop(old);
+                self.tune();
+                self.model.streak.clear();
+                count("restart");
+                if unsettled_before {
+                    count("restart_with_unsettled_payment");
+                }
+                self.log.push(format!("{step} restart"));
             }
-            // The last block is replaced by one without its transactions: they are
-            // unconfirmed again, and the miner may pick others next time.
-            21 => {
-                if model.blocks > 0 && dice.one_in(2) {
-                    chain.reorg_from(chain.tip());
-                    log.push(format!("{step} reorg of the last block"));
+            31 => {
+                // The last blocks are replaced; never one six deep, never a funding block.
+                let depth = 1 + self.dice.below(3) as u32;
+                let tip = self.chain.tip();
+                if tip >= self.funded_tip + depth && self.dice.one_in(2) {
+                    self.chain.reorg_from(tip + 1 - depth);
+                    count("reorg");
+                    self.log
+                        .push(format!("{step} reorg of the last {depth} blocks"));
+                }
+            }
+            33..=35 => {
+                // An outage: the server's mempool is empty, and the wallet syncs past it.
+                let unconfirmed: Vec<Txid> = self
+                    .model
+                    .handed
+                    .iter()
+                    .map(|handed| handed.tx.compute_txid())
+                    .filter(|txid| !self.chain.is_confirmed(*txid))
+                    .collect();
+                for txid in unconfirmed {
+                    self.chain.drop_tx(txid);
+                }
+                self.log.push(format!("{step} server forgets everything"));
+                self.model.update_liveness(&self.chain);
+                for _ in 0..self.misses + self.dice.below(2) as u32 {
+                    self.sync(true, "outage").await;
+                }
+            }
+            32 => {
+                if self.dice.one_in(2) {
+                    self.insist(rate).await?;
+                } else if self.options.audit {
+                    self.audit().await?;
                 }
             }
             _ => {
-                let fee = wallet
+                let fee = self
+                    .wallet
                     .clone()
                     .calculate_total_fee(address_of(0x30), 10_000, rate, None)
                     .await;
@@ -607,84 +1438,212 @@ async fn history(seed: u64, steps: usize, log: &mut Vec<String>) -> Result<(), S
                 }
             }
         }
+        Ok(())
     }
 
-    // In the end at most one transaction of a payment is in a block.
-    for payment in 1..=model.payments {
-        let confirmed: Vec<String> = model
+    fn final_checks(&self) -> Result<(), String> {
+        let dead = self
+            .model
             .handed
             .iter()
-            .filter(|handed| handed.payments.contains(&payment))
-            .filter(|handed| !handed.dismissed)
-            .map(|handed| handed.tx.compute_txid())
-            .filter(|txid| chain.is_confirmed(*txid))
-            .map(|txid| txid.to_string()[..8].to_string())
-            .collect();
-        if confirmed.len() > 1 {
-            return Err(format!(
-                "payment {payment} was confirmed twice: {confirmed:?}"
-            ));
-        }
-    }
-    // And a miner cannot make it two: every two transactions of a payment that a node
-    // can have share a coin.
-    for (at, one) in model.handed.iter().enumerate() {
-        for other in &model.handed[at + 1..] {
-            let same = one
-                .payments
+            .filter(|handed| self.model.dead(&handed.tx, &self.chain))
+            .count();
+        count_by("six_deep_dead_versions", dead as u64);
+        for payment in 1..=self.model.payments {
+            let confirmed: Vec<String> = self
+                .model
+                .handed
                 .iter()
-                .any(|payment| other.payments.contains(payment));
-            let both = one.in_network && other.in_network && !one.dismissed && !other.dismissed;
-            if same && both && !shares_input(&one.tx, &other.tx) {
+                .filter(|handed| handed.payments.contains(&payment))
+                .filter(|handed| !handed.dismissed)
+                .map(|handed| handed.tx.compute_txid())
+                .filter(|txid| self.chain.is_confirmed(*txid))
+                .map(|txid| short(&txid))
+                .collect();
+            if confirmed.len() > 1 {
                 return Err(format!(
-                    "{} and {} are one payment and can both confirm",
-                    &one.tx.compute_txid().to_string()[..8],
-                    &other.tx.compute_txid().to_string()[..8]
+                    "payment {payment} was confirmed twice: {confirmed:?}"
                 ));
             }
         }
+        for (at, one) in self.model.handed.iter().enumerate() {
+            for other in &self.model.handed[at + 1..] {
+                let same = one
+                    .payments
+                    .iter()
+                    .any(|payment| other.payments.contains(payment));
+                let both =
+                    self.model.stands(one, &self.chain) && self.model.stands(other, &self.chain);
+                if same && both && !shares_input(&one.tx, &other.tx) {
+                    return Err(format!(
+                        "{} and {} are one payment and can both confirm",
+                        short(&one.tx.compute_txid()),
+                        short(&other.tx.compute_txid())
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
-async fn histories(first_seed: u64, count: u64, steps: usize) {
+async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(), String> {
+    let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let sizes = [12_000u64, 20_000, 35_000, 60_000];
+    let coins: Vec<u64> = (0..8).map(|_| sizes[dice.below(sizes.len())]).collect();
+    let wallet = funded(dir.path(), &chain, &coins).await;
+    let misses = 1 + dice.below(2) as u32;
+    let funded_tip = chain.tip();
+    let mut run = Run {
+        dice,
+        dir,
+        chain,
+        wallet,
+        model: Model::default(),
+        held: Vec::new(),
+        log: Vec::new(),
+        misses,
+        options,
+        blocks: 0,
+        funded_tip,
+    };
+    run.tune();
+    count("histories");
+    let mut outcome = Ok(());
+    for step in 0..options.steps {
+        count("steps");
+        outcome = run.step(step).await;
+        run.see_list().await;
+        run.model.update_liveness(&run.chain);
+        if outcome.is_err() {
+            break;
+        }
+    }
+    if outcome.is_ok() {
+        outcome = run.final_checks();
+    }
+    if outcome.is_ok() && options.audit {
+        outcome = run.audit().await;
+    }
+    if outcome.is_err() {
+        // What the store holds, for whoever reads the failure.
+        let rows = run.wallet.store_for_test().query_for_test(
+            "SELECT COALESCE(group_concat(substr(txid,1,8) || ':' || state || ':' || kind || \
+             ':' || attempts || ':[' || replace(payments, ',', ' ') || ']', ' | '), '') \
+             FROM (SELECT * FROM broadcasts ORDER BY created_at, rowid)",
+        );
+        run.log.push(format!("rows: {rows}"));
+        let settled = run.visible_settled().await;
+        let model: Vec<String> = run
+            .model
+            .handed
+            .iter()
+            .map(|handed| {
+                let txid = handed.tx.compute_txid();
+                format!(
+                    "{}:{:?}{}{}{}",
+                    short(&txid),
+                    handed.payments,
+                    if settled.contains(&txid.to_string()) {
+                        ":settled"
+                    } else {
+                        ""
+                    },
+                    if run.model.stands(handed, &run.chain) {
+                        ":stands"
+                    } else {
+                        ""
+                    },
+                    if handed.dismissed { ":dismissed" } else { "" },
+                )
+            })
+            .collect();
+        run.log.push(format!("model: {}", model.join(" | ")));
+    }
+    log.append(&mut run.log);
+    outcome
+}
+
+async fn histories(first_seed: u64, count: u64, options: Options) {
     for seed in first_seed..first_seed + count {
         let mut log = Vec::new();
-        if let Err(broken) = history(seed, steps, &mut log).await {
-            panic!("seed {seed}: {broken}\n{}", log.join("\n"));
+        if let Err(broken) = history(seed, options, &mut log).await {
+            panic!(
+                "seed {seed} (margin {}): {broken}\n{}",
+                options.strict_margin,
+                log.join("\n")
+            );
         }
     }
 }
 
+/// The README's promise: after as many syncs as the wallet needs to drop a transaction,
+/// a payment no server lists is not settled. No margin on top.
+const PROMISED: Options = Options {
+    strict_margin: 0,
+    steps: 70,
+    audit: true,
+};
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_history_pays_a_payment_twice_1() {
-    histories(1, 60, 45).await;
+    histories(1, 40, PROMISED).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_history_pays_a_payment_twice_2() {
-    histories(1_000, 60, 45).await;
+    histories(1_001, 40, PROMISED).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_history_pays_a_payment_twice_3() {
-    histories(2_000, 60, 45).await;
+    histories(2_001, 40, PROMISED).await;
+    // The histories reach what they are for. Counted over the process, so over this part
+    // at least.
+    for (name, least) in [
+        ("new_payment_ok", 150),
+        ("forced_ok", 10),
+        ("strict_pairs_checked_B", 10),
+        ("refused_dropped", 5),
+        ("refused_unsettled", 5),
+        ("bump_ok", 20),
+        ("rebroadcast_ok", 5),
+        ("dismiss_ok", 5),
+        ("cpfp_own_ok", 1),
+        ("restart", 10),
+        ("mined", 10),
+        ("failed_commit_ops", 10),
+        ("insist_runs", 5),
+        ("audits", 40),
+        ("settled_addresses_quoted", 20),
+    ] {
+        assert!(reached_of(name) >= least, "{name}: {}", reached());
+    }
 }
 
-/// More histories, for a change to the rule or to what feeds it. Four parts, to run at once.
-macro_rules! long_histories {
-    ($($name:ident: $first:expr,)*) => {$(
-        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        #[ignore = "long: run after a change to how payments are guarded"]
-        async fn $name() {
-            histories($first, 150, 60).await;
-        }
-    )*};
-}
-
-long_histories! {
-    no_history_pays_a_payment_twice_long_1: 10_000,
-    no_history_pays_a_payment_twice_long_2: 20_000,
-    no_history_pays_a_payment_twice_long_3: 30_000,
-    no_history_pays_a_payment_twice_long_4: 40_000,
+/// More histories, for a run after a change to how payments are guarded:
+/// `PAYMENTS_SEEDS=100000..100200 PAYMENTS_MARGIN=0`, with `--ignored`. `PAYMENTS_SHOW=1`
+/// fails the run with what the histories reached.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "long: run after a change to how payments are guarded"]
+async fn no_history_pays_a_payment_twice_long() {
+    let range = std::env::var("PAYMENTS_SEEDS").unwrap_or_else(|_| "100000..100100".into());
+    let (from, to) = range.split_once("..").unwrap();
+    let (from, to): (u64, u64) = (from.parse().unwrap(), to.parse().unwrap());
+    let margin = std::env::var("PAYMENTS_MARGIN")
+        .ok()
+        .and_then(|margin| margin.parse().ok())
+        .unwrap_or(0);
+    histories(
+        from,
+        to - from,
+        Options {
+            strict_margin: margin,
+            ..PROMISED
+        },
+    )
+    .await;
+    assert!(std::env::var("PAYMENTS_SHOW").is_err(), "{}", reached());
 }
