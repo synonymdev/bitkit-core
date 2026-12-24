@@ -920,6 +920,19 @@ async fn no_call_pays_more_than_its_rate_or_less_than_a_node_asks_part_4() {
     histories(36..48).await;
 }
 
+/// Histories that found something once. 1059: a layout of one address type that could
+/// not pay its rival displaced the one that could. 1100: a payment takes an unconfirmed
+/// coin beside a lost transaction that did not spend from the same parent, when nothing
+/// keeps it from that.
+#[tokio::test]
+async fn the_histories_that_found_something_hold() {
+    let mut seen = Seen::default();
+    for seed in [1059, 1100] {
+        history(seed, 60, &mut seen).await;
+    }
+    assert!(seen.not_lowest.is_empty(), "{:#?}", seen.not_lowest);
+}
+
 /// More histories, for a run by hand: `FEE_RULE_SEEDS=1000..1400`, with `--ignored`.
 #[tokio::test]
 #[ignore = "long"]
