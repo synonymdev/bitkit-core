@@ -1024,8 +1024,7 @@ async fn a_refusal_never_names_a_transaction_the_server_lists() {
     // The server gets payment two back from another node: that payment is settled.
     assert!(chain.relay(&two_tx));
     wallet.clone().sync().await.unwrap();
-    // A fee bump of it never arrives. It stays listed as dropped, an entry of a payment
-    // that is settled.
+    // A fee bump of it never arrives, and leaves the list.
     chain.plan_broadcasts(&[FakeBroadcast::Lose]);
     let lost_bump = txid(
         &wallet
@@ -1037,10 +1036,7 @@ async fn a_refusal_never_names_a_transaction_the_server_lists() {
     spaced_syncs(&wallet, 2).await;
     let rows = pending(&wallet).await;
     assert_eq!(state_of(&rows, two), Some(OnchainBroadcastState::Accepted));
-    assert_eq!(
-        state_of(&rows, lost_bump),
-        Some(OnchainBroadcastState::Dropped)
-    );
+    assert_eq!(state_of(&rows, lost_bump), None);
     // A follow-up of payment one alone, lost as well.
     let follow = accepted(&pay(&wallet, 20_000).await.unwrap());
     chain.drop_tx(follow);

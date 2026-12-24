@@ -342,8 +342,10 @@ async fn a_server_that_cannot_tell_does_not_drop_a_transaction_whose_parent_stan
     assert_eq!(stored_rows(&wallet), "dropped:send:1");
 }
 
-/// A wallet with `count` fee bumps whose answers were lost, each behind its original.
-async fn with_lost_bumps(
+/// A wallet with `count` payments, each behind a fee bump whose answer was lost, and a
+/// server that has neither. Returns the payments: the wallets count the bumps, so no
+/// request of theirs covers the originals.
+async fn behind_lost_bumps(
     dir: &std::path::Path,
     chain: &Arc<FakeChain>,
     count: usize,
@@ -351,7 +353,7 @@ async fn with_lost_bumps(
     let coins = vec![100_000; count];
     let wallet = funded(dir, chain, &coins).await;
     wallet.set_eviction_grace_for_test(0);
-    let mut bumps = HashSet::new();
+    let mut originals = HashSet::new();
     for n in 0..count {
         let coin = spendable(&wallet).await[0].clone();
         let sent = accepted(
@@ -373,21 +375,18 @@ async fn with_lost_bumps(
             .await
             .unwrap();
         assert!(matches!(bump, OnchainSendResult::Unknown { .. }));
-        bumps.insert(txid(&bump));
+        chain.drop_tx(sent);
+        originals.insert(sent);
     }
-    // The originals are back in front, so no request of the wallets covers the bumps.
-    chain.lookup_says_known.store(true, Ordering::SeqCst);
-    wallet.clone().sync().await.unwrap();
-    chain.lookup_says_known.store(false, Ordering::SeqCst);
     chain.lookups.lock().unwrap().clear();
-    (wallet, bumps)
+    (wallet, originals)
 }
 
 #[tokio::test]
 async fn a_dead_connection_ends_the_lookups_of_a_sync() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
-    let (wallet, bumps) = with_lost_bumps(dir.path(), &chain, 4).await;
+    let (wallet, originals) = behind_lost_bumps(dir.path(), &chain, 4).await;
     *chain.lookup_failure.lock().unwrap() = Some(OnchainWalletError::Timeout);
     wallet.clone().sync().await.unwrap();
     // One timeout, not one per transaction.
@@ -398,14 +397,14 @@ async fn a_dead_connection_ends_the_lookups_of_a_sync() {
     chain.lookups.lock().unwrap().clear();
     wallet.clone().sync().await.unwrap();
     let asked: HashSet<Txid> = chain.lookups.lock().unwrap().iter().copied().collect();
-    assert_eq!(asked, bumps);
+    assert!(originals.is_subset(&asked));
 }
 
 #[tokio::test]
 async fn a_sync_asks_about_a_few_transactions_and_the_next_about_the_others() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
-    let (wallet, bumps) = with_lost_bumps(dir.path(), &chain, 25).await;
+    let (wallet, originals) = behind_lost_bumps(dir.path(), &chain, 25).await;
     // The server keeps saying it has them, so they stay to be asked about.
     chain.lookup_says_known.store(true, Ordering::SeqCst);
     wallet.clone().sync().await.unwrap();
@@ -414,7 +413,11 @@ async fn a_sync_asks_about_a_few_transactions_and_the_next_about_the_others() {
     wallet.clone().sync().await.unwrap();
     let all: HashSet<Txid> = chain.lookups.lock().unwrap().iter().copied().collect();
     assert_eq!(chain.lookups.lock().unwrap().len(), 40);
-    assert_eq!(all, bumps);
+    // None twice, and by then every payment was asked about.
+    assert_eq!(all.len(), 40);
+    wallet.clone().sync().await.unwrap();
+    let all: HashSet<Txid> = chain.lookups.lock().unwrap().iter().copied().collect();
+    assert!(originals.is_subset(&all));
 }
 
 #[tokio::test]
@@ -1158,7 +1161,7 @@ async fn a_send_whose_fee_bump_has_no_outcome_is_not_reported_as_rejected() {
 }
 
 #[tokio::test]
-async fn rebroadcasting_a_dropped_fee_bump_does_not_cancel_a_payment_made_from_the_original() {
+async fn a_lost_fee_bump_is_not_sent_again_over_a_payment_made_from_the_original() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
     let wallet = funded(dir.path(), &chain, &[100_000]).await;
@@ -1173,7 +1176,8 @@ async fn rebroadcasting_a_dropped_fee_bump_does_not_cancel_a_payment_made_from_t
             .unwrap(),
     );
     wallet.clone().sync().await.unwrap();
-    assert_eq!(rows_sorted(&wallet), "accepted:send:1,dropped:rbf:1");
+    // The server lists the original: the lost bump left the list.
+    assert_eq!(rows_sorted(&wallet), "accepted:send:1");
     // A payment to someone else from the original's change.
     let payment = accepted(&send(&wallet, address_of(9), 20_000).await);
 
@@ -1186,7 +1190,7 @@ async fn rebroadcasting_a_dropped_fee_bump_does_not_cancel_a_payment_made_from_t
             .clone()
             .rebroadcast_transaction(bump.to_string())
             .await,
-        Err(descendant.clone())
+        Err(OnchainWalletError::TransactionNotFound)
     );
     assert_eq!(
         wallet
@@ -2096,6 +2100,7 @@ async fn a_refused_send_behind_another_transaction_does_not_come_back_with_its_p
             .await
             .unwrap(),
     );
+    let bump_tx = chain.last_broadcast();
     // A send from the bump's change is on its way when a sync finds the server without
     // the bump: the original counts again, and the send stands behind it.
     let (started, release) = pause_next_broadcast(&chain);
@@ -2117,18 +2122,13 @@ async fn a_refused_send_behind_another_transaction_does_not_come_back_with_its_p
         "{refused:?}"
     );
     let refused = txid(&refused);
-    assert_eq!(rows_sorted(&wallet), "accepted:send:1,dropped:rbf:1");
+    // The lost bump left the list with the original listed.
+    assert_eq!(rows_sorted(&wallet), "accepted:send:1");
 
-    // The bump is sent again and the server takes it. The refused send has no entry and
-    // no server has it: it does not come back with the bump.
-    chain.plan_broadcasts(&[FakeBroadcast::Accept]);
-    resent(
-        &wallet
-            .clone()
-            .rebroadcast_transaction(bump.to_string())
-            .await
-            .unwrap(),
-    );
+    // A server lists the bump after all. The refused send has no entry and no server
+    // has it: it does not come back with the bump.
+    assert!(chain.relay(&bump_tx));
+    wallet.clone().sync().await.unwrap();
     let now = listed(&wallet).await;
     assert!(now.contains(&bump.to_string()));
     assert!(!now.contains(&refused.to_string()));
