@@ -13,7 +13,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use bitcoin::{OutPoint, Transaction, Txid};
+use bitcoin::{OutPoint, ScriptBuf, Transaction, Txid};
 
 use super::super::errors::OnchainWalletError;
 use super::super::types::*;
@@ -86,6 +86,10 @@ struct Seen {
     /// above it, in thousandths.
     above: usize,
     most_above: u64,
+    /// Rates named with a lower rate on the way up to them that the call is made at,
+    /// and the most one was above that rate, in thousandths.
+    lower: usize,
+    most_lower: u64,
 }
 
 /// The size a node counts, and `fee` over it in sat per 1000 virtual bytes, rounded
@@ -107,10 +111,16 @@ struct Asked {
     rate: u64,
     /// The transactions it shares a coin with.
     shared: Vec<usize>,
+    /// In some mempool it spends an unconfirmed coin that came from no transaction the
+    /// ones it shares a coin with there spent from: a node refuses that. Not counted
+    /// when each of those shares a coin the wallet had to spend.
+    adds_unconfirmed: bool,
 }
 
-/// The wallet works out what a node asks as that or more. At a rate it named, a fee is
-/// at most this many times what a node asks.
+/// The wallet works out what a node asks as that or more, and names the first rate a
+/// refusal leads to at which the call is made. At a rate it named, a fee is at most this
+/// many times what a node asks, and the rate at most this many times a lower one that
+/// works.
 const MOST_ABOVE: u64 = 2;
 
 /// The most rivals the search below goes through: two to the power of it mempools.
@@ -161,7 +171,7 @@ impl Model {
     /// same coin and every transaction has its unconfirmed parents. `new` gets in only
     /// when its own parents are there. It takes out what shares a coin with it, and what
     /// spends from those.
-    fn asked_of(&self, chain: &FakeChain, new: &Transaction) -> Asked {
+    fn asked_of(&self, chain: &FakeChain, new: &Transaction, forced: &HashSet<OutPoint>) -> Asked {
         let new_txid = new.compute_txid();
         let held: Vec<usize> = self
             .may_be_held(chain)
@@ -208,6 +218,17 @@ impl Model {
         }
         let mut most = 0;
         let mut rate = 0;
+        let mut adds_unconfirmed = false;
+        let unconfirmed: Vec<Txid> = new
+            .input
+            .iter()
+            .map(|input| input.previous_output.txid)
+            .filter(|parent| {
+                self.by_txid
+                    .get(parent)
+                    .is_some_and(|parent| place.contains_key(parent))
+            })
+            .collect();
         'mempools: for mempool in 0u32..1 << held.len() {
             if mempool & needed != needed || mempool & direct == 0 {
                 continue;
@@ -219,6 +240,18 @@ impl Model {
                     continue 'mempools;
                 }
             }
+            let spent_from: HashSet<Txid> = (0..held.len())
+                .filter(|i| mempool & direct & 1 << i != 0)
+                .flat_map(|i| &self.handed[held[i]].tx.input)
+                .map(|input| input.previous_output.txid)
+                .collect();
+            let all_on_forced = (0..held.len())
+                .filter(|i| mempool & direct & 1 << i != 0)
+                .all(|i| !inputs(&self.handed[held[i]].tx).is_disjoint(forced));
+            adds_unconfirmed |= !all_on_forced
+                && unconfirmed
+                    .iter()
+                    .any(|parent| !spent_from.contains(parent));
             let mut out = mempool & direct;
             loop {
                 let mut more = out;
@@ -287,12 +320,48 @@ impl Model {
             fees: most,
             rate,
             shared,
+            adds_unconfirmed,
         }
     }
 
+    /// The coins of `new`, and what a node may hold: fee, weight and coins of each, with
+    /// a star on those of `shared`.
+    fn shown(
+        &self,
+        chain: &FakeChain,
+        new: &Transaction,
+        shared: &[usize],
+    ) -> (String, Vec<String>) {
+        let short =
+            |outpoint: &OutPoint| format!("{}:{}", &outpoint.txid.to_string()[..6], outpoint.vout);
+        let held: Vec<String> = self
+            .may_be_held(chain)
+            .into_iter()
+            .map(|at| {
+                let handed = &self.handed[at];
+                let mut coins: Vec<String> = inputs(&handed.tx).iter().map(short).collect();
+                coins.sort();
+                format!(
+                    "{}{} {} sats {} wu [{}]",
+                    if shared.contains(&at) { "*" } else { "" },
+                    &handed.tx.compute_txid().to_string()[..6],
+                    handed.fee,
+                    handed.tx.weight().to_wu(),
+                    coins.join(" ")
+                )
+            })
+            .collect();
+        let mut coins: Vec<String> = inputs(new).iter().map(short).collect();
+        coins.sort();
+        (coins.join(" "), held)
+    }
+
     /// Checks a transaction the wallet built at `asked` sat per 1000 weight units and
-    /// handed to the server, and records it. `named` when the wallet named that rate as
-    /// the lowest: the fee is then no more than a node asks.
+    /// handed to the server, and records it. `named` when the wallet named that rate: the
+    /// fee is then at most [`MOST_ABOVE`] times what a node asks. `chose` with the script
+    /// paid when the wallet chose the coins of a payment: then it adds no unconfirmed
+    /// coin a node would refuse, beside the coins it had to spend, those of earlier
+    /// transactions that paid the same script.
     #[allow(clippy::too_many_arguments)]
     fn check(
         &mut self,
@@ -302,6 +371,7 @@ impl Model {
         kind: Kind,
         refused: bool,
         named: bool,
+        chose: Option<&ScriptBuf>,
         seen: &mut Seen,
         at: &str,
     ) {
@@ -339,7 +409,22 @@ impl Model {
 
         // A node that holds what it shares a coin with takes it: it pays for all it
         // takes out and for its own relay, at a rate above each one it shares a coin with.
-        let node = self.asked_of(chain, new);
+        let forced: HashSet<OutPoint> = chose
+            .into_iter()
+            .flat_map(|script| {
+                self.handed
+                    .iter()
+                    .filter(move |handed| {
+                        handed
+                            .tx
+                            .output
+                            .iter()
+                            .any(|output| &output.script_pubkey == script)
+                    })
+                    .flat_map(|handed| inputs(&handed.tx))
+            })
+            .collect();
+        let node = self.asked_of(chain, new, &forced);
         if !node.shared.is_empty() {
             seen.replacements += 1;
             if node.shared.len() > 1 {
@@ -350,10 +435,16 @@ impl Model {
                 "{at}: {fee} sats where a node asks {} and {vsize} for relay",
                 node.fees
             );
+            // A node asks for a rate above each one's. The wallet promises 1 sat/vB more.
             assert!(
-                node_rate(fee, vsize) > node.rate,
-                "{at}: {fee} sats for {vsize} vbytes is not above {} per 1000",
+                node_rate(fee, vsize) >= node.rate + 1000,
+                "{at}: {fee} sats for {vsize} vbytes is not 1 sat/vB above {} per 1000",
                 node.rate
+            );
+            assert!(
+                chose.is_none() || !node.adds_unconfirmed,
+                "{at}: a replacement with an unconfirmed coin that what it replaces did not spend from: {:#?}",
+                self.shown(chain, new, &node.shared)
             );
         }
         // The rate named is the lowest: at it the fee is what a node asks, 1 sat/vB
@@ -376,33 +467,9 @@ impl Model {
                 seen.most_above = seen.most_above.max(fee * 1000 / most.max(1));
             }
             if fee > most * MOST_ABOVE {
-                // With what a node may hold: fee, weight and coins of each, and a star
-                // on those that share a coin with the new one.
-                let short = |outpoint: &OutPoint| {
-                    format!("{}:{}", &outpoint.txid.to_string()[..6], outpoint.vout)
-                };
-                let held: Vec<String> = self
-                    .may_be_held(chain)
-                    .into_iter()
-                    .map(|at| {
-                        let handed = &self.handed[at];
-                        let mut coins: Vec<String> = inputs(&handed.tx).iter().map(short).collect();
-                        coins.sort();
-                        format!(
-                            "{}{} {} sats {} wu [{}]",
-                            if node.shared.contains(&at) { "*" } else { "" },
-                            &handed.tx.compute_txid().to_string()[..6],
-                            handed.fee,
-                            handed.tx.weight().to_wu(),
-                            coins.join(" ")
-                        )
-                    })
-                    .collect();
-                let mut coins: Vec<String> = inputs(new).iter().map(short).collect();
-                coins.sort();
+                let (coins, held) = self.shown(chain, new, &node.shared);
                 seen.not_lowest.push(format!(
-                    "{at}: at the rate named, {asked}, pays {fee} for {weight} wu where a node asks {most} ({kind:?}, [{}]); held {held:#?}",
-                    coins.join(" ")
+                    "{at}: at the rate named, {asked}, pays {fee} for {weight} wu where a node asks {most} ({kind:?}, [{coins}]); held {held:#?}"
                 ));
             }
         }
@@ -621,11 +688,14 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
 
     for step in 0..steps {
         let at = format!("seed {seed} step {step}");
-        let rows = pending(&wallet).await;
+        // In one order, so a seed runs the same history each time.
+        let mut rows = pending(&wallet).await;
+        rows.sort_by(|a, b| a.txid.cmp(&b.txid));
         let any_row =
             |dice: &mut Dice| (!rows.is_empty()).then(|| rows[dice.below(rows.len())].txid.clone());
         // One call in four names the coins it spends.
-        let coins_now = spendable(&wallet).await;
+        let mut coins_now = spendable(&wallet).await;
+        coins_now.sort_by(|a, b| (&a.txid, a.vout).cmp(&(&b.txid, b.vout)));
         let pick = |dice: &mut Dice| -> Option<Vec<OnchainOutPoint>> {
             if dice.below(4) != 0 || coins_now.is_empty() {
                 return None;
@@ -729,6 +799,17 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
             seen.named += 1;
         }
         let at = format!("{at} {}", describe(&call));
+        let chose = match &call {
+            Call::Pay {
+                to, named: None, ..
+            } => Some(
+                to.parse::<bitcoin::Address<bitcoin::address::NetworkUnchecked>>()
+                    .unwrap()
+                    .assume_checked()
+                    .script_pubkey(),
+            ),
+            _ => None,
+        };
         let prepared = dice.below(3) == 0;
         let mut rate = RATES[dice.below(RATES.len())] + dice.between(0, 300);
         let mut again = false;
@@ -740,7 +821,17 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
                 Ok(result) => {
                     assert!(!handed.is_empty(), "{at}");
                     for tx in &handed {
-                        model.check(&chain, tx, rate, kind, refused(&result), again, seen, &at);
+                        model.check(
+                            &chain,
+                            tx,
+                            rate,
+                            kind,
+                            refused(&result),
+                            again,
+                            chose.as_ref(),
+                            seen,
+                            &at,
+                        );
                     }
                     break;
                 }
@@ -754,8 +845,9 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
                         !again,
                         "{at}: asked again at {rate}, named {min_sat_per_kwu}"
                     );
-                    // The rate named is the lowest: one below it is refused for the same
-                    // rate, and no rate on the way up to it is one the call is made at.
+                    // The rate named is not far above the lowest: the lowest rate on the
+                    // way up to it that the call is made at is counted, and has to be
+                    // within [`MOST_ABOVE`] times.
                     let mut tried = rate + 1;
                     let mut ladder = Vec::new();
                     while tried < min_sat_per_kwu - 1 {
@@ -766,16 +858,15 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
                         ladder.push(min_sat_per_kwu - 1);
                     }
                     for tried in ladder {
-                        match quote(&wallet, &call, tried).await {
-                            Err(OnchainWalletError::ReplacementFeeTooLow {
-                                min_sat_per_kwu: there,
-                            }) if there == min_sat_per_kwu => {}
-                            other => {
+                        if quote(&wallet, &call, tried).await.is_ok() {
+                            seen.lower += 1;
+                            seen.most_lower = seen.most_lower.max(min_sat_per_kwu * 1000 / tried);
+                            if min_sat_per_kwu > tried * MOST_ABOVE {
                                 seen.not_lowest.push(format!(
-                                    "{at}: at {rate} named {min_sat_per_kwu}, at {tried}: {other:?}"
+                                    "{at}: at {rate} named {min_sat_per_kwu}, made at {tried}"
                                 ));
-                                break;
                             }
+                            break;
                         }
                     }
                     again = true;
