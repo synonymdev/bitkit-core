@@ -2009,3 +2009,173 @@ async fn a_child_is_refused_for_a_dropped_parent_only_while_the_parent_can_be_se
         .unwrap();
     assert!(pending(&wallet).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_dropped_bump_over_two_accounts_does_not_bring_its_original_back() {
+    // The original goes out of an account only while that account counts it, and the
+    // order the transactions are taken out in goes by their ids: with these amounts
+    // some are taken out before what stands in front of them in the other account.
+    for amount in [70_000, 71_000, 72_000, 73_000, 74_000, 75_000] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = open(dir.path(), &chain);
+        wallet.set_change_place_for_test(0);
+        wallet
+            .clone()
+            .add_address_type_to_monitor(OnchainAddressType::Taproot)
+            .await
+            .unwrap();
+        fund_type(&wallet, &chain, OnchainAddressType::NativeSegwit, 60_000).await;
+        fund_type(&wallet, &chain, OnchainAddressType::Taproot, 50_000).await;
+        wallet.clone().sync().await.unwrap();
+        wallet.set_eviction_grace_for_test(0);
+        // A payment from a coin of each account and a fee bump of it. Then a child of
+        // the bump, which only the account with the change knows, and a bump of the
+        // child. The server takes them all.
+        let coins: Vec<OnchainOutPoint> = spendable(&wallet).await.iter().map(outpoint).collect();
+        assert_eq!(coins.len(), 2);
+        let original = accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), amount, rate(1), Some(coins))
+                .await
+                .unwrap(),
+        );
+        let bump = accepted(
+            &wallet
+                .clone()
+                .bump_fee_by_rbf(original.to_string(), rate(3))
+                .await
+                .unwrap(),
+        );
+        let child = accepted(
+            &wallet
+                .clone()
+                .accelerate_by_cpfp(bump.to_string(), Some(rate(6)), None)
+                .await
+                .unwrap(),
+        );
+        let child_bump = accepted(
+            &wallet
+                .clone()
+                .bump_fee_by_rbf(child.to_string(), rate(12))
+                .await
+                .unwrap(),
+        );
+        assert_eq!(rows_sorted(&wallet), "accepted:rbf:1,accepted:rbf:1");
+
+        // The server loses them. The account without the child takes the bump out and
+        // counts the original again; the other one falls back to the first child, which
+        // keeps the bump in. No server has any of them, so all go in the same sync.
+        chain.drop_tx(bump);
+        assert!(!chain.has_tx(child_bump));
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(
+            rows_sorted(&wallet),
+            "dropped:rbf:1,dropped:rbf:1",
+            "{amount}"
+        );
+        let now = listed(&wallet).await;
+        for gone in [original, bump, child, child_bump] {
+            assert!(!now.contains(&gone.to_string()), "{amount}");
+        }
+        assert_eq!(balance(&wallet).await.spendable_sats, 110_000, "{amount}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_send_behind_another_transaction_does_not_come_back_with_its_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // A payment the server has, and a fee bump of it that never arrives. The wallet
+    // counts the bump.
+    let original = accepted(&send(&wallet, recipient(), 30_000).await);
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(5))
+            .await
+            .unwrap(),
+    );
+    // A send from the bump's change is on its way when a sync finds the server without
+    // the bump: the original counts again, and the send stands behind it.
+    let (started, release) = pause_next_broadcast(&chain);
+    let sending = tokio::spawn(wallet.clone().send_to_address(
+        address_of(0x61),
+        20_000,
+        rate(2),
+        None,
+    ));
+    wait_for(started).await;
+    wallet.clone().sync().await.unwrap();
+    assert!(listed(&wallet).await.contains(&original.to_string()));
+    // The server refuses the send: its parent is not there.
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::MissingInputs)]);
+    release.send(()).unwrap();
+    let refused = sending.await.unwrap().unwrap();
+    assert!(
+        matches!(refused, OnchainSendResult::Rejected { .. }),
+        "{refused:?}"
+    );
+    let refused = txid(&refused);
+    assert_eq!(rows_sorted(&wallet), "accepted:send:1,dropped:rbf:1");
+
+    // The bump is sent again and the server takes it. The refused send has no entry and
+    // no server has it: it does not come back with the bump.
+    chain.plan_broadcasts(&[FakeBroadcast::Accept]);
+    resent(
+        &wallet
+            .clone()
+            .rebroadcast_transaction(bump.to_string())
+            .await
+            .unwrap(),
+    );
+    let now = listed(&wallet).await;
+    assert!(now.contains(&bump.to_string()));
+    assert!(!now.contains(&refused.to_string()));
+    wallet.clone().sync().await.unwrap();
+    assert!(!listed(&wallet).await.contains(&refused.to_string()));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_refused_bump_of_a_confirmed_payment_does_not_come_back_after_a_reorg() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let original = accepted(&send(&wallet, recipient(), 30_000).await);
+    // A fee bump is on its way when a block confirms the original, and a sync sees it.
+    let (started, release) = pause_next_broadcast(&chain);
+    let bumping = tokio::spawn(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(5)),
+    );
+    wait_for(started).await;
+    let height = chain.confirm(original);
+    wallet.clone().sync().await.unwrap();
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::MissingInputs)]);
+    release.send(()).unwrap();
+    let refused = bumping.await.unwrap().unwrap();
+    assert!(
+        matches!(refused, OnchainSendResult::Rejected { .. }),
+        "{refused:?}"
+    );
+    let refused = txid(&refused);
+
+    // The block is reorganised away and no server has the original any more. The
+    // refused bump has no entry: it does not take the original's place.
+    chain.reorg_from(height);
+    chain.drop_tx(original);
+    wallet.clone().sync().await.unwrap();
+    let now = listed(&wallet).await;
+    assert!(!now.contains(&refused.to_string()), "{now:?}");
+    wallet.clone().sync().await.unwrap();
+    let now = listed(&wallet).await;
+    assert!(!now.contains(&refused.to_string()), "{now:?}");
+    assert!(!now.contains(&original.to_string()), "{now:?}");
+    assert_eq!(balance(&wallet).await.spendable_sats, 100_000);
+}

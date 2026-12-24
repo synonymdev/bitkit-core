@@ -3528,10 +3528,64 @@ impl OnchainWallet {
         Ok(last_seen)
     }
 
+    /// Takes `txid` out of every account that has it, whether the account counts it at
+    /// the moment or not.
+    ///
+    /// `Wallet::apply_evicted_txs` leaves a transaction alone that the wallet does not
+    /// count just then, one that stands behind a transaction spending the same coin.
+    /// Such a transaction would be back as soon as the one in front of it is gone: a
+    /// refused send behind the fee bump that went out while it waited, or an original
+    /// in an account that still counts its dropped bump. So the eviction is written as
+    /// an update, which is applied whatever the wallet counts.
     fn evict(state: &mut WalletState, txid: Txid, last_seen: u64) {
-        let at = last_seen.max(now_secs());
-        for wallet in state.aggregate.wallets_mut().values_mut() {
-            wallet.apply_evicted_txs([(txid, at)]);
+        let now = now_secs();
+        // An account counts a transaction while it counts one that spends from it. It
+        // can hold such a one that the wallet as a whole does not count: a transaction
+        // that lost to a block only another account knows of. Without its parent no
+        // node has it, so it goes out with the parent. One the wallet counts stays, and
+        // keeps the parent: a child whose broadcast is on its way.
+        let mut updates = Vec::new();
+        {
+            let view = Counted::new(&state.aggregate);
+            for (account, wallet) in state.aggregate.wallets() {
+                let graph = wallet.tx_graph();
+                if graph.get_tx_node(txid).is_none() {
+                    continue;
+                }
+                let mut tx_update = bdk_chain::TxUpdate::default();
+                tx_update.evicted_ats.insert((txid, last_seen.max(now)));
+                let below: Vec<Txid> = graph
+                    .walk_descendants(txid, |_, descendant| Some(descendant))
+                    .collect();
+                for descendant in below {
+                    let Some(seen) = graph
+                        .get_tx_node(descendant)
+                        .and_then(|node| node.last_seen)
+                    else {
+                        continue;
+                    };
+                    let out = graph
+                        .get_last_evicted(descendant)
+                        .is_some_and(|evicted| evicted >= seen);
+                    if !out && !view.counts(&descendant) {
+                        tx_update.evicted_ats.insert((descendant, seen.max(now)));
+                    }
+                }
+                updates.push((*account, tx_update));
+            }
+        }
+        for (account, tx_update) in updates {
+            let Some(wallet) = state.aggregate.wallets_mut().get_mut(&account) else {
+                continue;
+            };
+            let update = bdk_wallet::Update {
+                tx_update,
+                ..Default::default()
+            };
+            // Without a chain in it, an update cannot fail to connect.
+            if wallet.apply_update(update).is_err() {
+                log::warn!("onchain wallet: an eviction was not applied");
+            }
         }
     }
 
@@ -3575,6 +3629,16 @@ impl OnchainWallet {
                 .replaces
                 .filter(|replaced| state.aggregate.find_tx(*replaced).is_some());
             effects.push(SendEffect::Evicted { txid, restored });
+        } else if matches!(
+            state_of(&state.aggregate, &row.tx),
+            TxState::Conflicted { .. }
+        ) {
+            // Behind another transaction, pending or in a block: a fee bump of it that
+            // went out while its own answer was awaited, or a block the wallet had not
+            // seen when it built this one. Out as well, or it counts again when the one
+            // in front is dropped or its block is reorganised away, with no row to
+            // settle it by.
+            Self::evict(state, txid, last_seen);
         }
         let after = pending(state);
         let stored = if after.contains(&txid) {
@@ -4253,6 +4317,7 @@ impl OnchainWallet {
                 .entry(txid)
                 .or_insert(Miss { at: 0, tip: 0 });
         }
+
         self.settle_broadcasts(
             state,
             &HashSet::new(),
@@ -4260,6 +4325,47 @@ impl OnchainWallet {
             &HashMap::new(),
             None,
         )
+    }
+
+    /// A stored transaction that is out of the accounts it belongs to goes out of every
+    /// account.
+    ///
+    /// An account also keeps transactions that are not its own: one that spends an output
+    /// of a transaction of its own. Its syncs never ask about such a transaction, so when
+    /// the account it belongs to drops it, or dropped it while this one was unloaded, it
+    /// stays here, and keeps the transaction it spends from counted in this account
+    /// whatever a server says. No account counts it, so taking it out changes nothing
+    /// that is shown.
+    fn level_evictions(state: &mut WalletState) {
+        let view = Counted::new(&state.aggregate);
+        let rows = state
+            .sends
+            .broadcasts
+            .values()
+            .chain(state.sends.retired.values().map(|retired| &retired.row));
+        let mut kept: Vec<(Txid, u64)> = rows
+            .filter(|row| tx_state(&view, &row.tx) == TxState::Evicted)
+            .filter_map(|row| {
+                state
+                    .aggregate
+                    .wallets()
+                    .values()
+                    .filter_map(|wallet| {
+                        let seen = wallet.tx_graph().get_tx_node(row.txid)?.last_seen?;
+                        let out = wallet
+                            .tx_graph()
+                            .get_last_evicted(row.txid)
+                            .is_some_and(|evicted| evicted >= seen);
+                        (!out).then_some(seen)
+                    })
+                    .max()
+                    .map(|seen| (row.txid, seen))
+            })
+            .collect();
+        kept.sort();
+        for (txid, seen) in kept {
+            Self::evict(state, txid, seen);
+        }
     }
 
     /// Whether a sync may drop `txid` from the mempool view because the server's history
@@ -4320,12 +4426,25 @@ impl OnchainWallet {
         //
         // One a counted child keeps in the wallets stays, and is not tried twice. A pass
         // that is no sync (`counted_before` is `None`) takes nothing out.
+        //
+        // An account takes a transaction out only while it counts it. So one that is
+        // taken out here can come back: an account that still counted its replacement
+        // counts it again once the replacement is out of that account too. It is then
+        // found and taken out again. Each time it goes out of one account more, which
+        // ends the loop.
         let drop_unlisted = |state: &mut WalletState| {
             let Some(counted_before) = counted_before else {
                 return;
             };
             let mut tried: HashSet<Txid> = HashSet::new();
-            loop {
+            let most = state
+                .sends
+                .broadcasts
+                .len()
+                .saturating_add(state.sends.retired.len())
+                .saturating_mul(state.aggregate.wallets().len().max(1))
+                .saturating_add(1);
+            for _ in 0..most {
                 let found: Vec<Txid> = {
                     let view = Counted::new(&state.aggregate);
                     let tracked = state
@@ -4359,7 +4478,9 @@ impl OnchainWallet {
                 for txid in found {
                     let seen = last_seen(state, txid);
                     Self::evict(state, txid, seen);
-                    tried.insert(txid);
+                    if Counted::new(&state.aggregate).is_pending(&txid) {
+                        tried.insert(txid);
+                    }
                 }
             }
         };
@@ -4369,6 +4490,7 @@ impl OnchainWallet {
         let mut writes;
         let mut rounds = 0;
         loop {
+            Self::level_evictions(state);
             drop_unlisted(state);
             writes = Self::settle_writes(state, observed, lost, looked_up);
             let before = state.sends.counted(&state.aggregate);
@@ -4381,12 +4503,10 @@ impl OnchainWallet {
                 }
             }
             rounds += 1;
-            let came_back = state
-                .sends
-                .counted(&state.aggregate)
-                .iter()
-                .any(|txid| !before.contains(txid));
-            if !came_back || rounds >= MAX_SETTLE_ROUNDS {
+            // One that came back, or one that went out with the transaction that kept it
+            // in: the rows are worked out again from what counts now.
+            let changed = state.sends.counted(&state.aggregate) != before;
+            if !changed || rounds >= MAX_SETTLE_ROUNDS {
                 break;
             }
         }
@@ -4880,15 +5000,19 @@ impl OnchainWallet {
     }
 
     #[cfg(test)]
-    /// Makes the misses the syncs recorded `secs` older, as if that time had passed.
+    /// Makes the misses the syncs recorded `secs` older, as if that time had passed. A
+    /// stopped wallet has none.
     pub(in super::super) fn age_misses_for_test(&self, secs: u64) {
-        self.with_state(|state| {
+        let aged = self.with_state(|state| {
             for miss in state.sends.missed.values_mut() {
                 miss.at = miss.at.saturating_sub(secs);
             }
             Ok(())
-        })
-        .unwrap();
+        });
+        assert!(matches!(
+            aged,
+            Ok(()) | Err(OnchainWalletError::WalletStopped)
+        ));
     }
 
     #[cfg(test)]
