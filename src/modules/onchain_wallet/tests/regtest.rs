@@ -2280,8 +2280,9 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
     wallet.stop().await.unwrap();
 }
 
-/// A-M1 of review round 3. Sending a dropped fee bump again would replace the original,
-/// and with it a payment made from the original's change.
+/// A-M1 of review round 3. Sending a lost fee bump again would replace the original,
+/// and with it a payment made from the original's change. The bump leaves the list
+/// when the server shows the original and not the bump, and is not sent again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bitcoind and electrs from bitkit-docker"]
 async fn regtest_a_dropped_fee_bump_is_not_sent_again_over_a_later_payment() {
@@ -2314,12 +2315,10 @@ async fn regtest_a_dropped_fee_bump_is_not_sent_again_over_a_later_payment() {
             .unwrap(),
     );
     *relay.cut.lock().unwrap() = Cut::Never;
-    sync_until_rows(&wallet, "the bump to be dropped", |rows| {
-        rows.iter()
-            .any(|row| row.txid == bump && row.state == OnchainBroadcastState::Dropped)
-            && rows
-                .iter()
-                .any(|row| row.txid == original && row.state == OnchainBroadcastState::Accepted)
+    sync_until_rows(&wallet, "the bump to leave the list", |rows| {
+        rows.len() == 1
+            && rows[0].txid == original
+            && rows[0].state == OnchainBroadcastState::Accepted
     })
     .await;
 
@@ -2337,9 +2336,7 @@ async fn regtest_a_dropped_fee_bump_is_not_sent_again_over_a_later_payment() {
     let broadcasts = relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!(
         wallet.clone().rebroadcast_transaction(bump.clone()).await,
-        Err(OnchainWalletError::TransactionHasDescendant {
-            descendant_txid: payment.clone()
-        })
+        Err(OnchainWalletError::TransactionNotFound)
     );
     assert_eq!(
         relay.broadcasts.load(std::sync::atomic::Ordering::SeqCst),
@@ -2456,13 +2453,11 @@ async fn regtest_a_send_forced_onto_a_dropped_payments_coin_replaces_it_at_the_n
 /// confirm beside the bump, which other nodes still have.
 ///
 /// The test restarts the node itself, with the command in
-/// `ONCHAIN_WALLET_RESTART_BITCOIND` (`docker restart bitcoin`), and needs a node that
+/// `ONCHAIN_WALLET_RESTART_BITCOIND`, and needs a node that
 /// does not keep its mempool over a restart (`persistmempool=0`). See the README.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bitcoind with persistmempool=0 and ONCHAIN_WALLET_RESTART_BITCOIND"]
 async fn regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address() {
-    let restart = std::env::var("ONCHAIN_WALLET_RESTART_BITCOIND")
-        .expect("set ONCHAIN_WALLET_RESTART_BITCOIND to the command that restarts bitcoind");
     assert_eq!(
         rpc("getmempoolinfo", json!([])).await["loaded"],
         json!(true)
@@ -2512,36 +2507,7 @@ async fn regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address() {
     let counted_with_bump = wallet.clone().balance().await.unwrap().total_sats;
 
     // The restart. Other nodes keep the bump.
-    let status = tokio::process::Command::new("sh")
-        .arg("-c")
-        .arg(&restart)
-        .stdout(std::process::Stdio::null())
-        .status()
-        .await
-        .expect("the restart command did not run");
-    assert!(status.success());
-    let started = Instant::now();
-    loop {
-        tokio::time::sleep(Duration::from_secs(1)).await;
-        let up = reqwest::Client::new()
-            .post(
-                std::env::var("ONCHAIN_WALLET_BITCOIND_RPC")
-                    .unwrap_or_else(|_| "http://127.0.0.1:43782".into()),
-            )
-            .basic_auth("polaruser", Some("polarpass"))
-            .json(&json!({ "jsonrpc": "1.0", "id": "t", "method": "getmempoolinfo", "params": [] }))
-            .timeout(Duration::from_secs(5))
-            .send()
-            .await;
-        if let Ok(response) = up {
-            if let Ok(body) = response.json::<Value>().await {
-                if body["result"]["loaded"] == json!(true) {
-                    break;
-                }
-            }
-        }
-        assert!(started.elapsed() < WAIT, "bitcoind did not come back");
-    }
+    restart_node().await;
     assert!(
         mempool_entry(&bump).await.is_none(),
         "the node kept its mempool: start it with persistmempool=0"
@@ -3267,22 +3233,8 @@ async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_r
     }
     assert_eq!(state_in(&pending_rows(&wallet).await, &b), Some(Accepted));
 
-    // The third is dismissed, and its address is free.
-    wallet
-        .clone()
-        .dismiss_dropped_broadcast(c.clone())
-        .await
-        .unwrap();
-    assert!(state_in(&pending_rows(&wallet).await, &c).is_none());
-    let again = sent_txid(
-        &wallet
-            .clone()
-            .send_to_address(addresses[2].clone(), 20_000, rate(2), None)
-            .await
-            .unwrap(),
-    );
-
-    // The fourth is bumped while its type is off: the hidden account signs.
+    // The fourth is bumped while its type is off: the hidden account signs, and the
+    // confirmed coin of the type that is on pays the higher fee.
     let bumped = sent_txid(
         &at_the_rate_named(rate(5), |rate| {
             wallet.clone().bump_fee_by_rbf(d.clone(), rate)
@@ -3299,6 +3251,21 @@ async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_r
             .unwrap()
             .untrusted_pending_sats,
         0
+    );
+
+    // The third is dismissed, and its address is free.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(c.clone())
+        .await
+        .unwrap();
+    assert!(state_in(&pending_rows(&wallet).await, &c).is_none());
+    let again = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(addresses[2].clone(), 20_000, rate(2), None)
+            .await
+            .unwrap(),
     );
 
     // The type comes back as it is: the coin of the dismissed one is the wallet's.
@@ -3337,7 +3304,8 @@ async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_r
     mine(6).await;
     sync_until_rows(&wallet, "the rows to go", |_| true).await;
     wallet.clone().sync().await.unwrap();
-    assert_eq!(all_rows(&wallet), "");
+    // The dismissed one is kept, unlisted, while its coin is unspent: a node may hold it.
+    assert_eq!(all_rows(&wallet), "dismissed:send_all");
     give_back(&wallet).await;
     give_back(&recipient_wallet).await;
     recipient_wallet.stop().await.unwrap();
