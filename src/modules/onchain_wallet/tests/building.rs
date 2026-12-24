@@ -371,15 +371,15 @@ async fn a_fee_bump_beats_an_earlier_bump_the_server_lost() {
     }));
 
     // A node that kept the first bump refuses a second one that pays less than it.
-    let floor = fee_of(&chain, &first_tx) * 1000 / first_tx.weight().to_wu() + 251;
-    assert_eq!(
+    let floor = named_rate(
         wallet
             .clone()
             .bump_fee_by_rbf(original.to_string(), rate(5))
             .await,
-        Err(OnchainWalletError::ReplacementFeeTooLow {
-            min_sat_per_kwu: floor
-        })
+    );
+    assert_one_sat_per_vbyte_above(
+        floor,
+        fee_of(&chain, &first_tx) * 1000 / first_tx.weight().to_wu(),
     );
     accepted(
         &wallet
@@ -1458,7 +1458,7 @@ async fn a_send_forced_onto_a_dropped_payments_coin_pays_as_a_replacement_of_it(
             .await
             .unwrap_err(),
     );
-    assert!(min > 5_000 + 250);
+    assert!(min > 5_000 + 200, "{min}");
     for asked in [250, 5_000, min - 1] {
         let named = [
             wallet
@@ -1561,7 +1561,7 @@ async fn a_send_of_everything_onto_a_dropped_payments_coin_pays_as_a_replacement
         other => panic!("{other:?}"),
     };
     assert!(asked_low.iter().all(|error| *error == asked_low[0]));
-    assert!(min > 5_000 + 250);
+    assert!(min > 5_000 + 200, "{min}");
     let quote = wallet
         .clone()
         .quote_send_all(recipient(), kwu(min), None)

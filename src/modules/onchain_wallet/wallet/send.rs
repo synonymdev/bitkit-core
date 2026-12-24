@@ -2258,16 +2258,6 @@ impl OnchainWallet {
         // beat the best paid of them, or that node refuses it.
         let view = Counted::new(&state.aggregate);
         let rivals = rivals(state, &view, Some((&original, original_fee)));
-        let replaced_rate = rivals
-            .floor(original_inputs.iter().copied())
-            .map_or(rate_of(original_fee, original.weight().to_wu()), |floor| {
-                floor.top_sat_per_kwu
-            });
-        let min_sat_per_kwu = Rivals::min_rate(replaced_rate);
-        if rate.to_sat_per_kwu() < min_sat_per_kwu {
-            return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
-        }
-
         let reducible = Self::reducible_output(state, &original);
         let payments: Vec<TxOut> = original
             .output

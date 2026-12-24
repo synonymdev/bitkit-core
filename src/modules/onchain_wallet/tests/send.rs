@@ -141,6 +141,25 @@ pub(super) fn stored_rows(wallet: &OnchainWallet) -> String {
     )
 }
 
+/// Checks that `min` is 1 sat/vB above `rival_sat_per_kwu`, the rate of a transaction over
+/// its weight. A node divides by the size in virtual bytes, a quarter of the weight
+/// rounded up, so the rate it compares with is that or up to one percent less.
+pub(super) fn assert_one_sat_per_vbyte_above(min: u64, rival_sat_per_kwu: u64) {
+    let low = rival_sat_per_kwu - rival_sat_per_kwu / 100 + 248;
+    assert!(
+        (low..=rival_sat_per_kwu + 251).contains(&min),
+        "{min} against {rival_sat_per_kwu}"
+    );
+}
+
+/// The rate a `ReplacementFeeTooLow` names.
+pub(super) fn named_rate<T: std::fmt::Debug>(result: Result<T, OnchainWalletError>) -> u64 {
+    match result {
+        Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => min_sat_per_kwu,
+        other => panic!("{other:?}"),
+    }
+}
+
 /// How many transactions the store keeps that are tracked no more and can still confirm.
 pub(super) fn retired_rows(wallet: &OnchainWallet) -> u64 {
     wallet
@@ -2143,17 +2162,18 @@ async fn a_fee_bump_is_refused_for_transactions_it_cannot_or_must_not_replace() 
     );
     let sent_tx = chain.last_broadcast();
     let paid = rate_paid(&chain, &sent_tx);
+    let min = named_rate(bump(sent.to_string(), rate(1)).await);
+    assert_one_sat_per_vbyte_above(min, paid);
     for fee_rate in [
-        rate(1),
         rate(4),
         OnchainFeeRate {
-            sat_per_kwu: paid + 250,
+            sat_per_kwu: min - 1,
         },
     ] {
         assert_eq!(
             bump(sent.to_string(), fee_rate).await,
             Err(OnchainWalletError::ReplacementFeeTooLow {
-                min_sat_per_kwu: paid + 251
+                min_sat_per_kwu: min
             })
         );
     }
@@ -4496,14 +4516,14 @@ async fn a_lost_fee_bump_behind_its_original_is_looked_up_and_can_be_sent_again(
 
     // A node may have kept the bump, so another one has to pay more than it does. The
     // same bump again is that transaction: the entry is what a retry uses.
-    assert_eq!(
-        wallet
-            .clone()
-            .bump_fee_by_rbf(original.to_string(), rate(12))
-            .await,
-        Err(OnchainWalletError::ReplacementFeeTooLow {
-            min_sat_per_kwu: rate_paid(&chain, &lost_tx) + 251
-        })
+    assert_one_sat_per_vbyte_above(
+        named_rate(
+            wallet
+                .clone()
+                .bump_fee_by_rbf(original.to_string(), rate(12))
+                .await,
+        ),
+        rate_paid(&chain, &lost_tx),
     );
     assert_eq!(wallet.held_for_test(), (0, 0));
     assert_eq!(chain.broadcast_count(), 2);

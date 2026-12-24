@@ -6,18 +6,19 @@
 //! least theirs together plus 1 sat/vB for its own relay (BIP 125 rules 3 and 4). The
 //! wallet does not know which of them a node holds, so it asks for the most any node
 //! could ask.
+//!
+//! Rates are compared as a node compares them: the fee over the size in virtual bytes,
+//! which is a quarter of the weight rounded up, in sat per 1000 of them rounded down.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use bitcoin::{OutPoint, Transaction, Txid};
 
-use super::send::MIN_FEE_RATE_SAT_PER_KWU;
-
 /// A stored transaction that a node may still hold.
 struct Rival {
     txid: Txid,
     fee: u64,
-    weight: u64,
+    vsize: u64,
     inputs: Vec<OutPoint>,
 }
 
@@ -37,8 +38,8 @@ pub(super) struct Floor {
     /// transactions that spend from them.
     pub fee: u64,
     /// The highest rate one of them reaches, alone or together with transactions that
-    /// spend from it.
-    pub top_sat_per_kwu: u64,
+    /// spend from it, in sat per 1000 virtual bytes.
+    pub top_sat_per_kvb: u64,
 }
 
 /// `fee` over `weight` in sat/kwu, rounded down.
@@ -47,6 +48,19 @@ pub(super) fn rate_of(fee: u64, weight: u64) -> u64 {
         return 0;
     }
     u64::try_from(u128::from(fee) * 1000 / u128::from(weight)).unwrap_or(u64::MAX)
+}
+
+/// The size a node counts for `weight`, in virtual bytes.
+fn vsize_of(weight: u64) -> u64 {
+    weight.div_ceil(4)
+}
+
+/// `fee` over `vsize` in sat per 1000 virtual bytes, rounded down, as a node has it.
+fn node_rate(fee: u64, vsize: u64) -> u64 {
+    if vsize == 0 {
+        return 0;
+    }
+    u64::try_from(u128::from(fee) * 1000 / u128::from(vsize)).unwrap_or(u64::MAX)
 }
 
 impl Rivals {
@@ -70,7 +84,7 @@ impl Rivals {
             rows.push(Rival {
                 txid,
                 fee,
-                weight: tx.weight().to_wu(),
+                vsize: vsize_of(tx.weight().to_wu()),
                 inputs: tx.input.iter().map(|input| input.previous_output).collect(),
             });
         }
@@ -189,7 +203,7 @@ impl Rivals {
         let all: Vec<usize> = (0..direct.len()).collect();
         Some(Floor {
             fee: Self::most(&all, &worth, &by_coin),
-            top_sat_per_kwu: top,
+            top_sat_per_kvb: top,
         })
     }
 
@@ -242,12 +256,12 @@ impl Rivals {
         descendants: &[&Rival],
         by_coin: &BTreeMap<OutPoint, Vec<usize>>,
     ) -> u64 {
-        let alone = rate_of(rival.fee, rival.weight);
+        let alone = node_rate(rival.fee, rival.vsize);
         if descendants.len() > Self::MAX_SEARCHED {
             // No set reaches more than the best of its members.
             return descendants
                 .iter()
-                .map(|descendant| rate_of(descendant.fee, descendant.weight))
+                .map(|descendant| node_rate(descendant.fee, descendant.vsize))
                 .fold(alone, u64::max);
         }
         let place: HashMap<Txid, usize> = descendants
@@ -281,7 +295,7 @@ impl Rivals {
         let mut best = alone;
         'sets: for set in 1u32..1 << descendants.len() {
             let mut fee = rival.fee;
-            let mut weight = rival.weight;
+            let mut vsize = rival.vsize;
             for (position, descendant) in descendants.iter().enumerate() {
                 if set & 1 << position == 0 {
                     continue;
@@ -294,9 +308,9 @@ impl Rivals {
                     continue 'sets;
                 }
                 fee = fee.saturating_add(descendant.fee);
-                weight = weight.saturating_add(descendant.weight);
+                vsize = vsize.saturating_add(descendant.vsize);
             }
-            best = best.max(rate_of(fee, weight));
+            best = best.max(node_rate(fee, vsize));
         }
         best
     }
@@ -408,16 +422,14 @@ impl Rivals {
         total
     }
 
-    /// As BDK and the relay rules: at least 1 sat/vB above what is paid now.
-    pub(super) fn min_rate(top_sat_per_kwu: u64) -> u64 {
-        top_sat_per_kwu
-            .saturating_add(MIN_FEE_RATE_SAT_PER_KWU)
-            .saturating_add(1)
-    }
-
     /// The lowest rate at which a transaction of `weight` spending `inputs` is taken as a
     /// replacement, when one that pays `fee` at `sat_per_kwu` is not. `None` when it is,
     /// or when no rival spends the coins.
+    ///
+    /// It is taken when its fee covers what it pushes out and 1 sat/vB of its own size,
+    /// and its rate is 1 sat/vB above the highest among them, as BDK asks of a fee bump.
+    /// `weight` is the most the signed transaction weighs. Lighter, it is no larger in
+    /// virtual bytes, and the same fee is no lower a rate.
     pub(super) fn short_of(
         &self,
         inputs: impl Iterator<Item = OutPoint>,
@@ -426,16 +438,19 @@ impl Rivals {
         weight: u64,
     ) -> Option<u64> {
         let floor = self.floor(inputs)?;
-        let by_rate = Self::min_rate(floor.top_sat_per_kwu);
-        let needed = floor.fee.saturating_add(weight.div_ceil(4));
-        if sat_per_kwu >= by_rate && fee >= needed {
+        let vsize = vsize_of(weight);
+        // The first fee whose rate, rounded down, is 1 sat/vB above the top one.
+        let above = u128::from(floor.top_sat_per_kvb).saturating_add(1000) * u128::from(vsize);
+        let by_rate = u64::try_from(above.div_ceil(1000)).unwrap_or(u64::MAX);
+        let needed = floor.fee.saturating_add(vsize).max(by_rate);
+        if fee >= needed {
             return None;
         }
         // The fee at a rate is rounded up, so the lowest rate that pays `needed` is the
         // first one past what pays a satoshi less.
         let by_fee = u128::from(needed.saturating_sub(1)) * 1000 / u128::from(weight.max(1)) + 1;
         let by_fee = u64::try_from(by_fee).unwrap_or(u64::MAX);
-        Some(by_rate.max(by_fee).max(sat_per_kwu.saturating_add(1)))
+        Some(by_fee.max(sat_per_kwu.saturating_add(1)))
     }
 }
 
@@ -611,12 +626,12 @@ mod tests {
         assert_eq!(floor.fee, 141 + 6_570 + 30);
         // The rate to beat is what the parent reaches with its child, which is below the
         // child's own: a node weighs the child together with the parent it needs.
-        let weight = |at: usize| stored[at].0.weight().to_wu();
-        let with_child = rate_of(141 + 6_570, weight(0) + weight(1));
-        assert_eq!(floor.top_sat_per_kwu, with_child);
-        assert!(with_child < rate_of(6_570, weight(1)));
+        let vsize = |at: usize| vsize_of(stored[at].0.weight().to_wu());
+        let with_child = node_rate(141 + 6_570, vsize(0) + vsize(1));
+        assert_eq!(floor.top_sat_per_kvb, with_child);
+        assert!(with_child < node_rate(6_570, vsize(1)));
         // The grandchild pays less than that and would lower it.
-        assert!(with_child > rate_of(141 + 6_570 + 30, weight(0) + weight(1) + weight(2)));
+        assert!(with_child > node_rate(141 + 6_570 + 30, vsize(0) + vsize(1) + vsize(2)));
     }
 
     #[test]
@@ -628,8 +643,8 @@ mod tests {
         let floor = rivals.floor([coin(0)].into_iter()).unwrap();
         assert_eq!(floor.fee, 9_150);
         assert_eq!(
-            floor.top_sat_per_kwu,
-            rate_of(9_000, stored[0].0.weight().to_wu())
+            floor.top_sat_per_kvb,
+            node_rate(9_000, vsize_of(stored[0].0.weight().to_wu()))
         );
     }
 
@@ -648,10 +663,10 @@ mod tests {
         assert_eq!(floor.fee, 141 + 5_475);
         assert_eq!(floor.fee, exact(&stored, &[coin(0)]));
         // The rate is that of the parent with the best paid version, not with all five.
-        let weight = |at: usize| stored[at].0.weight().to_wu();
+        let vsize = |at: usize| vsize_of(stored[at].0.weight().to_wu());
         assert_eq!(
-            floor.top_sat_per_kwu,
-            rate_of(141 + 5_475, weight(0) + weight(5))
+            floor.top_sat_per_kvb,
+            node_rate(141 + 5_475, vsize(0) + vsize(5))
         );
         // A grandchild on the fourth version counts with that version only.
         let grandchild = tx(&[OutPoint::new(stored[4].0.compute_txid(), 0)], 9);
@@ -740,11 +755,11 @@ mod tests {
                     continue;
                 }
                 let fee: u64 = members.iter().map(|at| stored[*at].1).sum();
-                let weight: u64 = members
+                let vsize: u64 = members
                     .iter()
-                    .map(|at| stored[*at].0.weight().to_wu())
+                    .map(|at| vsize_of(stored[*at].0.weight().to_wu()))
                     .sum();
-                best = best.max(rate_of(fee, weight));
+                best = best.max(node_rate(fee, vsize));
             }
         }
         best
@@ -780,18 +795,18 @@ mod tests {
             };
             let exact = exact_rate(&stored, &spent);
             assert!(
-                floor.top_sat_per_kwu >= exact,
+                floor.top_sat_per_kvb >= exact,
                 "seed {seed}: asks {}, a transaction reaches {exact}",
-                floor.top_sat_per_kwu
+                floor.top_sat_per_kvb
             );
             // Never above the best rate of any single stored transaction either.
             let single = stored
                 .iter()
-                .map(|(tx, fee)| rate_of(*fee, tx.weight().to_wu()))
+                .map(|(tx, fee)| node_rate(*fee, vsize_of(tx.weight().to_wu())))
                 .max()
                 .unwrap();
-            assert!(floor.top_sat_per_kwu <= single, "seed {seed}");
-            if floor.top_sat_per_kwu > exact {
+            assert!(floor.top_sat_per_kvb <= single, "seed {seed}");
+            if floor.top_sat_per_kvb > exact {
                 above += 1;
             }
             if stored.len() > 3 {
@@ -807,31 +822,67 @@ mod tests {
     #[test]
     fn the_minimum_rate_pays_the_fee_and_beats_the_rate() {
         let stored = [(tx(&[coin(0)], 0), 5_000)];
-        let weight = stored[0].0.weight().to_wu();
+        let rival_vsize = vsize_of(stored[0].0.weight().to_wu());
         let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
-        let top = rate_of(5_000, weight);
+        let top = node_rate(5_000, rival_vsize);
+        let fee_at =
+            |rate: u64, weight: u64| (u128::from(rate) * u128::from(weight)).div_ceil(1000) as u64;
         // A transaction lighter than the rival: the fee decides.
         let min = rivals
             .short_of([coin(0)].into_iter(), 1_000, 200, 200)
             .unwrap();
-        assert!(min > top + 251);
-        let fee_at = |rate: u64| (u128::from(rate) * 200).div_ceil(1000) as u64;
-        assert_eq!(fee_at(min), 5_000 + 50);
-        assert!(fee_at(min - 1) < 5_000 + 50);
+        assert_eq!(fee_at(min, 200), 5_000 + 50);
+        assert!(fee_at(min - 1, 200) < 5_000 + 50);
         assert_eq!(
-            rivals.short_of([coin(0)].into_iter(), min, fee_at(min), 200),
+            rivals.short_of([coin(0)].into_iter(), min, fee_at(min, 200), 200),
             None
         );
-        // A heavy one pays the fee at a low rate, and still has to beat the rate.
-        assert_eq!(
-            rivals.short_of([coin(0)].into_iter(), top, 500_000, 100_000),
-            Some(top + 251)
-        );
+        // A heavy one pays the fee at a low rate, and still has to beat the rate, by
+        // 1 sat/vB as a node counts it: over the weight rounded up to virtual bytes.
+        for weight in [100_000u64, 100_001, 100_002, 100_003] {
+            let vsize = vsize_of(weight);
+            let min = rivals
+                .short_of([coin(0)].into_iter(), 250, 500_000, weight)
+                .unwrap();
+            let fee = fee_at(min, weight);
+            assert!(node_rate(fee, vsize) >= top + 1_000, "{weight}");
+            let below = fee_at(min - 1, weight);
+            assert!(node_rate(below, vsize) < top + 1_000, "{weight}");
+            assert_eq!(
+                rivals.short_of([coin(0)].into_iter(), min, fee, weight),
+                None
+            );
+            assert_eq!(
+                rivals.short_of([coin(0)].into_iter(), min - 1, below, weight),
+                Some(min)
+            );
+        }
         assert_eq!(
             rivals.short_of([coin(1)].into_iter(), 250, 1, 600),
             None,
             "no rival on the coin"
         );
+    }
+
+    #[test]
+    fn a_rate_is_beaten_over_virtual_bytes_not_weight_units() {
+        // A rival of 561 units is 141 virtual bytes for a node, which is 564 units. At
+        // 400 sat/vB a replacement of 437 units, 110 virtual bytes, that pays 1 sat/vB
+        // more over its weight pays less than that over its size.
+        let rival = tx(&[coin(0), coin(1), coin(2)], 0);
+        let rival_vsize = vsize_of(rival.weight().to_wu());
+        let stored = [(rival, 400 * rival_vsize)];
+        let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+        let top = node_rate(stored[0].1, rival_vsize);
+        assert_eq!(top, 400_000);
+        let weight = 4 * 1_000 - 3;
+        let over_weight = (u128::from(top / 4 + 251) * u128::from(weight)).div_ceil(1000) as u64;
+        assert!(node_rate(over_weight, vsize_of(weight)) < top + 1_000);
+        let min = rivals
+            .short_of([coin(0)].into_iter(), top / 4 + 251, over_weight, weight)
+            .unwrap();
+        let fee = (u128::from(min) * u128::from(weight)).div_ceil(1000) as u64;
+        assert!(node_rate(fee, vsize_of(weight)) >= top + 1_000);
     }
 
     /// A small deterministic generator.
