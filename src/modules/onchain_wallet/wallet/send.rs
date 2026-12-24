@@ -36,7 +36,7 @@ use super::super::types::{
 };
 use super::build::{self, Coin, Plan, Remainder, Short};
 use super::coins::{CoinClass, Counted};
-use super::rivals::{rate_of, Rivals};
+use super::rivals::{rate_of, Beside, Rivals};
 use super::select::{self, Candidate};
 use super::{
     now_secs, output_total, transaction_fee, Aggregate, OnchainWallet, WalletState,
@@ -1265,10 +1265,36 @@ fn rivals(state: &WalletState, view: &Counted<'_>, also: Option<(&Transaction, u
     )
 }
 
+/// The unconfirmed transactions `inputs` come from, back to the confirmed ones, and the
+/// coins those spend. A stored transaction on one of those coins is in no mempool that
+/// has the inputs.
+fn standing_on(view: &Counted<'_>, inputs: &[Coin]) -> Beside {
+    let mut beside = Beside::default();
+    let mut queue: Vec<Txid> = inputs.iter().map(|coin| coin.outpoint.txid).collect();
+    while let Some(txid) = queue.pop() {
+        if beside.ancestors.len() > MAX_UNCOUNTED_ANCESTORS {
+            break;
+        }
+        if !view.is_pending(&txid) || !beside.ancestors.insert(txid) {
+            continue;
+        }
+        if let Some(tx) = any_tx(view.aggregate(), txid) {
+            for input in &tx.input {
+                beside.coins.insert(input.previous_output);
+                queue.push(input.previous_output.txid);
+            }
+        }
+    }
+    beside
+}
+
 /// The lowest rate at which `draft` lays a transaction out, when at `rate` the rivals on
 /// its coins ask for more: a draft answers that with the rate it would have needed, and
 /// at that rate it can come out with other coins or without change, and need a little
-/// more. Asked again here until the rate named is one the draft is made at.
+/// more or less. Asked again here until the rate named is one the draft is made at, and
+/// then for the lowest such rate between the two: at a higher rate a small coin drops
+/// out as not worth its fee and takes its rival with it, or change too small to make
+/// goes to the fee, so the first rate found can be above one that works.
 ///
 /// The wallet never pays more than the rate it was asked for: the caller gets
 /// `ReplacementFeeTooLow` with this rate, and asks again.
@@ -1286,6 +1312,12 @@ fn at_asked_rate(
     let too_high = OnchainWalletError::FeeRateTooHigh {
         max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
     };
+    let too_low = |rate: u64| {
+        matches!(
+            draft(FeeRate::from_sat_per_kwu(rate)),
+            Err(OnchainWalletError::ReplacementFeeTooLow { .. })
+        )
+    };
     for _ in 0..MAX_RATE_ROUNDS {
         if min > MAX_FEE_RATE_SAT_PER_KWU {
             return Err(too_high);
@@ -1301,6 +1333,16 @@ fn at_asked_rate(
     }
     if min > MAX_FEE_RATE_SAT_PER_KWU {
         return Err(too_high);
+    }
+    // Too low at `below`, not at `min`: halved until they are one apart.
+    let mut below = rate.to_sat_per_kwu();
+    while min.saturating_sub(below) > 1 {
+        let middle = below + (min - below) / 2;
+        if too_low(middle) {
+            below = middle;
+        } else {
+            min = middle;
+        }
     }
     Err(OnchainWalletError::ReplacementFeeTooLow {
         min_sat_per_kwu: min,
@@ -1699,17 +1741,192 @@ impl OnchainWallet {
     /// that would do when `plan`, laid out at `rate`, pays less than they ask.
     fn fee_to_beat(
         rivals: &Rivals,
+        view: &Counted<'_>,
         inputs: &[Coin],
         rate: FeeRate,
         plan: &Plan,
     ) -> Result<Option<u64>, OnchainWalletError> {
         let outpoints = || inputs.iter().map(|coin| coin.outpoint);
-        if let Some(min_sat_per_kwu) =
-            rivals.short_of(outpoints(), rate.to_sat_per_kwu(), plan.fee, plan.weight)
-        {
+        let beside = standing_on(view, inputs);
+        if let Some(min_sat_per_kwu) = rivals.short_of(
+            outpoints(),
+            &beside,
+            rate.to_sat_per_kwu(),
+            plan.fee,
+            plan.weight,
+        ) {
             return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
         }
-        Ok(rivals.floor(outpoints()).map(|floor| floor.fee))
+        Ok(rivals.floor(outpoints(), &beside).map(|floor| floor.fee))
+    }
+
+    /// Splits `contested`, coins that transactions this wallet handed out also spend, into
+    /// those worth spending beside `base` at `rate` and those that are not.
+    ///
+    /// A coin with a rival on it costs more than its own input: the whole transaction
+    /// has to pay the rival's fee and beat its rate. Coins that a rival connects are
+    /// judged together, the groups that ask for the lowest rate first, and a group is
+    /// taken when the transaction delivers more with it, at the rate it then needs, than
+    /// without it. A small coin under an expensive transaction is left where it is, as a
+    /// coin is that holds less than its own input costs.
+    ///
+    /// What a set delivers is measured as one output to `script`.
+    fn worth_their_rivals(
+        rivals: &Rivals,
+        view: &Counted<'_>,
+        base: Vec<Coin>,
+        contested: Vec<Coin>,
+        script: &ScriptBuf,
+        rate: FeeRate,
+    ) -> (Vec<Coin>, Vec<Coin>) {
+        if contested.is_empty() {
+            return (base, contested);
+        }
+        let output = [TxOut {
+            value: Amount::ZERO,
+            script_pubkey: script.clone(),
+        }];
+        let dust = script.minimal_non_dust().to_sat();
+        // The rate a transaction of `set` needs, `rate` or more, and what it delivers.
+        let judged = |set: &[Coin]| -> (u64, u64) {
+            let asked = rate.to_sat_per_kwu();
+            if set.is_empty() {
+                return (asked, 0);
+            }
+            let weight = build::signed_weight(set, &output);
+            let needed = rivals
+                .short_of(
+                    set.iter().map(|coin| coin.outpoint),
+                    &standing_on(view, set),
+                    asked,
+                    build::fee_at(rate, weight),
+                    weight,
+                )
+                .unwrap_or(asked);
+            if needed > MAX_FEE_RATE_SAT_PER_KWU {
+                return (needed, 0);
+            }
+            let fee = build::fee_at(FeeRate::from_sat_per_kwu(needed), weight);
+            let held = set.iter().map(Coin::value).fold(0, u64::saturating_add);
+            let delivered = held.saturating_sub(fee);
+            (needed, if delivered < dust { 0 } else { delivered })
+        };
+        let mut by_outpoint: HashMap<OutPoint, Coin> = contested
+            .into_iter()
+            .map(|coin| (coin.outpoint, coin))
+            .collect();
+        let mut groups: Vec<Vec<Coin>> = rivals
+            .groups(by_outpoint.keys().copied().collect::<Vec<_>>().into_iter())
+            .into_iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .filter_map(|outpoint| by_outpoint.remove(outpoint))
+                    .collect()
+            })
+            .collect();
+        groups.sort_by_cached_key(|group: &Vec<Coin>| {
+            (judged(group).0, group.first().map(|coin| coin.outpoint))
+        });
+        let mut inputs = base;
+        let mut left: Vec<Coin> = Vec::new();
+        let mut delivered = judged(&inputs).1;
+        for group in groups {
+            let before = inputs.len();
+            inputs.extend(group);
+            let with = judged(&inputs).1;
+            if with > delivered {
+                delivered = with;
+            } else {
+                left.extend(inputs.drain(before..));
+            }
+        }
+        // No rival spends these, whatever the caller took them for.
+        inputs.extend(by_outpoint.into_values());
+        (inputs, left)
+    }
+
+    /// Whether `inputs` hold enough for what the rivals on them ask: laid out by `layout`
+    /// at the rate the rivals need, the transaction still comes out. `first` is the
+    /// layout at `rate`. A set that pays at the rate asked for and cannot pay at the
+    /// rate its rivals ask is short of funds, not of a rate, and needs another coin.
+    fn funds_reach(
+        rivals: &Rivals,
+        view: &Counted<'_>,
+        inputs: &[Coin],
+        rate: FeeRate,
+        first: &Plan,
+        layout: &dyn Fn(FeeRate) -> Result<Plan, Short>,
+    ) -> bool {
+        if !inputs.iter().any(|coin| rivals.spends(&coin.outpoint)) {
+            return true;
+        }
+        let beside = standing_on(view, inputs);
+        let mut at = rate.to_sat_per_kwu();
+        let mut plan = first.clone();
+        // The layout can change with the rate, change giving way to none: asked again a
+        // few times, as the caller's caller does.
+        for _ in 0..4 {
+            let asked = rivals.short_of(
+                inputs.iter().map(|coin| coin.outpoint),
+                &beside,
+                at,
+                plan.fee,
+                plan.weight,
+            );
+            match asked {
+                None => return true,
+                Some(min) if min > MAX_FEE_RATE_SAT_PER_KWU => return false,
+                Some(min) => match layout(FeeRate::from_sat_per_kwu(min)) {
+                    Ok(next) => {
+                        at = min;
+                        plan = next;
+                    }
+                    Err(Short) => return false,
+                },
+            }
+        }
+        false
+    }
+
+    /// Puts `contested`, coins that transactions this wallet handed out also spend, in the
+    /// order a transaction that already spends `fixed` takes them: each time the coin
+    /// that adds least to what a node asks for the replacement, then the one that
+    /// brings most after its own fee. A small coin under a cheap transaction comes
+    /// before a large one under an expensive one.
+    fn cheapest_rivals_first(
+        rivals: &Rivals,
+        fixed: &[OutPoint],
+        mut contested: Vec<Coin>,
+        rate: FeeRate,
+    ) -> Vec<Coin> {
+        /// With more coins than this they are taken by what they bring.
+        const MAX_RANKED: usize = 24;
+        contested
+            .sort_by_key(|coin| (std::cmp::Reverse(coin.effective_value(rate)), coin.outpoint));
+        if contested.len() > MAX_RANKED {
+            return contested;
+        }
+        let beside = Beside::default();
+        let mut taken: Vec<OutPoint> = fixed.to_vec();
+        let mut ordered = Vec::with_capacity(contested.len());
+        while !contested.is_empty() {
+            let asked = |coin: &Coin| {
+                let with = taken.iter().copied().chain(std::iter::once(coin.outpoint));
+                rivals
+                    .floor(with, &beside)
+                    .map_or((0, 0), |floor| (floor.fee, floor.top_sat_per_kvb))
+            };
+            let next = contested
+                .iter()
+                .enumerate()
+                .min_by_key(|(position, coin)| (asked(coin), *position))
+                .map_or(0, |(position, _)| position);
+            let coin = contested.remove(next);
+            taken.push(coin.outpoint);
+            ordered.push(coin);
+        }
+        ordered
     }
 
     /// [`Self::draft_payment_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
@@ -1864,6 +2081,48 @@ impl OnchainWallet {
                         inputs.len(),
                     )
                 };
+                let confirmed = |offer: &Offer| offer.class == CoinClass::Confirmed;
+                // Of the coins a transaction of this wallet also spends, those that bring
+                // more than that transaction makes the payment pay, and the place of
+                // each among them: the ones that cost least to take first.
+                let mut not_worth: HashSet<OutPoint> = HashSet::new();
+                let mut place: HashMap<OutPoint, usize> = HashMap::new();
+                if offers.iter().any(|offer| offer.contested) {
+                    let (base, contested): (Vec<&Offer>, Vec<&Offer>) = offers
+                        .iter()
+                        .filter(|offer| confirmed(offer))
+                        .partition(|offer| !offer.contested);
+                    let coins = |offers: &[&Offer]| -> Vec<Coin> {
+                        offers
+                            .iter()
+                            .map(|offer| offer.candidate.coin.clone())
+                            .collect()
+                    };
+                    let mut beside = forced.clone();
+                    beside.extend(coins(&base));
+                    let (worth, left) = Self::worth_their_rivals(
+                        &rivals,
+                        &view,
+                        beside,
+                        coins(&contested),
+                        recipient,
+                        rate,
+                    );
+                    not_worth.extend(left.iter().map(|coin| coin.outpoint));
+                    let fixed: Vec<OutPoint> = forced.iter().map(|coin| coin.outpoint).collect();
+                    let worth: Vec<Coin> = worth
+                        .into_iter()
+                        .filter(|coin| {
+                            rivals.spends(&coin.outpoint) && !fixed.contains(&coin.outpoint)
+                        })
+                        .collect();
+                    place.extend(
+                        Self::cheapest_rivals_first(&rivals, &fixed, worth, rate)
+                            .iter()
+                            .enumerate()
+                            .map(|(position, coin)| (coin.outpoint, position)),
+                    );
+                }
                 // The best set among `pool`, or whether coins that would have covered the
                 // amount were passed over for the unconfirmed chain before them.
                 let pay_from = |pool: Vec<&Offer>| -> Result<(Vec<Coin>, Plan), bool> {
@@ -1872,6 +2131,7 @@ impl OnchainWallet {
                         let coin = &offer.candidate.coin;
                         (
                             offer.contested,
+                            place.get(&coin.outpoint).copied().unwrap_or(0),
                             std::cmp::Reverse(coin.effective_value(rate)),
                             coin.outpoint,
                         )
@@ -1884,11 +2144,35 @@ impl OnchainWallet {
                     let mut inputs = forced.clone();
                     let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
                     let mut passed_over = 0u64;
+                    // The first set that pays the amount, kept in case no larger one
+                    // pays what the rivals on its coins ask either.
+                    let mut short_of_rivals: Option<(Vec<Coin>, Plan)> = None;
                     let by_value = loop {
                         // No layout pays more than its inputs hold.
                         if value >= amount_sats {
                             if let Ok(plan) = layout(&inputs) {
-                                break Some((inputs, plan));
+                                let reach = Self::funds_reach(
+                                    &rivals,
+                                    &view,
+                                    &inputs,
+                                    rate,
+                                    &plan,
+                                    &|rate| {
+                                        build::plan(
+                                            &inputs,
+                                            &payments,
+                                            Remainder::Change(&change_script),
+                                            change_at,
+                                            rate,
+                                        )
+                                    },
+                                );
+                                if reach {
+                                    break Some((inputs, plan));
+                                }
+                                if short_of_rivals.is_none() {
+                                    short_of_rivals = Some((inputs.clone(), plan));
+                                }
                             }
                         }
                         match order.next() {
@@ -1901,7 +2185,7 @@ impl OnchainWallet {
                                     passed_over = passed_over.saturating_add(coin.value());
                                 }
                             }
-                            None => break None,
+                            None => break short_of_rivals.take(),
                         }
                     };
                     // A forced coin is not one Branch and Bound may leave out, and it is
@@ -1936,7 +2220,6 @@ impl OnchainWallet {
                     };
                     found.ok_or(passed_over > 0 && value.saturating_add(passed_over) >= amount_sats)
                 };
-                let confirmed = |offer: &Offer| offer.class == CoinClass::Confirmed;
                 let own =
                     |offer: &Offer| confirmed(offer) || offer.class == CoinClass::TrustedPending;
                 let pool = |keep: &dyn Fn(&Offer) -> bool| -> Vec<&Offer> {
@@ -1972,7 +2255,9 @@ impl OnchainWallet {
                 if found.is_none()
                     && (!forced.is_empty() || offers.iter().any(|offer| offer.contested))
                 {
-                    match pay_from(pool(&confirmed)) {
+                    match pay_from(pool(&|offer| {
+                        confirmed(offer) && !not_worth.contains(&offer.candidate.coin.outpoint)
+                    })) {
                         Ok(set) => found = Some(set),
                         Err(by_chain) => chain_full |= by_chain,
                     }
@@ -1986,7 +2271,7 @@ impl OnchainWallet {
                 }
             }
         };
-        let replaced_fee = Self::fee_to_beat(&rivals, &inputs, rate, &plan)?;
+        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         let change = plan.remainder.map(|_| (account, index));
         Ok(Draft {
@@ -2088,6 +2373,16 @@ impl OnchainWallet {
         if inputs.is_empty() && behind_a_full_chain {
             return Err(OnchainWalletError::TooManyUnconfirmedAncestors);
         }
+        // A coin under a transaction this wallet handed out earlier is worth spending
+        // when it brings more than that transaction makes this one pay. One the send has
+        // to spend is not asked.
+        let rivals = rivals(state, &view, None);
+        let (base, contested): (Vec<Coin>, Vec<Coin>) = inputs.into_iter().partition(|coin| {
+            must_spend.contains(&coin.outpoint) || !rivals.spends(&coin.outpoint)
+        });
+        let (mut inputs, not_worth) =
+            Self::worth_their_rivals(&rivals, &view, base, contested, destination, rate);
+        left.extend(not_worth);
         inputs.sort_by_key(|coin| coin.outpoint);
         let left_out = LeftOut {
             count: u32::try_from(left.len()).unwrap_or(u32::MAX),
@@ -2095,7 +2390,7 @@ impl OnchainWallet {
         };
         let plan = build::plan(&inputs, &[], Remainder::Required(destination), 0, rate)
             .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
-        let replaced_fee = Self::fee_to_beat(&rivals(state, &view, None), &inputs, rate, &plan)?;
+        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -2283,42 +2578,61 @@ impl OnchainWallet {
             .map(|(account, output)| Self::coin(state, *account, output))
             .filter(|coin| coin.is_economical(rate))
             .collect();
-        // One that another stored transaction spends would make that one a rival too.
-        spare.sort_by_key(|coin| {
-            (
-                rivals.spends(&coin.outpoint),
-                std::cmp::Reverse(coin.value()),
-                coin.outpoint,
-            )
-        });
+        // One that another stored transaction spends would make that one a rival too:
+        // those come last, the ones that cost least to take first.
+        let (mut spare, contested): (Vec<Coin>, Vec<Coin>) = spare
+            .drain(..)
+            .partition(|coin| !rivals.spends(&coin.outpoint));
+        spare.sort_by_key(|coin| (std::cmp::Reverse(coin.value()), coin.outpoint));
+        let fixed: Vec<OutPoint> = inputs.iter().map(|coin| coin.outpoint).collect();
+        spare.extend(Self::cheapest_rivals_first(
+            &rivals, &fixed, contested, rate,
+        ));
         // Without an output to take the fee from and without a coin to add, the
         // transaction has nothing a bump could use. With coins that did not reach, it is
         // the funds that are short.
         let nothing_to_add = spare.is_empty();
         let mut spare = spare.into_iter();
+        // The first layout that pays the rate, with how many inputs it had, kept in case
+        // no larger one pays what the rivals on its coins ask either.
+        let mut short_of_rivals: Option<(usize, usize, Plan)> = None;
         let plan = loop {
             let remainder = if payments.is_empty() {
                 Remainder::Required(&remainder)
             } else {
                 Remainder::Change(&remainder)
             };
-            match build::plan(&inputs, &payments, remainder, remainder_at, rate) {
-                Ok(plan) => break plan,
-                Err(Short) => match spare.next() {
-                    Some(coin) => {
-                        held.push(coin.outpoint);
-                        inputs.push(coin);
-                    }
-                    None if reducible.is_none() && nothing_to_add => {
-                        return Err(OnchainWalletError::NoChangeOutput)
-                    }
-                    None => return Err(OnchainWalletError::InsufficientFunds),
-                },
+            let layout =
+                |rate: FeeRate| build::plan(&inputs, &payments, remainder, remainder_at, rate);
+            let laid_out = layout(rate);
+            if let Ok(plan) = &laid_out {
+                if Self::funds_reach(&rivals, &view, &inputs, rate, plan, &layout) {
+                    break plan.clone();
+                }
+                if short_of_rivals.is_none() {
+                    short_of_rivals = Some((inputs.len(), held.len(), plan.clone()));
+                }
+            }
+            match (spare.next(), short_of_rivals.take()) {
+                (Some(coin), first) => {
+                    short_of_rivals = first;
+                    held.push(coin.outpoint);
+                    inputs.push(coin);
+                }
+                (None, Some((spent, kept, plan))) => {
+                    inputs.truncate(spent);
+                    held.truncate(kept);
+                    break plan;
+                }
+                (None, None) if reducible.is_none() && nothing_to_add => {
+                    return Err(OnchainWalletError::NoChangeOutput)
+                }
+                (None, None) => return Err(OnchainWalletError::InsufficientFunds),
             }
         };
         // Worked out for the coins as they are now: an added coin can be one that another
         // dropped transaction of this wallet spends.
-        let replaced_fee = Self::fee_to_beat(&rivals, &inputs, rate, &plan)?;
+        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         if plan.remainder.is_none() {
             change = None;
         }
@@ -2424,7 +2738,8 @@ impl OnchainWallet {
         };
         let plan = build::plan(&inputs, &[], Remainder::Required(&remainder), 0, rate)
             .map_err(|_| OnchainWalletError::InsufficientFunds)?;
-        let replaced_fee = Self::fee_to_beat(&rivals(state, &view, None), &inputs, rate, &plan)?;
+        let replaced_fee =
+            Self::fee_to_beat(&rivals(state, &view, None), &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,

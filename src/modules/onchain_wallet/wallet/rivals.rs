@@ -42,6 +42,15 @@ pub(super) struct Floor {
     pub top_sat_per_kvb: u64,
 }
 
+/// What a new transaction stands on: its unconfirmed ancestors, and the coins those spend.
+/// A node that holds a rival on one of those coins does not have the ancestor, so it does
+/// not take the new transaction at any fee, and that rival asks nothing of it.
+#[derive(Debug, Default)]
+pub(super) struct Beside {
+    pub ancestors: HashSet<Txid>,
+    pub coins: HashSet<OutPoint>,
+}
+
 /// `fee` over `weight` in sat/kwu, rounded down.
 pub(super) fn rate_of(fee: u64, weight: u64) -> u64 {
     if weight == 0 {
@@ -71,6 +80,10 @@ impl Rivals {
     /// With more transactions than this spending from a rival, the rate they reach
     /// together is not searched. The answer is then higher than needed, never lower.
     const MAX_SEARCHED: usize = 10;
+
+    /// With at most this many stored transactions on the coins, before and after them,
+    /// every mempool a node can have is tried and the fee asked is exact.
+    const MAX_EXACT: usize = 12;
 
     /// From each transaction and its fee. One given twice counts once.
     pub(super) fn new<'a>(transactions: impl Iterator<Item = (&'a Transaction, u64)>) -> Self {
@@ -113,6 +126,66 @@ impl Rivals {
         self.by_coin.contains_key(outpoint)
     }
 
+    /// The coins among `coins` that a rival spends, in groups: two coins are in one group
+    /// when a rival spends both, or when the rivals on them share another coin or spend
+    /// from one another. What a group costs to spend is one question; coins of different
+    /// groups are replaced apart. In one order, whatever order the coins came in.
+    pub(super) fn groups(&self, coins: impl Iterator<Item = OutPoint>) -> Vec<Vec<OutPoint>> {
+        fn root(of: &mut [usize], mut at: usize) -> usize {
+            while let Some(parent) = of.get(at).copied().filter(|parent| *parent != at) {
+                let above = of.get(parent).copied().unwrap_or(parent);
+                if let Some(slot) = of.get_mut(at) {
+                    *slot = above;
+                }
+                at = parent;
+            }
+            at
+        }
+        let mut of: Vec<usize> = (0..self.rows.len()).collect();
+        let join = |of: &mut Vec<usize>, a: usize, b: usize| {
+            let (a, b) = (root(of, a), root(of, b));
+            if let Some(slot) = of.get_mut(a.max(b)) {
+                *slot = a.min(b);
+            }
+        };
+        for spenders in self.by_coin.values() {
+            for pair in spenders.windows(2) {
+                if let [a, b] = pair {
+                    join(&mut of, *a, *b);
+                }
+            }
+        }
+        for (parent, rival) in self.rows.iter().enumerate() {
+            for child in self.children.get(&rival.txid).into_iter().flatten() {
+                join(&mut of, parent, *child);
+            }
+        }
+        let mut groups: BTreeMap<usize, Vec<OutPoint>> = BTreeMap::new();
+        for outpoint in coins {
+            let Some(first) = self
+                .by_coin
+                .get(&outpoint)
+                .and_then(|spenders| spenders.first())
+            else {
+                continue;
+            };
+            groups
+                .entry(root(&mut of, *first))
+                .or_default()
+                .push(outpoint);
+        }
+        let mut groups: Vec<Vec<OutPoint>> = groups
+            .into_values()
+            .map(|mut group| {
+                group.sort();
+                group.dedup();
+                group
+            })
+            .collect();
+        groups.sort();
+        groups
+    }
+
     /// The rivals that spend one of `inputs`.
     fn direct(&self, inputs: impl Iterator<Item = OutPoint>) -> Vec<usize> {
         let mut found: Vec<usize> = inputs
@@ -125,17 +198,60 @@ impl Rivals {
         found
     }
 
+    /// The rivals no node holds together with the transactions in `beside`: those that
+    /// spend a coin one of them spends, and everything that spends from those.
+    fn never_beside(&self, beside: &Beside) -> HashSet<usize> {
+        let mut out: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = beside
+            .coins
+            .iter()
+            .filter_map(|outpoint| self.by_coin.get(outpoint))
+            .flatten()
+            .copied()
+            .filter(|at| {
+                self.rows
+                    .get(*at)
+                    .is_some_and(|rival| !beside.ancestors.contains(&rival.txid))
+            })
+            .collect();
+        while let Some(at) = queue.pop() {
+            if !out.insert(at) {
+                continue;
+            }
+            if let Some(rival) = self.rows.get(at) {
+                queue.extend(
+                    self.children
+                        .get(&rival.txid)
+                        .into_iter()
+                        .flatten()
+                        .copied(),
+                );
+            }
+        }
+        out
+    }
+
+    /// The stored transaction `txid`.
+    fn at(&self, txid: &Txid) -> Option<usize> {
+        self.rows
+            .binary_search_by_key(txid, |rival| rival.txid)
+            .ok()
+    }
+
     /// What a transaction spending `inputs` has to beat, or `None` without a rival there.
     ///
+    /// With few stored transactions on the coins the fee is the most any mempool holds
+    /// of them, found by trying each: a mempool is a set of them in which no two share
+    /// a coin and each has its stored parents, and a new transaction pushes out those
+    /// that share a coin with it and everything that spends from those.
+    ///
+    /// With many it is worked out as follows, which is that or more.
     /// Two rivals that share a coin are never in one mempool, so the fee is not the sum
     /// of them all. The rivals are split into groups that share no coin, and the groups
     /// add up. In a group, a rival that shares a coin with every other one is in a
     /// mempool alone, so the group is worth that rival or the rest, whichever is more.
     /// What is left is covered by sets of rivals on one coin, the largest first, and each
-    /// set counts its best paid. That is exact for a payment and its fee bumps, which all
-    /// spend the coins of the first, and for a send over several such payments. For other
-    /// shapes it can be more than any node asks, and is never less.
-    ///
+    /// set counts its best paid.
     /// Each rival counts with the stored transactions that spend from it: a node pushes
     /// those out with it, and asks for their fees too. Of those that share a coin, a
     /// second version of a child say, a node holds one, and the best paid counts.
@@ -147,18 +263,25 @@ impl Rivals {
     /// than the rate of the chunk each of them is mined in, and neither is above this.
     /// A child alone is no such set: its rate is its parent's concern only together with
     /// the parent.
-    pub(super) fn floor(&self, inputs: impl Iterator<Item = OutPoint>) -> Option<Floor> {
-        let direct = self.direct(inputs);
+    pub(super) fn floor(
+        &self,
+        inputs: impl Iterator<Item = OutPoint>,
+        beside: &Beside,
+    ) -> Option<Floor> {
+        let never = self.never_beside(beside);
+        let mut direct = self.direct(inputs);
+        direct.retain(|at| !never.contains(at));
         if direct.is_empty() {
             return None;
         }
         let is_direct: HashSet<usize> = direct.iter().copied().collect();
+        // What a walk down from a rival passes over: one that spends a coin of the new
+        // transaction itself is counted on its own, and one no node holds beside the
+        // new transaction's parents is not counted.
+        let skipped: HashSet<usize> = is_direct.union(&never).copied().collect();
         let mut top = 0u64;
-        let mut paid: HashMap<usize, u64> = HashMap::new();
-        let mut worth: Vec<u64> = Vec::with_capacity(direct.len());
         for at in &direct {
             let Some(rival) = self.rows.get(*at) else {
-                worth.push(0);
                 continue;
             };
             let mut seen: HashSet<usize> = HashSet::new();
@@ -166,9 +289,7 @@ impl Rivals {
             let mut queue = vec![rival.txid];
             while let Some(txid) = queue.pop() {
                 for child in self.children.get(&txid).into_iter().flatten() {
-                    // One that spends a coin of the new transaction itself is counted
-                    // on its own.
-                    if is_direct.contains(child) || !seen.insert(*child) {
+                    if skipped.contains(child) || !seen.insert(*child) {
                         continue;
                     }
                     if let Some(descendant) = self.rows.get(*child) {
@@ -185,51 +306,180 @@ impl Rivals {
                     by_coin.entry(*outpoint).or_default().push(position);
                 }
             }
-            worth.push(self.worth(*at, &is_direct, &mut paid));
             top = top.max(Self::top_rate(rival, &descendants, &by_coin));
         }
-        // From here on a rival is its position in `direct`.
-        let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
-        for (position, at) in direct.iter().enumerate() {
-            for outpoint in self
-                .rows
-                .get(*at)
-                .into_iter()
-                .flat_map(|rival| &rival.inputs)
-            {
-                by_coin.entry(*outpoint).or_default().push(position);
+        let fee = match self.most_exactly(&direct, &never) {
+            Some(fee) => fee,
+            None => {
+                let mut paid: HashMap<usize, u64> = HashMap::new();
+                let worth: Vec<u64> = direct
+                    .iter()
+                    .map(|at| self.worth(*at, &skipped, &mut paid))
+                    .collect();
+                // From here on a rival is its position in `direct`.
+                let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
+                for (position, at) in direct.iter().enumerate() {
+                    for outpoint in self
+                        .rows
+                        .get(*at)
+                        .into_iter()
+                        .flat_map(|rival| &rival.inputs)
+                    {
+                        by_coin.entry(*outpoint).or_default().push(position);
+                    }
+                }
+                let all: Vec<usize> = (0..direct.len()).collect();
+                Self::most(&all, &worth, &by_coin)
             }
-        }
-        let all: Vec<usize> = (0..direct.len()).collect();
+        };
         Some(Floor {
-            fee: Self::most(&all, &worth, &by_coin),
+            fee,
             top_sat_per_kvb: top,
         })
+    }
+
+    /// The most the rivals `direct` and what spends from them pay together in any one
+    /// mempool, by trying every mempool. `None` with more stored transactions around
+    /// them than [`Self::MAX_EXACT`].
+    fn most_exactly(&self, direct: &[usize], never: &HashSet<usize>) -> Option<u64> {
+        // Everything a mempool with one of them can hold that matters: what spends from
+        // them, which goes with them, and what they spend from, which has to be there.
+        let mut found: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = direct.to_vec();
+        while let Some(at) = queue.pop() {
+            if never.contains(&at) || !found.insert(at) {
+                continue;
+            }
+            if found.len() > Self::MAX_EXACT {
+                return None;
+            }
+            let Some(rival) = self.rows.get(at) else {
+                continue;
+            };
+            queue.extend(
+                self.children
+                    .get(&rival.txid)
+                    .into_iter()
+                    .flatten()
+                    .copied(),
+            );
+            queue.extend(
+                rival
+                    .inputs
+                    .iter()
+                    .filter_map(|outpoint| self.at(&outpoint.txid)),
+            );
+        }
+        let mut members: Vec<usize> = found.into_iter().collect();
+        members.sort_unstable();
+        let place: HashMap<usize, usize> = members
+            .iter()
+            .enumerate()
+            .map(|(position, at)| (*at, position))
+            .collect();
+        let count = members.len();
+        let mut conflicts = vec![0u32; count];
+        let mut parents = vec![0u32; count];
+        let mut fees = vec![0u64; count];
+        // A parent that no node holds beside the new transaction: its child neither.
+        let mut orphan = 0u32;
+        let mut pushed_out = 0u32;
+        for (position, at) in members.iter().enumerate() {
+            let Some(rival) = self.rows.get(*at) else {
+                continue;
+            };
+            if let Some(fee) = fees.get_mut(position) {
+                *fee = rival.fee;
+            }
+            if direct.contains(at) {
+                pushed_out |= 1 << position;
+            }
+            for outpoint in &rival.inputs {
+                for other in self.by_coin.get(outpoint).into_iter().flatten() {
+                    if let Some(there) = place.get(other).filter(|_| other != at) {
+                        if let Some(mask) = conflicts.get_mut(position) {
+                            *mask |= 1 << there;
+                        }
+                    }
+                }
+                if let Some(parent) = self.at(&outpoint.txid) {
+                    match place.get(&parent) {
+                        Some(there) => {
+                            if let Some(mask) = parents.get_mut(position) {
+                                *mask |= 1 << there;
+                            }
+                        }
+                        None => orphan |= 1 << position,
+                    }
+                }
+            }
+        }
+        let bit = |mask: u32, position: usize| mask & (1 << position) != 0;
+        let mut most = 0u64;
+        'mempools: for mempool in 1u32..1 << count {
+            if mempool & pushed_out == 0 || mempool & orphan != 0 {
+                continue;
+            }
+            for position in 0..count {
+                if !bit(mempool, position) {
+                    continue;
+                }
+                let apart = conflicts
+                    .get(position)
+                    .is_some_and(|mask| mempool & mask == 0);
+                let whole = parents
+                    .get(position)
+                    .is_some_and(|mask| mempool & mask == *mask);
+                if !apart || !whole {
+                    continue 'mempools;
+                }
+            }
+            let mut out = mempool & pushed_out;
+            loop {
+                let mut more = out;
+                for position in 0..count {
+                    if bit(mempool, position)
+                        && parents.get(position).is_some_and(|mask| mask & out != 0)
+                    {
+                        more |= 1 << position;
+                    }
+                }
+                if more == out {
+                    break;
+                }
+                out = more;
+            }
+            let total = (0..count)
+                .filter(|position| bit(out, *position))
+                .filter_map(|position| fees.get(position))
+                .fold(0u64, |total, fee| total.saturating_add(*fee));
+            most = most.max(total);
+        }
+        Some(most)
     }
 
     /// The most a node gets back for pushing out the rival `at`: its fee, and the most
     /// the stored transactions that spend from it are worth in one mempool. Those that
     /// share a coin are never in one, so they count as rivals on one coin do. `paid`
     /// keeps what was worked out.
-    fn worth(&self, at: usize, is_direct: &HashSet<usize>, paid: &mut HashMap<usize, u64>) -> u64 {
+    fn worth(&self, at: usize, skipped: &HashSet<usize>, paid: &mut HashMap<usize, u64>) -> u64 {
         if let Some(known) = paid.get(&at) {
             return *known;
         }
         let Some(rival) = self.rows.get(at) else {
             return 0;
         };
-        // One that spends a coin of the new transaction itself is counted on its own.
         let children: Vec<usize> = self
             .children
             .get(&rival.txid)
             .into_iter()
             .flatten()
             .copied()
-            .filter(|child| !is_direct.contains(child))
+            .filter(|child| !skipped.contains(child))
             .collect();
         let fees: Vec<u64> = children
             .iter()
-            .map(|child| self.worth(*child, is_direct, paid))
+            .map(|child| self.worth(*child, skipped, paid))
             .collect();
         let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
         for (position, child) in children.iter().enumerate() {
@@ -433,11 +683,12 @@ impl Rivals {
     pub(super) fn short_of(
         &self,
         inputs: impl Iterator<Item = OutPoint>,
+        beside: &Beside,
         sat_per_kwu: u64,
         fee: u64,
         weight: u64,
     ) -> Option<u64> {
-        let floor = self.floor(inputs)?;
+        let floor = self.floor(inputs, beside)?;
         let vsize = vsize_of(weight);
         // The first fee whose rate, rounded down, is 1 sat/vB above the top one.
         let above = u128::from(floor.top_sat_per_kvb).saturating_add(1000) * u128::from(vsize);
@@ -490,7 +741,7 @@ mod tests {
 
     fn floor_fee(stored: &[(Transaction, u64)], inputs: &[OutPoint]) -> Option<u64> {
         Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)))
-            .floor(inputs.iter().copied())
+            .floor(inputs.iter().copied(), &Beside::default())
             .map(|floor| floor.fee)
     }
 
@@ -622,7 +873,9 @@ mod tests {
         let grandchild = tx(&[OutPoint::new(child.compute_txid(), 0)], 2);
         let stored = [(parent, 141), (child, 6_570), (grandchild, 30)];
         let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
-        let floor = rivals.floor([coin(0)].into_iter()).unwrap();
+        let floor = rivals
+            .floor([coin(0)].into_iter(), &Beside::default())
+            .unwrap();
         assert_eq!(floor.fee, 141 + 6_570 + 30);
         // The rate to beat is what the parent reaches with its child, which is below the
         // child's own: a node weighs the child together with the parent it needs.
@@ -640,7 +893,9 @@ mod tests {
         let child = tx(&[OutPoint::new(parent.compute_txid(), 0)], 1);
         let stored = [(parent, 9_000), (child, 150)];
         let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
-        let floor = rivals.floor([coin(0)].into_iter()).unwrap();
+        let floor = rivals
+            .floor([coin(0)].into_iter(), &Beside::default())
+            .unwrap();
         assert_eq!(floor.fee, 9_150);
         assert_eq!(
             floor.top_sat_per_kvb,
@@ -659,7 +914,9 @@ mod tests {
             stored.push((tx(&[output], version), 1_095 * version));
         }
         let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
-        let floor = rivals.floor([coin(0)].into_iter()).unwrap();
+        let floor = rivals
+            .floor([coin(0)].into_iter(), &Beside::default())
+            .unwrap();
         assert_eq!(floor.fee, 141 + 5_475);
         assert_eq!(floor.fee, exact(&stored, &[coin(0)]));
         // The rate is that of the parent with the best paid version, not with all five.
@@ -790,7 +1047,7 @@ mod tests {
             }
             let spent: Vec<OutPoint> = (0..4u32).filter(|_| dice.below(2) == 0).map(coin).collect();
             let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
-            let Some(floor) = rivals.floor(spent.iter().copied()) else {
+            let Some(floor) = rivals.floor(spent.iter().copied(), &Beside::default()) else {
                 continue;
             };
             let exact = exact_rate(&stored, &spent);
@@ -829,12 +1086,18 @@ mod tests {
             |rate: u64, weight: u64| (u128::from(rate) * u128::from(weight)).div_ceil(1000) as u64;
         // A transaction lighter than the rival: the fee decides.
         let min = rivals
-            .short_of([coin(0)].into_iter(), 1_000, 200, 200)
+            .short_of([coin(0)].into_iter(), &Beside::default(), 1_000, 200, 200)
             .unwrap();
         assert_eq!(fee_at(min, 200), 5_000 + 50);
         assert!(fee_at(min - 1, 200) < 5_000 + 50);
         assert_eq!(
-            rivals.short_of([coin(0)].into_iter(), min, fee_at(min, 200), 200),
+            rivals.short_of(
+                [coin(0)].into_iter(),
+                &Beside::default(),
+                min,
+                fee_at(min, 200),
+                200
+            ),
             None
         );
         // A heavy one pays the fee at a low rate, and still has to beat the rate, by
@@ -842,25 +1105,67 @@ mod tests {
         for weight in [100_000u64, 100_001, 100_002, 100_003] {
             let vsize = vsize_of(weight);
             let min = rivals
-                .short_of([coin(0)].into_iter(), 250, 500_000, weight)
+                .short_of(
+                    [coin(0)].into_iter(),
+                    &Beside::default(),
+                    250,
+                    500_000,
+                    weight,
+                )
                 .unwrap();
             let fee = fee_at(min, weight);
             assert!(node_rate(fee, vsize) >= top + 1_000, "{weight}");
             let below = fee_at(min - 1, weight);
             assert!(node_rate(below, vsize) < top + 1_000, "{weight}");
             assert_eq!(
-                rivals.short_of([coin(0)].into_iter(), min, fee, weight),
+                rivals.short_of([coin(0)].into_iter(), &Beside::default(), min, fee, weight),
                 None
             );
             assert_eq!(
-                rivals.short_of([coin(0)].into_iter(), min - 1, below, weight),
+                rivals.short_of(
+                    [coin(0)].into_iter(),
+                    &Beside::default(),
+                    min - 1,
+                    below,
+                    weight
+                ),
                 Some(min)
             );
         }
         assert_eq!(
-            rivals.short_of([coin(1)].into_iter(), 250, 1, 600),
+            rivals.short_of([coin(1)].into_iter(), &Beside::default(), 250, 1, 600),
             None,
             "no rival on the coin"
+        );
+    }
+
+    #[test]
+    fn coins_are_grouped_by_the_rivals_that_connect_them() {
+        // One rival on coins 0 and 1, another on 1 and 2: one group. A rival on coin 3
+        // with a child on coin 4: one group. Coin 5 has a rival of its own, 6 has none.
+        let parent = tx(&[coin(3)], 3);
+        let child = tx(&[OutPoint::new(parent.compute_txid(), 0), coin(4)], 4);
+        let stored = [
+            (tx(&[coin(0), coin(1)], 0), 100),
+            (tx(&[coin(1), coin(2)], 1), 100),
+            (parent, 100),
+            (child, 100),
+            (tx(&[coin(5)], 5), 100),
+        ];
+        let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+        let all = || (0..7u32).rev().map(coin);
+        assert_eq!(
+            rivals.groups(all()),
+            vec![
+                vec![coin(0), coin(1), coin(2)],
+                vec![coin(3), coin(4)],
+                vec![coin(5)]
+            ]
+        );
+        // Only the coins asked about.
+        assert_eq!(
+            rivals.groups([coin(2), coin(6), coin(4)].into_iter()),
+            vec![vec![coin(2)], vec![coin(4)]]
         );
     }
 
@@ -879,7 +1184,13 @@ mod tests {
         let over_weight = (u128::from(top / 4 + 251) * u128::from(weight)).div_ceil(1000) as u64;
         assert!(node_rate(over_weight, vsize_of(weight)) < top + 1_000);
         let min = rivals
-            .short_of([coin(0)].into_iter(), top / 4 + 251, over_weight, weight)
+            .short_of(
+                [coin(0)].into_iter(),
+                &Beside::default(),
+                top / 4 + 251,
+                over_weight,
+                weight,
+            )
             .unwrap();
         let fee = (u128::from(min) * u128::from(weight)).div_ceil(1000) as u64;
         assert!(node_rate(fee, vsize_of(weight)) >= top + 1_000);
