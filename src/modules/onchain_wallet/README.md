@@ -197,14 +197,19 @@ and takes the first that pays:
    to avoid one unconfirmed input.
 3. Unconfirmed coins of others too, where `include_untrusted_pending_in_spendable` allows
    them.
-4. Confirmed coins that a transaction this wallet handed out earlier also spends, when the
-   server lost that one (see "Replacing what a node may still hold"). The coins of steps 1
-   to 3 leave those out: a payment to someone else does not replace a dropped payment
-   when other coins can pay. A dismissed transaction's coins count as such too, because a
-   node may still hold it.
+4. Coins that a transaction this wallet handed out earlier also spends, when the server
+   lost that one (see "Replacing what a node may still hold"), with the confirmed coins
+   of step 1. The coins of steps 1 to 3 leave those out: a payment to someone else does
+   not replace a dropped payment when other coins can pay. A dismissed transaction's
+   coins count as such too, because a node may still hold it.
 
-A payment that could be paid only by an unconfirmed coin together with a coin of step 4
-fails with `InsufficientFunds`: nodes do not let a replacement add an unconfirmed coin.
+Nodes do not let a replacement add an unconfirmed coin, so step 4 takes none that no lost
+transaction spent, and a payment that could be paid only with one fails with
+`InsufficientFunds`. An unconfirmed coin a lost transaction spent, own change that a
+dropped payment was made from say, is none the replacement adds. It is taken while every
+lost transaction on the payment's coins spent from the same transaction: a node may hold
+any one of them without the others, and one that holds only a transaction that did not
+spend it would refuse the payment.
 
 Among the coins of one such step a payment is laid out twice and the cheaper layout is
 sent: the coins that bring most after their own input fee at the rate asked for, as few as
@@ -518,9 +523,10 @@ that is `Dropped`, one that a fee bump replaced. The rule:
 
 A send that the rule forces onto the coin of a dropped transaction is a replacement of it
 for a node that still holds that one, and pays as one (next section). It adds confirmed
-coins only: nodes do not let a replacement spend an unconfirmed coin the replaced
-transaction did not spend. A forced send of everything leaves the unconfirmed coins in the
-wallet and counts them in `left_out_inputs`.
+coins, and unconfirmed ones only as step 4 of a payment does: nodes do not let a
+replacement spend an unconfirmed coin the replaced transaction did not spend. A forced
+send of everything leaves the unconfirmed coins in the wallet and counts them in
+`left_out_inputs`.
 
 ### Replacing what a node may still hold
 
