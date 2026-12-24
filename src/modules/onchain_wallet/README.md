@@ -176,7 +176,9 @@ confirmed coins. Change is the usual case. Every other unconfirmed output is unt
 whichever address it pays to, a change address included, and counts only with
 `include_untrusted_pending_in_spendable`. The balance (`trusted_pending_sats`,
 `untrusted_pending_sats`, `spendable_sats`) and the sends read the same rule, so a send
-spends exactly what `spendable_sats` counts. `accelerate_by_cpfp` spends an incoming
+of everything spends what `spendable_sats` counts, less the coins that cost more than
+they hold. A payment can fail with `InsufficientFunds` below that: beside a coin that a
+lost transaction of this wallet spends it takes confirmed coins only (step 4 below). `accelerate_by_cpfp` spends an incoming
 unconfirmed output either way; the child's output is untrusted like its parent. There is no
 reserve.
 
@@ -261,6 +263,11 @@ transaction's fee and beat its rate over its whole size. When that costs more th
 coins bring, a send of everything leaves them out and counts them, and a payment does not
 reach for them. Coins that the same lost transactions connect are judged together. A send
 of everything that the address rule forces onto such a coin spends it whatever it costs.
+A send of everything that takes such a coin pays the lost transaction's rate over its whole
+size, every other coin included, and with a large coin under an expensive lost transaction
+that is a large fee. The quote and the prepared send show it before anything is sent. To
+avoid it, send the dropped payment again or bump it first, so its coin is no longer one a
+lost transaction spends, or name the outputs to send in `utxos_to_spend`.
 Outputs named in `utxos_to_spend` of a payment are spent as named. A send of everything that
 would be over 400,000 weight units fails with `TransactionTooLarge`: name a part of the
 outputs per send.
@@ -768,7 +775,7 @@ of one leaves the state before it.
 | `InvalidAddress`, `AddressNetworkMismatch` | the address does not parse, or is of another network | ask for another address |
 | `ZeroAmount`, `AmountBelowDust { min_sats }` | the amount is zero or below the address's dust limit | raise the amount |
 | `FeeRateTooLow { min_sat_per_kwu }`, `FeeRateTooHigh { max_sat_per_kwu }` | the fee rate is outside 250 to 1,250,000 sat/kwu | change the rate |
-| `InsufficientFunds` | the spendable or chosen outputs do not cover amount and fee | lower the amount or the rate |
+| `InsufficientFunds` | the spendable or chosen outputs do not cover amount and fee, or only unconfirmed coins would and the payment has to spend a coin of a lost transaction | lower the amount or the rate, or settle the dropped payment first |
 | `UneconomicalOutputs` | a send of everything or a child where no coin holds more than its fee, or what is left is below the dust limit; a CPFP target no child can pay | lower the rate |
 | `NoSpendableOutputs` | nothing to send, or the transaction has no output of the wallet to spend | nothing to do |
 | `UtxoNotSpendable` | a named output is unknown, spent, immature, untrusted or held by another send | list the spendable outputs again |
@@ -785,7 +792,7 @@ of one leaves the state before it.
 | `UnsettledBroadcastPaysAddress { txid }` | the send pays an address of a payment one of whose transactions has no outcome yet | `sync`, then send again |
 | `ParentTransactionDropped { parent_txid }` | a rebroadcast or fee bump of a dropped transaction whose parent is a dropped entry that can be sent again | `rebroadcast_transaction(parent_txid)` first |
 | `TransactionFeeUnknown` | the wallet does not know every input of the parent, so not its fee | pass a fee rate to `accelerate_by_cpfp` |
-| `ReplacementFeeTooLow { min_sat_per_kwu }` | from any call that builds or quotes a transaction: at the rate asked for it would not replace a transaction this wallet handed out earlier that spends one of the same coins. For a bump, also a rate that is not 1 sat/vB above the current one | ask again with `min_sat_per_kwu`; the wallet does not raise the rate itself |
+| `ReplacementFeeTooLow { min_sat_per_kwu }` | from any call that builds or quotes a transaction: at the rate asked for it would not replace a transaction this wallet handed out earlier that spends one of the same coins. A bump replaces its original, so it gets this at any rate that does not pay the original's fee plus its own relay at 1 sat/vB above the original's rate | ask again with `min_sat_per_kwu`; the wallet does not raise the rate itself |
 | `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output worth adding | use `accelerate_by_cpfp` |
 | `FeeEstimateUnavailable` | the server has no estimate for the target | pass a fee rate |
 | `InputsAlreadySpent` | an input of a prepared, stored or dropped transaction was spent meanwhile | for a prepared send: build it again. For a tracked or dropped payment: `sync`, then check `list_transactions` for the transaction that spent the coin. It may be a replacement that already paid the recipient (a fee bump from another device, for one), so do not send the payment again before that |
@@ -862,13 +869,15 @@ The regtest tests need bitcoind and electrs from bitkit-docker
 cargo test --lib modules::onchain_wallet::tests::regtest -- --ignored --test-threads=1
 ```
 
-One of them, `regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address`, restarts
-bitcoind itself and fails without its setup: a node started with `persistmempool=0`, so
-that a restart empties the mempool, and the restart command in
-`ONCHAIN_WALLET_RESTART_BITCOIND` (`docker restart bitcoin`). Skip it otherwise
-(`--skip node_restart`), and start the node with its usual arguments again afterwards.
+`ONCHAIN_WALLET_ELECTRUM` (default `tcp://127.0.0.1:60001`) and
+`ONCHAIN_WALLET_BITCOIND_RPC` (default `http://127.0.0.1:43782`) point them at another
+chain. Three of them, with `node_restart` in their names, restart bitcoind themselves and
+fail without their setup: a node started with `persistmempool=0`, so that a restart
+empties the mempool, and the command that restarts it in `ONCHAIN_WALLET_RESTART_BITCOIND`
+(`docker restart <the bitcoind container>`). Skip them otherwise (`--skip node_restart`),
+and start the node with its usual arguments again afterwards.
 
-The tests pay from the node's own wallet. They mine 101 blocks for it only on a chain of
-fewer than 1,000 blocks: regtest halves the block reward every 150 blocks, so on an older
+The tests pay from the node's own wallet. They mine 101 blocks for it only when it holds
+less than 1 BTC, on a chain of fewer than 1,000 blocks: regtest halves the block reward every 150 blocks, so on an older
 chain mining adds no coins, and a node wallet that ran dry (`Insufficient funds` from
 `sendtoaddress`) needs a new chain.

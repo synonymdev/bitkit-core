@@ -2,7 +2,8 @@ use thiserror::Error;
 
 /// Errors of [`OnchainWallet`](super::OnchainWallet).
 ///
-/// No variant carries a mnemonic, passphrase, seed, private key, address, txid or balance.
+/// No variant carries a mnemonic, passphrase, seed, private key, address or balance. Some
+/// carry the txid of a transaction of this wallet, which the app needs to act on them.
 /// `reason` texts are written here or come from the operating system and SQLite; a server's
 /// own message never goes into one.
 #[derive(uniffi::Error, Debug, Error, Clone, PartialEq, Eq)]
@@ -73,10 +74,14 @@ pub enum OnchainWalletError {
     AmountBelowDust { min_sats: u64 },
     #[error("The fee rate is below the minimum of {min_sat_per_kwu} sat/kwu")]
     FeeRateTooLow { min_sat_per_kwu: u64 },
-    /// A guard against a fee typed in the wrong unit.
+    /// A guard against a fee typed in the wrong unit. Also returned when the transactions
+    /// a new one would replace ask for a rate above the maximum.
     #[error("The fee rate is above the maximum of {max_sat_per_kwu} sat/kwu")]
     FeeRateTooHigh { max_sat_per_kwu: u64 },
-    /// The spendable coins do not cover the amount and its fee.
+    /// The spendable coins do not cover the amount and its fee. Also returned when only
+    /// unconfirmed coins would cover it and the payment has to spend a coin that a lost
+    /// transaction of this wallet spends: a node does not let a replacement add an
+    /// unconfirmed coin.
     #[error("Insufficient funds for the amount and its fee")]
     InsufficientFunds,
     /// A chosen output is unknown, spent, immature, unconfirmed and not trusted, or held by
@@ -138,9 +143,10 @@ pub enum OnchainWalletError {
     /// it pays. Give a fee rate for the child instead of asking for one.
     #[error("The transaction's fee is not known to this wallet")]
     TransactionFeeUnknown,
-    /// No coin of a send of everything holds more than its own fee at the rate asked for,
-    /// or what the ones that do would deliver is below the dust limit. A lower fee rate
-    /// may make the coins worth sending.
+    /// No coin of a send of everything or of a child holds more than its own fee at the
+    /// rate asked for, or what the ones that do would deliver is below the dust limit, or
+    /// no child can bring its parents to the rate asked for. A lower fee rate may make
+    /// the coins worth sending.
     #[error("The coins are worth less than the fee of sending them")]
     UneconomicalOutputs,
     /// The transaction would spend a coin that a transaction this wallet handed out
