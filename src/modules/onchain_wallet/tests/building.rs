@@ -1981,3 +1981,92 @@ async fn a_layout_of_one_address_type_that_cannot_pay_its_rival_is_not_taken() {
     assert_eq!(prepared.inputs().len(), 2);
     prepared.cancel().await.unwrap();
 }
+
+/// A payment to the address of a dropped payment has to spend a coin of it. When that
+/// coin is unconfirmed, a coin of another lost transaction that did not spend from the
+/// same parent is not added: a node that holds only that one would see the payment add
+/// an unconfirmed coin, and refuse it.
+#[tokio::test]
+async fn a_forced_unconfirmed_coin_keeps_out_the_coin_of_a_rival_that_did_not_spend_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 60_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let big = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+    let small = coins.iter().find(|coin| coin.value_sats == 60_000).unwrap();
+    // A first payment from the large coin: its change is the wallet's unconfirmed coin.
+    let first = accepted(
+        &wallet
+            .clone()
+            .send_to_address(address_of(0x51), 30_000, rate(2), Some(vec![outpoint(big)]))
+            .await
+            .unwrap(),
+    );
+    let change: Vec<OnchainWalletUtxo> = spendable(&wallet)
+        .await
+        .into_iter()
+        .filter(|coin| coin.txid == first.to_string())
+        .collect();
+    assert_eq!(change.len(), 1);
+    // A payment from that change, lost.
+    let to = address_of(0x52);
+    let from_change = accepted(
+        &wallet
+            .clone()
+            .send_to_address(
+                to.clone(),
+                20_000,
+                rate(2),
+                Some(vec![outpoint(&change[0])]),
+            )
+            .await
+            .unwrap(),
+    );
+    chain.drop_tx(from_change);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    // A payment from the small confirmed coin, lost too.
+    let other = accepted(
+        &wallet
+            .clone()
+            .send_to_address(
+                address_of(0x53),
+                20_000,
+                rate(2),
+                Some(vec![outpoint(small)]),
+            )
+            .await
+            .unwrap(),
+    );
+    chain.drop_tx(other);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(pending(&wallet).await.len(), 3);
+
+    // To the first address again, for more than the change holds: the small coin is
+    // the only other one, and it is under a transaction that did not spend the change.
+    assert_eq!(
+        at_the_rate_named(rate(2), |rate| {
+            wallet
+                .clone()
+                .prepare_send_to_address(to.clone(), 100_000, rate, None)
+        })
+        .await
+        .err(),
+        Some(OnchainWalletError::InsufficientFunds)
+    );
+    // What the change holds alone is paid from it.
+    let prepared = at_the_rate_named(rate(2), |rate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(to.clone(), 40_000, rate, None)
+    })
+    .await
+    .unwrap();
+    assert_eq!(prepared.inputs(), vec![outpoint(&change[0])]);
+    prepared.cancel().await.unwrap();
+}

@@ -2035,6 +2035,14 @@ impl OnchainWallet {
                     .map(|(account, output)| Self::coin(state, *account, output))
                     .collect();
                 Chain::new(&view).take_all(&forced)?;
+                // The transactions the unconfirmed ones of them came from.
+                let forced_parents: Vec<Txid> = classed
+                    .iter()
+                    .filter(|(_, output, class)| {
+                        must_spend.contains(&output.outpoint) && *class != CoinClass::Confirmed
+                    })
+                    .map(|(_, output, _)| output.outpoint.txid)
+                    .collect();
                 let mut behind: HashMap<Txid, Vec<Ancestor>> = HashMap::new();
                 let mut offers: Vec<Offer> = Vec::new();
                 for (account, output, class) in &classed {
@@ -2132,11 +2140,11 @@ impl OnchainWallet {
                         let mut inputs = forced.clone();
                         let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
                         let mut passed_over = 0u64;
-                        // The transactions whose unconfirmed outputs were taken from the pool,
-                        // kept when the set can have a rival on it.
+                        // The transactions whose unconfirmed outputs are in the set, kept
+                        // when the set can have a rival on it.
                         let replaces =
                             !forced.is_empty() || among.iter().any(|offer| offer.contested);
-                        let mut unconfirmed_parents: Vec<Txid> = Vec::new();
+                        let mut unconfirmed_parents = forced_parents.clone();
                         // The first set that pays the amount, kept in case no larger one
                         // pays what the rivals on its coins ask either.
                         let mut short_of_rivals: Option<(Vec<Coin>, Plan)> = None;
