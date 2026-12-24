@@ -2967,3 +2967,80 @@ async fn regtest_a_chain_of_twenty_five_is_taken_and_a_twenty_sixth_is_not_built
     assert_eq!(received_at(&recipient).await, 26 * 2_000);
     wallet.stop().await.unwrap();
 }
+
+/// L2 of review round 5. The change of a payment is the wallet's whole balance, and a
+/// second payment made from it is lost by the server while the node keeps it. A payment
+/// to someone else is made from that change, unconfirmed as it is: the node takes it as
+/// a replacement of the second, because the second spent from the same transaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_unconfirmed_change_a_dropped_payment_spent_pays_someone_else() {
+    let relay = start_relay().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        relay.url.clone(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 300_000)]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let first_to = node_address().await;
+    let first = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(first_to.clone(), 100_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let second_to = node_address().await;
+    let second = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(second_to.clone(), 50_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let change = inputs_of(&second).await;
+    assert!(change.iter().all(|(txid, _)| *txid == first), "{change:?}");
+
+    // The server stops listing the second payment. The node keeps it.
+    relay.hidden.lock().unwrap().push(second.clone());
+    sync_until_rows(&wallet, "the second payment to be dropped", |rows| {
+        rows.iter()
+            .any(|row| row.txid == second && row.state == OnchainBroadcastState::Dropped)
+    })
+    .await;
+    assert!(mempool_entry(&second).await.is_some());
+
+    // The balance is the unconfirmed change alone. A payment to someone else names the
+    // rate that replaces the second payment, and at that rate the node takes it.
+    let third_to = node_address().await;
+    let min = named_min(
+        wallet
+            .clone()
+            .calculate_total_fee(third_to.clone(), 30_000, rate(2), None)
+            .await
+            .unwrap_err(),
+    );
+    let third = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(third_to.clone(), 30_000, kwu(min), None)
+            .await
+            .unwrap(),
+    );
+    assert_eq!(inputs_of(&third).await, change);
+    assert!(mempool_entry(&third).await.is_some());
+    assert!(mempool_entry(&second).await.is_none());
+    assert!(mempool_entry(&first).await.is_some());
+
+    relay.hidden.lock().unwrap().clear();
+    mine(1).await;
+    sync_until_rows(&wallet, "the payments to confirm", |rows| rows.is_empty()).await;
+    assert_eq!(received_at(&first_to).await, 100_000);
+    assert_eq!(received_at(&second_to).await, 0);
+    assert_eq!(received_at(&third_to).await, 30_000);
+    wallet.stop().await.unwrap();
+}
