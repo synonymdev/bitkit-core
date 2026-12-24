@@ -1535,3 +1535,50 @@ async fn unconfirmed_change_is_added_when_every_rival_on_the_coins_spent_it() {
         Some(OnchainWalletError::InsufficientFunds)
     );
 }
+
+/// A fee bump of a transaction the store has no row of, one another install of the
+/// wallet sent, still replaces it: it pays that transaction's fee and its own relay.
+#[tokio::test]
+async fn a_fee_bump_of_a_transaction_without_a_row_pays_what_a_node_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[200_000]).await;
+    let sent = wallet
+        .clone()
+        .send_to_address(recipient(), 50_000, rate(10), None)
+        .await
+        .unwrap();
+    let OnchainSendResult::Accepted {
+        fee_sats: original_fee,
+        ..
+    } = sent
+    else {
+        panic!("{sent:?}");
+    };
+    let original = txid(&sent);
+    // The same wallet on another phone, from the seed.
+    let other_dir = tempfile::tempdir().unwrap();
+    let other = open(other_dir.path(), &chain);
+    other.clone().full_scan(None).await.unwrap();
+    assert!(pending(&other).await.is_empty());
+    // A hair above the original's rate pays less than its fee and the relay of the new
+    // one: the wallet names the rate that does.
+    let asked = OnchainFeeRate {
+        sat_per_kwu: rate(10).sat_per_kwu + 1,
+    };
+    let named = named_rate(
+        other
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), asked)
+            .await,
+    );
+    assert!(named > asked.sat_per_kwu);
+    let bumped = other
+        .clone()
+        .bump_fee_by_rbf(original.to_string(), OnchainFeeRate { sat_per_kwu: named })
+        .await
+        .unwrap();
+    let bump = chain.last_broadcast();
+    assert_eq!(bump.compute_txid(), accepted(&bumped));
+    assert!(fee_of(&chain, &bump) >= original_fee + bump.vsize() as u64);
+}
