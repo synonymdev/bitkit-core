@@ -536,10 +536,11 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   it: none of them can be sent again or bumped over the listed one. That holds for a
   lost fee bump of the listed transaction too: it still counts for the rule and for the
   fee of the next bump, and is listed again when a server lists it.
-- `dismiss_dropped_broadcast` takes a transaction out of the rule, with the earlier ones
-  of its payment that it took the place of and that the app does not list: the ones it
-  replaced, and one that lost to a transaction in a block and waits for that block to be
-  six deep. One that is in a block itself stays: it is the payment. The call also accepts
+- `dismiss_dropped_broadcast` takes a transaction out of the rule, with the others of its
+  payment on its coins that the app does not list, made before it or after it: the ones
+  it replaced, a lost fee bump of it that left the list, and one that lost to a
+  transaction in a block and waits for that block to be six deep. One that is in a block
+  itself stays: it is the payment. The call also accepts
   the txid of an unlisted one.
 - A dropped transaction whose coin a payment to someone else took cannot confirm while
   that payment stands, and leaves the list when that payment confirms. A reorg could
@@ -672,9 +673,9 @@ it is. A send of this wallet to such an address has a row and can be bumped. A t
 channel is not covered: its funding output looks like any taproot payment, so refusing it
 would refuse every bump of a taproot payment made on another device.
 
-`rebroadcast_transaction` of a dropped fee bump whose original is in front again replaces
-that original. When a pending transaction of the wallet spends an output of the original,
-it fails with `TransactionHasDescendant` like a bump of the original would.
+A lost fee bump whose original a server lists has no entry: `rebroadcast_transaction` of
+it fails with `TransactionNotFound`, and the app bumps the original again. A dropped fee
+bump whose original is dropped too is sent again like any dropped transaction.
 
 When a pending transaction of the wallet spends an output of the one to bump, replacing it
 would cancel that transaction too. The call fails with
@@ -834,7 +835,7 @@ its payment out. A failure prints its seed, its history, the stored rows and the
 A seed repeats its history, txids included: the tests fix where change goes, which is
 random otherwise, and pick from lists in an order that does not depend on the clock.
 `PAYMENTS_TRACE=1` prints a history that held. The model goes by what the wallet could
-know: a dismissal takes the earlier versions the wallet's rows did not have in a block,
+know: a dismissal takes the unlisted versions the wallet's rows did not have in a block,
 and a transaction made while the app had dismissed another of its payment does not have
 to share a coin with that one when a server lists it again. The seeds that found
 something are kept in `the_histories_that_found_something_hold`. More histories:

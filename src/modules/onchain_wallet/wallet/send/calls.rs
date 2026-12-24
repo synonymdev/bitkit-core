@@ -809,8 +809,8 @@ impl OnchainWallet {
     /// dismissed too. The wallet stops counting the transaction and its coins are free
     /// again, with the same risk. Any other broadcast is refused.
     ///
-    /// The earlier transactions of the same payment that this one took the place of are
-    /// dismissed with it. The txid of a transaction that is no longer listed but still
+    /// The other transactions of the same payment on its coins that the app does not
+    /// list are dismissed with it, a lost fee bump of it too. One in a block stays. The txid of a transaction that is no longer listed but still
     /// counts for its payment, as `DroppedBroadcastPaysAddress` can name one, is accepted.
     pub async fn dismiss_dropped_broadcast(
         self: Arc<Self>,
