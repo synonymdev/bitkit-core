@@ -54,8 +54,9 @@ pub use crate::modules::pubky::{
 };
 use crate::modules::pubky_swaps::{
     self as pubky_swaps, PubkySwapClaimFacts, PubkySwapDispatchContract, PubkySwapDispatchCost,
-    PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapError, PubkySwapPayTo, PubkySwapRestoreReport, PubkySwapRoutePayment,
-    PubkySwapRouteStatus, PubkySwapSentPayment, SwapRouteEdge,
+    PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapError, PubkySwapPayTo,
+    PubkySwapRestoreReport, PubkySwapRoutePayment, PubkySwapRouteStatus, PubkySwapSentPayment,
+    SwapRouteEdge,
 };
 use crate::modules::trezor::account_type_to_script_type;
 pub use crate::modules::trezor::{
