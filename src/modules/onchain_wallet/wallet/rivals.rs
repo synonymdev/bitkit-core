@@ -106,16 +106,6 @@ impl Rivals {
         found
     }
 
-    /// Every coin the rivals on `inputs` spend. A replacement may spend unconfirmed coins
-    /// only when what it replaces spends them too (BIP 125 rule 2).
-    pub(super) fn coins_of(&self, inputs: impl Iterator<Item = OutPoint>) -> HashSet<OutPoint> {
-        self.direct(inputs)
-            .into_iter()
-            .filter_map(|at| self.rows.get(at))
-            .flat_map(|rival| rival.inputs.iter().copied())
-            .collect()
-    }
-
     /// What a transaction spending `inputs` has to beat, or `None` without a rival there.
     ///
     /// Two rivals that share a coin are never in one mempool, so the fee is not the sum
