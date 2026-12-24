@@ -451,9 +451,22 @@ while it is pending, it counts for its payment, and it can be bumped. A dismissa
 write to the store failed did not happen: the call returns the error and the entry is
 still listed.
 
-When a wallet opens it takes no transaction out of its accounts.
-Only a sync does, and only one the wallets came to count again in that same sync because
-its replacement was dropped.
+When a wallet opens it takes no transaction out of its accounts. Only a sync does, and
+only one the wallets came to count again in that same sync because its replacement was
+dropped. It goes out of every account, also one that counts it only once the replacement
+is out of that account too.
+
+A transaction that is dropped, dismissed or refused goes out of every loaded account. An
+account can hold a transaction that its own syncs never ask about: one that spends an
+output of a transaction of its own, or one that stands behind another transaction, pending
+or in a block. Such a transaction is taken out with the others, also when the account was
+not loaded at the time: every sync takes out of each account what another account has
+dropped. Left in, it would count again once the transaction in front of it is dropped or
+its block is reorganised away, with no server having it. With a transaction go the ones
+that spend from it and that the wallet as a whole does not count, like one that lost to a
+block which only another account knows of: an account counts a transaction for as long as
+it counts one that spends from it. A child the wallet does count stays and keeps its
+parent, as while its broadcast is on its way.
 
 **Transactions of an account that is not loaded.** Taking an address type off the
 monitored ones, removing an account, or opening the wallet without it leaves the entries
@@ -478,9 +491,9 @@ When the account is loaded again, its stored data is from the time it was unload
 nothing is taken out of it before a sync. A transaction whose entry was dropped since
 is pending in it again and its entry is `Unknown`; the next sync that misses it drops it,
 without waiting for a second one, and its coins are the wallet's again. One that
-confirmed is found in its block by the next sync. One case is not put right until that sync: a refusal that arrives after the account
-was unloaded deletes the entry, and the account still shows the refused transaction when
-it is loaded again.
+confirmed is found in its block by the next sync. One case is not put right until that
+sync: a refusal that arrives after the account was unloaded deletes the entry, and the
+account still shows the refused transaction when it is loaded again.
 
 ### One payment, paid once
 
@@ -531,7 +544,10 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   it: none of them can be sent again or bumped over the listed one. A lost fee bump of
   the listed transaction is the exception and stays listed.
 - `dismiss_dropped_broadcast` takes a transaction out of the rule, with the earlier ones
-  of its payment that it took the place of. It also accepts the txid of an unlisted one.
+  of its payment that it took the place of and that the app does not list: the ones it
+  replaced, and one that lost to a transaction in a block and waits for that block to be
+  six deep. One that is in a block itself stays: it is the payment. The call also accepts
+  the txid of an unlisted one.
 - A dropped transaction whose coin a payment to someone else took cannot confirm while
   that payment stands, and leaves the list when that payment confirms. A reorg could
   still bring it back, so it counts for the rule until that block is six deep: a send to
@@ -806,18 +822,25 @@ cargo test --lib modules::onchain_wallet
 
 `tests/payments.rs` checks the rule of "One payment, paid once" on random histories: sends,
 named coins, sends of everything, children, prepared sends and fee bumps, sends whose
-answer is awaited, writes that fail, a stop during a broadcast, fee bumps, rebroadcasts,
-dismissals, syncs, restarts and reorgs, against a server that forgets transactions and
-gets them back and a miner that confirms anything ever handed over, up to six blocks
-deep. Two oracles judge every new transaction. One takes a payment as settled from the
+answer is awaited (and sent again meanwhile), writes that fail, a stop during a broadcast,
+fee bumps, rebroadcasts, dismissals, syncs, restarts and reorgs, an address type that is
+removed and added again or missing after a restart, and a change of server, against a
+server that forgets transactions and gets them back and a miner that confirms anything
+ever handed over, up to six blocks deep. Two oracles judge every new transaction. One takes a payment as settled from the
 wallet's list, as an app does. The other reads the fake server and chain alone: a payment
 no server listed for as many syncs as the wallet needs to drop a transaction, each a
 minute after the one before, is not settled whatever the wallet lists, with no margin on
-that number. After quiet syncs the list must say what the server has and a settled
+that number. No sync may bring a transaction into the wallet that the server does not
+have. After quiet syncs the list must say what the server has and a settled
 payment must leave a new send alone, and an app that does what each error says must get
 its payment out. A failure prints its seed, its history, the stored rows and the model.
-Transactions are not built the same way twice, so a seed repeats the calls, not the
-txids. More histories:
+A seed repeats its history, txids included: the tests fix where change goes, which is
+random otherwise, and pick from lists in an order that does not depend on the clock.
+`PAYMENTS_TRACE=1` prints a history that held. The model goes by what the wallet could
+know: a dismissal takes the earlier versions the wallet's rows did not have in a block,
+and a transaction made while the app had dismissed another of its payment does not have
+to share a coin with that one when a server lists it again. The seeds that found
+something are kept in `the_histories_that_found_something_hold`. More histories:
 
 ```bash
 PAYMENTS_SEEDS=100000..100200 cargo test --lib no_history_pays_a_payment_twice_long -- --ignored
@@ -834,8 +857,11 @@ STRESS_ROUNDS=12 cargo test --lib random_calls_from_several_tasks_keep_the_walle
 `tests/fee_rule.rs` checks the fee rule of "Replacing what a node may still hold" the same
 way, on wallets of one and of four address types: no transaction pays more than its rate
 (plus change too small to make), and each pays what a node could ask of it, found by trying
-every mempool a node can have, with none of the code that builds a transaction. More
-histories:
+every mempool a node can have, with none of the code that builds a transaction. A rate
+the wallet names must be the lowest: at it the fee is what that node asks and no more,
+where the wallet works the fee out exactly (up to 12 stored transactions around the new
+one), and the same rate is named from every rate below it. Histories have small coins
+and named coins. More histories:
 
 ```bash
 FEE_RULE_SEEDS=1000..1400 cargo test --lib no_call_pays_more_than_its_rate_or_less_than_a_node_asks_long -- --ignored
