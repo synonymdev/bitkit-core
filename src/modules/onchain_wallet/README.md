@@ -282,7 +282,7 @@ the layout it was signed from (exactly the planned inputs, owned and signed; eac
 output and its amount; at most one other output, to the planned change address or
 destination; a fee of at least the whole rate asked for and at most that plus signature
 rounding and change too small to make, worked out from the signed transaction with none of
-the code that laid it out; for a replacement also the replaced fee plus 1 sat/vB; the weight) and is not broadcast when it differs: `TransactionVerificationFailed`.
+the code that laid it out; the weight) and is not broadcast when it differs: `TransactionVerificationFailed`.
 
 **Held coins.** A built transaction holds its inputs until it is broadcast, cancelled or, for
 a prepared send, 10 minutes old. No other send, selection or fee bump is given a held coin, so
