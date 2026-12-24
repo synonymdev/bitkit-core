@@ -1422,3 +1422,65 @@ async fn an_original_behind_two_lost_bumps_is_dropped_by_a_sync_that_asks_about_
     }
     panic!("no amount gave the order");
 }
+
+#[tokio::test]
+async fn dismissing_a_dropped_original_dismisses_its_lost_fee_bump_that_left_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let original = accepted(&pay(&wallet, 40_000).await.unwrap());
+    let original_tx = chain.last_broadcast();
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(10))
+            .await
+            .unwrap(),
+    );
+    // The server lists the original: the lost bump leaves the list.
+    spaced_syncs(&wallet, 2).await;
+    assert_eq!(state_of(&pending(&wallet).await, bump), None);
+    // Then the server loses the original too, and the app gives the payment up.
+    chain.drop_tx(original);
+    spaced_syncs(&wallet, 2).await;
+    assert_eq!(
+        state_of(&pending(&wallet).await, original),
+        Some(OnchainBroadcastState::Dropped)
+    );
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(original.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet.store_for_test().query_for_test(
+            "SELECT group_concat(state || ':' || kind) FROM (SELECT * FROM broadcasts ORDER BY kind)"
+        ),
+        "dismissed:rbf,dismissed:send"
+    );
+
+    // The address is free: a payment to it from the other coin is not refused for the
+    // bump, which the app has no entry to dismiss.
+    let spare: Vec<OnchainOutPoint> = spendable(&wallet)
+        .await
+        .iter()
+        .map(outpoint)
+        .filter(|coin| {
+            !inputs(&original_tx)
+                .iter()
+                .any(|spent| spent.txid.to_string() == coin.txid && spent.vout == coin.vout)
+        })
+        .collect();
+    assert_eq!(spare.len(), 1);
+    let second = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 20_000, rate(1), Some(spare))
+            .await
+            .unwrap(),
+    );
+    assert!(chain.has_tx(second));
+}

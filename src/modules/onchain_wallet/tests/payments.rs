@@ -380,8 +380,8 @@ impl Model {
         }
     }
 
-    /// The app dismissed `txid`. The earlier transactions of its payment on its coins
-    /// that the app does not list go with it, except one the wallet knew to be in a
+    /// The app dismissed `txid`. The other transactions of its payment on its coins
+    /// that the app does not list go with it, later ones too, except one the wallet knew to be in a
     /// block (`confirmed`): that one is the payment, whatever the app gave up. One a
     /// block confirmed since the wallet's last sync goes too: the wallet cannot know.
     fn dismiss(&mut self, txid: Txid, listed: &HashSet<String>, confirmed: &HashSet<String>) {
@@ -391,7 +391,7 @@ impl Model {
         let payments = self.handed[at].payments.clone();
         let dismissed = self.handed[at].tx.clone();
         for (other_at, other) in self.handed.iter_mut().enumerate() {
-            let earlier = other_at < at
+            let beside = other_at != at
                 && other
                     .payments
                     .iter()
@@ -399,7 +399,7 @@ impl Model {
                 && shares_input(&other.tx, &dismissed)
                 && !listed.contains(&other.tx.compute_txid().to_string())
                 && !confirmed.contains(&other.tx.compute_txid().to_string());
-            if other_at == at || earlier {
+            if other_at == at || beside {
                 other.dismissed = true;
             }
         }
