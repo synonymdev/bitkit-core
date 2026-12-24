@@ -77,9 +77,8 @@ impl Rivals {
     /// all the others. The answer is then higher than needed, never lower.
     const MAX_PEELED: usize = 64;
 
-    /// With more transactions than this spending from a rival, the rate they reach
-    /// together is not searched. The answer is then higher than needed, never lower.
-    const MAX_SEARCHED: usize = 10;
+    /// How often [`Self::top_rate`] raises the rate before it settles for a bound.
+    const MAX_RATE_ROUNDS: usize = 64;
 
     /// From each transaction and its fee. One given twice counts once.
     pub(super) fn new<'a>(transactions: impl Iterator<Item = (&'a Transaction, u64)>) -> Self {
@@ -268,13 +267,12 @@ impl Rivals {
     /// those out with it, and asks for their fees too. Of those that share a coin, a
     /// second version of a child say, a node holds one, and the best paid counts.
     ///
-    /// The rate to beat is the highest a rival reaches together with any set of those
-    /// transactions a mempool can hold with it: no two of the set share a coin, and each
-    /// has its parents in it. A node before cluster mempool asks for more than the rate
-    /// of each transaction that shares a coin with the new one, a node with it for more
-    /// than the rate of the chunk each of them is mined in, and neither is above this.
-    /// A child alone is no such set: its rate is its parent's concern only together with
-    /// the parent.
+    /// The rate to beat is the highest a rival reaches together with any set of the
+    /// transactions that spend from it ([`Self::top_rate`]). A node before cluster mempool
+    /// asks for more than the rate of each transaction that shares a coin with the new
+    /// one, a node with it for more than the rate of the chunk each of them is mined in,
+    /// and neither is above this. A child alone is no such set: its rate is its
+    /// parent's concern only together with the parent.
     pub(super) fn floor(
         &self,
         inputs: impl Iterator<Item = OutPoint>,
@@ -310,15 +308,7 @@ impl Rivals {
                     }
                 }
             }
-            // In one order, whatever order they were found in.
-            descendants.sort_by_key(|descendant| descendant.txid);
-            let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
-            for (position, descendant) in descendants.iter().enumerate() {
-                for outpoint in &descendant.inputs {
-                    by_coin.entry(*outpoint).or_default().push(position);
-                }
-            }
-            top = top.max(Self::top_rate(rival, &descendants, &by_coin));
+            top = top.max(Self::top_rate(rival, &descendants));
         }
         let under = self.counted_under(&direct, &skipped);
         let mut paid: HashMap<usize, u64> = HashMap::new();
@@ -426,71 +416,65 @@ impl Rivals {
         total
     }
 
-    /// The highest rate `rival` reaches together with a set of `descendants` that a
-    /// mempool can hold with it, the empty set included. `by_coin` has the positions of
-    /// the descendants that spend each coin.
-    fn top_rate(
-        rival: &Rival,
-        descendants: &[&Rival],
-        by_coin: &BTreeMap<OutPoint, Vec<usize>>,
-    ) -> u64 {
-        let alone = node_rate(rival.fee, rival.vsize);
-        if descendants.len() > Self::MAX_SEARCHED {
-            // No set reaches more than the best of its members.
-            return descendants
+    /// The highest rate `rival` reaches together with a set of `descendants`, the empty
+    /// set included, or more.
+    ///
+    /// Transactions that spend the same coin are never in one mempool, so each is put
+    /// with the others on one of its coins, an output of the rival where it spends one,
+    /// and a set takes one of each such group at most. The best set is found by raising
+    /// the rate: at a rate, each group gives its member that adds most above that rate,
+    /// if one does, and the rate of the rival with those is the next rate to try, until
+    /// it stops rising. That is exact for a rival whose children spend its outputs and
+    /// nothing else of each other's. A set a mempool cannot hold otherwise, a grandchild
+    /// without its parent say, is counted too: the answer is then above what a node
+    /// asks, never below.
+    fn top_rate(rival: &Rival, descendants: &[&Rival]) -> u64 {
+        let mut groups: BTreeMap<OutPoint, Vec<&Rival>> = BTreeMap::new();
+        for descendant in descendants {
+            let coin = descendant
+                .inputs
                 .iter()
-                .map(|descendant| node_rate(descendant.fee, descendant.vsize))
-                .fold(alone, u64::max);
-        }
-        let place: HashMap<Txid, usize> = descendants
-            .iter()
-            .enumerate()
-            .map(|(position, descendant)| (descendant.txid, position))
-            .collect();
-        // Per descendant, those it shares a coin with and those it spends from.
-        let mut conflicts = vec![0u32; descendants.len()];
-        for spenders in by_coin.values() {
-            for a in spenders {
-                for b in spenders {
-                    if a != b {
-                        if let Some(mask) = conflicts.get_mut(*a) {
-                            *mask |= 1 << b;
-                        }
-                    }
-                }
+                .find(|outpoint| outpoint.txid == rival.txid)
+                .or(descendant.inputs.first());
+            if let Some(coin) = coin {
+                groups.entry(*coin).or_default().push(descendant);
             }
         }
-        let parents: Vec<u32> = descendants
-            .iter()
-            .map(|descendant| {
-                descendant
-                    .inputs
+        // What `member` adds above the rate of `total`, as fee times size.
+        let gain = |member: &Rival, total: (u64, u64)| {
+            i128::from(member.fee) * i128::from(total.1)
+                - i128::from(total.0) * i128::from(member.vsize)
+        };
+        let higher = |a: (u64, u64), b: (u64, u64)| {
+            u128::from(a.0) * u128::from(b.1) > u128::from(b.0) * u128::from(a.1)
+        };
+        let mut total = (rival.fee, rival.vsize);
+        // Each round raises the rate, so the rounds end. Cut short, the answer is the
+        // best rate of one of them, which no set is above.
+        for _ in 0..Self::MAX_RATE_ROUNDS {
+            let mut next = (rival.fee, rival.vsize);
+            for members in groups.values() {
+                let best = members
                     .iter()
-                    .filter_map(|outpoint| place.get(&outpoint.txid))
-                    .fold(0u32, |mask, parent| mask | 1 << parent)
-            })
-            .collect();
-        let mut best = alone;
-        'sets: for set in 1u32..1 << descendants.len() {
-            let mut fee = rival.fee;
-            let mut vsize = rival.vsize;
-            for (position, descendant) in descendants.iter().enumerate() {
-                if set & 1 << position == 0 {
-                    continue;
+                    .map(|member| (gain(member, total), *member))
+                    .filter(|(gain, _)| *gain > 0)
+                    .max_by_key(|(gain, member)| (*gain, member.txid));
+                if let Some((_, member)) = best {
+                    next = (
+                        next.0.saturating_add(member.fee),
+                        next.1.saturating_add(member.vsize),
+                    );
                 }
-                let apart = conflicts.get(position).is_some_and(|mask| set & mask == 0);
-                let whole = parents
-                    .get(position)
-                    .is_some_and(|mask| set & mask == *mask);
-                if !apart || !whole {
-                    continue 'sets;
-                }
-                fee = fee.saturating_add(descendant.fee);
-                vsize = vsize.saturating_add(descendant.vsize);
             }
-            best = best.max(node_rate(fee, vsize));
+            if !higher(next, total) {
+                return node_rate(total.0, total.1);
+            }
+            total = next;
         }
-        best
+        descendants
+            .iter()
+            .map(|descendant| node_rate(descendant.fee, descendant.vsize))
+            .fold(node_rate(rival.fee, rival.vsize), u64::max)
     }
 
     /// The most the rivals `members` can pay together in one mempool, or more.
@@ -857,6 +841,29 @@ mod tests {
         assert!(with_child < node_rate(6_570, vsize(1)));
         // The grandchild pays less than that and would lower it.
         assert!(with_child > node_rate(141 + 6_570 + 30, vsize(0) + vsize(1) + vsize(2)));
+    }
+
+    #[test]
+    fn many_children_lift_a_rival_together() {
+        // A send with twelve outputs, each spent by a child that pays ten times its rate.
+        let parent = tx(&[coin(0)], 1);
+        let mut stored = vec![(parent.clone(), 100)];
+        let mut fee = 100u64;
+        let mut vsize = vsize_of(parent.weight().to_wu());
+        for output in 0..12u32 {
+            let child = tx(
+                &[OutPoint::new(parent.compute_txid(), output)],
+                10 + u64::from(output),
+            );
+            fee += 1_000;
+            vsize += vsize_of(child.weight().to_wu());
+            stored.push((child, 1_000));
+        }
+        let floor = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)))
+            .floor([coin(0)].into_iter(), &Beside::default())
+            .unwrap();
+        assert_eq!(floor.fee, fee);
+        assert_eq!(floor.top_sat_per_kvb, node_rate(fee, vsize));
     }
 
     #[test]
