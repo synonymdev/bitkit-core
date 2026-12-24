@@ -5001,3 +5001,100 @@ async fn a_refusal_of_a_transaction_the_server_lists_frees_nothing() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_payment_from_several_address_types_takes_the_cheapest_coins_not_the_largest() {
+    use OnchainAddressType::{Legacy, NativeSegwit, Taproot};
+    let kinds = |coins: &[OnchainWalletUtxo], taken: Vec<OnchainOutPoint>| {
+        taken
+            .iter()
+            .map(|input| {
+                coins
+                    .iter()
+                    .find(|coin| outpoint(coin) == *input)
+                    .map(|coin| coin.account.address_type)
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    for sat_per_vbyte in [1, 10, 50, 200] {
+        // The largest coin is the dearest to spend.
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = open_mixed(dir.path(), &chain);
+        fund_type(&wallet, &chain, Legacy, 1_000_000).await;
+        fund_type(&wallet, &chain, NativeSegwit, 500_000).await;
+        fund_type(&wallet, &chain, Taproot, 400_000).await;
+        wallet.clone().sync().await.unwrap();
+        let coins = spendable(&wallet).await;
+        let mut alone = Vec::new();
+        for coin in &coins {
+            let fee = wallet
+                .clone()
+                .calculate_total_fee(
+                    recipient(),
+                    20_000,
+                    rate(sat_per_vbyte),
+                    Some(vec![outpoint(coin)]),
+                )
+                .await
+                .unwrap();
+            alone.push(fee);
+        }
+        let prepared = wallet
+            .clone()
+            .prepare_send_to_address(recipient(), 20_000, rate(sat_per_vbyte), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            kinds(&coins, prepared.inputs()),
+            vec![Taproot],
+            "at {sat_per_vbyte} sat/vB"
+        );
+        assert_eq!(
+            Some(prepared.mining_fee_sats()),
+            alone.iter().min().copied()
+        );
+        assert!(alone.iter().max().copied().unwrap() > prepared.mining_fee_sats() * 3 / 2);
+        prepared.cancel().await.unwrap();
+    }
+
+    // Three taproot coins cost less than the two legacy coins that hold more each.
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open_mixed(dir.path(), &chain);
+    for sats in [60_000, 50_000] {
+        fund_type(&wallet, &chain, Legacy, sats).await;
+    }
+    for _ in 0..3 {
+        fund_type(&wallet, &chain, Taproot, 30_000).await;
+    }
+    wallet.clone().sync().await.unwrap();
+    let coins = spendable(&wallet).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 70_000, rate(10), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        kinds(&coins, prepared.inputs()),
+        vec![Taproot, Taproot, Taproot]
+    );
+    let fee = prepared.mining_fee_sats();
+    prepared.cancel().await.unwrap();
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 70_000, rate(10), None)
+            .await,
+        Ok(fee)
+    );
+    // An amount one type cannot pay alone is paid from the coins that bring most.
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 150_000, rate(10), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs().len(), 4);
+    prepared.cancel().await.unwrap();
+}

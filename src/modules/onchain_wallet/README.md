@@ -157,7 +157,7 @@ All amounts are satoshis. A fee rate is `OnchainFeeRate(sat_per_kwu)`: 250 is 1 
 | Call | Does |
 |---|---|
 | `send_to_address(address, amount_sats, fee_rate, utxos_to_spend)` | pays one address, from the named outputs exactly when given |
-| `send_all_to_address(address, fee_rate, utxos_to_spend)` | spends every spendable output, or every named one, into one output, fee taken from it |
+| `send_all_to_address(address, fee_rate, utxos_to_spend)` | spends the spendable outputs, or the named ones, into one output, fee taken from it. Outputs that cost more to spend than they bring at the rate stay in the wallet and are counted in `left_out_inputs` (see "Coins not worth their fee") |
 | `prepare_send_to_address`, `prepare_send_all_to_address` | the same, signed and not sent: a `PreparedOnchainSend` with `txid`, `inputs`, `recipient_amount_sats`, `mining_fee_sats`, `fee_rate`, `weight_units`, `left_out_inputs`, `left_out_sats`, `broadcast` and `cancel` |
 | `calculate_total_fee`, `calculate_send_all_fee` | the fee such a send would pay now |
 | `quote_send_all(address, fee_rate, utxos_to_spend)` | the fee of a send of everything, what arrives, and how many coins and satoshis it leaves in the wallet |
@@ -211,11 +211,14 @@ lost transaction on the payment's coins spent from the same transaction: a node 
 any one of them without the others, and one that holds only a transaction that did not
 spend it would refuse the payment.
 
-Among the coins of one such step a payment is laid out twice and the cheaper layout is
-sent: the coins that bring most after their own input fee at the rate asked for, as few as
-pay the amount, or the coins that pay the amount with nothing left for change, when Branch
-and Bound finds such a set. A legacy coin costs more than twice as much to spend as a
-taproot one, so in a wallet of several address types the larger coin is not always taken.
+Among the coins of one such step a payment is laid out several ways and the cheapest
+layout is sent: the coins that bring most after their own input fee at the rate asked for,
+as few as pay the amount; the same from the coins of each address type alone, when the step
+has coins of several types; and the coins that pay the amount with nothing left for change,
+when Branch and Bound finds such a set. A legacy coin costs more than twice as much to
+spend as a taproot one, so in a wallet of several address types the larger coin is not
+always taken. These are the layouts tried, not every set of coins: a mix of types that no
+layout above finds can be cheaper still.
 Nothing is drawn at random, so the same wallet and request give the same coins and the same
 fee, and `calculate_total_fee`, a prepared send and a send agree. A payment of the most the
 coins can pay, which `quote_send_all` gives, is built too.
@@ -552,6 +555,10 @@ rate the call does not fail for its fee again. When the transaction cannot be ma
 the rate it would need, for its funds say, the call fails with that reason and names no
 rate. A minimum above 1,250,000 sat/kwu is
 `FeeRateTooHigh`.
+
+A node also refuses a replacement that pushes more than 100 transactions out of its
+mempool. The wallet does not count them: a wallet with that many lost transactions on one
+set of coins gets the refusal from the server.
 
 What a node can ask is worked out from the stored transactions, as the most any mempool
 could hold of them:
