@@ -543,12 +543,23 @@ could hold of them:
   one of them: the best paid counts, not their sum, however many there are.
 - Transactions that share no coin can sit in a mempool together: their fees add up.
 - A transaction counts with the stored transactions that spend from it, such as a child
-  made by `accelerate_by_cpfp`: a node drops those with it.
+  made by `accelerate_by_cpfp`: a node drops those with it. Of those that share a coin,
+  the versions of one child say, a node holds one, and the best paid counts.
+- The rate to beat is the highest rate a transaction on the same coin reaches, alone or
+  together with a set of the stored transactions that spend from it in which each has
+  its parents. Bitcoin Core before cluster mempool compares with the rate of each
+  transaction that shares a coin with the new one, and with cluster mempool with the
+  rate of the chunk it would be mined in; this is never below either. The rate of a
+  child alone is not a rate to beat: after a parent at 1 sat/vB and a child at 100 are
+  both lost, a spend of the parent's coins pays the fees of the two and its own relay,
+  not 101 sat/vB.
 - A dismissed transaction counts like any other. The wallet forgot it; a node may not have.
 - A confirmed transaction, and one that lost to a confirmed transaction, no longer count.
 
-This is exact for payments with fee bumps and for sends that span several of them. For
-other shapes it can name more than a node would ask, never less. The rate named is the
+The fee is exact for payments with fee bumps, for sends that span several of them, and
+for a transaction with children and versions of those. Where stored transactions share
+coins crosswise (two sends that each took a coin of the other's payment, or children of
+different parents on one coin) it can name more than a node would ask, never less. The rate named is the
 lowest for the coins the call chose, so a payment with other coins to choose from may be
 possible at a lower rate with `utxos_to_spend`.
 
