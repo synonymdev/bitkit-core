@@ -201,12 +201,11 @@ impl SendBook {
 
     /// Whether a stored transaction, tracked or retired, or one that is built and not
     /// broadcast yet, spends a coin of `wallet` or pays it. Only that account says where
-    /// such a transaction stands.
+    /// such a transaction stands. One the app dismissed does not count: the app gave it
+    /// up, and nothing is left to settle.
     pub(super) fn needs(&self, wallet: &AccountWallet) -> bool {
-        self.broadcasts
-            .values()
-            .map(|row| &row.tx)
-            .chain(self.retired.values().map(|retired| &retired.row.tx))
+        self.versions()
+            .map(|(row, _)| &row.tx)
             .chain(self.prepared.values().map(|prepared| &prepared.tx))
             .any(|tx| {
                 let (sent, received) = wallet.sent_and_received(tx);
