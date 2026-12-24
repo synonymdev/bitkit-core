@@ -9,6 +9,7 @@ mod replacement;
 mod runtime;
 mod send;
 mod store;
+mod stress;
 mod support;
 mod vectors;
 mod wallet;
