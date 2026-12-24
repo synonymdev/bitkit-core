@@ -120,8 +120,9 @@ pub enum OnchainWalletError {
     /// It is not replaced. `accelerate_by_cpfp` raises its fee without changing it.
     #[error("The transaction may fund a channel and is not replaced")]
     TransactionMayFundChannel,
-    /// The send would spend unconfirmed coins whose chain of unconfirmed transactions is
-    /// as long as nodes relay. Wait for a confirmation, or name confirmed outputs.
+    /// The coins that would pay the send are unconfirmed, at the end of a chain of
+    /// unconfirmed transactions as long as nodes relay. Wait for a confirmation, or name
+    /// confirmed outputs. An amount those coins would not pay either is `InsufficientFunds`.
     #[error("Too many unconfirmed transactions come before the coins")]
     TooManyUnconfirmedAncestors,
     /// The transaction spends an output of `parent_txid`, which a sync dropped. Sending
@@ -142,7 +143,11 @@ pub enum OnchainWalletError {
     /// may make the coins worth sending.
     #[error("The coins are worth less than the fee of sending them")]
     UneconomicalOutputs,
-    /// A replacement must pay at least `min_sat_per_kwu`.
+    /// The transaction would spend a coin that a transaction this wallet handed out
+    /// earlier spends too, and a node that kept that one takes the new one only at
+    /// `min_sat_per_kwu` or more. From every call that builds or quotes a transaction,
+    /// not only from a fee bump. The wallet never pays more than the rate it is asked
+    /// for: ask again with this rate.
     #[error("The replacement needs a fee rate of at least {min_sat_per_kwu} sat/kwu")]
     ReplacementFeeTooLow { min_sat_per_kwu: u64 },
     /// The transaction has no change output to take the higher fee from and the wallet has

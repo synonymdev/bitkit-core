@@ -54,6 +54,27 @@ pub(super) fn txid(result: &OnchainSendResult) -> Txid {
     }
 }
 
+/// `call` at `rate`, and again at the rate a `ReplacementFeeTooLow` names, as an app
+/// does: the wallet never pays more than the rate it is asked for.
+pub(super) async fn at_the_rate_named<T, Fut>(
+    rate: OnchainFeeRate,
+    call: impl Fn(OnchainFeeRate) -> Fut,
+) -> Result<T, OnchainWalletError>
+where
+    Fut: std::future::Future<Output = Result<T, OnchainWalletError>>,
+{
+    match call(rate).await {
+        Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
+            assert!(min_sat_per_kwu > rate.sat_per_kwu);
+            call(OnchainFeeRate {
+                sat_per_kwu: min_sat_per_kwu,
+            })
+            .await
+        }
+        other => other,
+    }
+}
+
 pub(super) fn accepted(result: &OnchainSendResult) -> Txid {
     assert!(
         matches!(result, OnchainSendResult::Accepted { .. }),
@@ -384,9 +405,24 @@ async fn a_transaction_the_server_refused_can_be_sent_when_it_is_built_again() {
     wallet.clone().sync().await.unwrap();
     assert_eq!(balance(&wallet).await, before);
     assert_eq!(stored_rows(&wallet), "dropped:send_all:1");
-    // A node may still hold the dropped one, so the third is laid out as its
-    // replacement: another transaction, at a higher fee, and the same payment.
-    let third = send().await.unwrap();
+    // A node may still hold the dropped one, so the third has to replace it: at the rate
+    // of the others it is refused with the rate that would do, and at that rate it is
+    // another transaction, at a higher fee, and the same payment.
+    let min_sat_per_kwu = match send().await {
+        Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => min_sat_per_kwu,
+        other => panic!("{other:?}"),
+    };
+    let third = wallet
+        .clone()
+        .send_all_to_address(
+            recipient(),
+            OnchainFeeRate {
+                sat_per_kwu: min_sat_per_kwu,
+            },
+            None,
+        )
+        .await
+        .unwrap();
     let third_txid = accepted(&third);
     assert_ne!(third_txid, txid(&first));
     let replacement = chain.tx(third_txid).unwrap();

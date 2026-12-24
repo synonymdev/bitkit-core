@@ -232,12 +232,16 @@ async fn send_now(
     order: &Order,
     rate: OnchainFeeRate,
 ) -> Result<OnchainSendResult, OnchainWalletError> {
-    match order.clone() {
-        Order::Pay { to, sats, named } => {
-            wallet.clone().send_to_address(to, sats, rate, named).await
+    // As an app: asked again at the rate a replacement needs.
+    at_the_rate_named(rate, |rate| async move {
+        match order.clone() {
+            Order::Pay { to, sats, named } => {
+                wallet.clone().send_to_address(to, sats, rate, named).await
+            }
+            Order::All { to } => wallet.clone().send_all_to_address(to, rate, None).await,
         }
-        Order::All { to } => wallet.clone().send_all_to_address(to, rate, None).await,
-    }
+    })
+    .await
 }
 
 async fn prepare(
@@ -245,20 +249,23 @@ async fn prepare(
     order: &Order,
     rate: OnchainFeeRate,
 ) -> Result<Arc<PreparedOnchainSend>, OnchainWalletError> {
-    match order.clone() {
-        Order::Pay { to, sats, named } => {
-            wallet
-                .clone()
-                .prepare_send_to_address(to, sats, rate, named)
-                .await
+    at_the_rate_named(rate, |rate| async move {
+        match order.clone() {
+            Order::Pay { to, sats, named } => {
+                wallet
+                    .clone()
+                    .prepare_send_to_address(to, sats, rate, named)
+                    .await
+            }
+            Order::All { to } => {
+                wallet
+                    .clone()
+                    .prepare_send_all_to_address(to, rate, None)
+                    .await
+            }
         }
-        Order::All { to } => {
-            wallet
-                .clone()
-                .prepare_send_all_to_address(to, rate, None)
-                .await
-        }
-    }
+    })
+    .await
 }
 
 /// One random history. `Err` says which rule broke.
@@ -448,12 +455,10 @@ async fn history(seed: u64, steps: usize, log: &mut Vec<String>) -> Result<(), S
                 };
                 let payments = model.handed[at].payments.clone();
                 chain.plan_broadcasts(&[outcome]);
-                let result = wallet
-                    .clone()
-                    .bump_fee_by_rbf(
-                        row.txid.clone(),
-                        super::send::rate(8 + dice.below(40) as u64),
-                    )
+                let result =
+                    at_the_rate_named(super::send::rate(8 + dice.below(40) as u64), |rate| {
+                        wallet.clone().bump_fee_by_rbf(row.txid.clone(), rate)
+                    })
                     .await;
                 log.push(format!(
                     "{step} bump {} {outcome:?} -> {result:?}",

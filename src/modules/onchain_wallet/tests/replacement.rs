@@ -1,0 +1,663 @@
+//! What a transaction pays when coins it spends are also spent by a transaction this
+//! wallet handed out earlier, and which coins a payment takes around those.
+//!
+//! The wallet never pays more than the rate it is asked for. When a node that kept the
+//! earlier transaction would ask for more, every call fails with `ReplacementFeeTooLow`
+//! and the rate that would do. `fee_rule.rs` checks the same on random histories.
+
+use std::sync::Arc;
+
+use bitcoin::{OutPoint, Transaction};
+
+use super::super::errors::OnchainWalletError;
+use super::super::types::*;
+use super::super::wallet::{OnchainWallet, PreparedOnchainSend};
+use super::send::*;
+use super::support::*;
+
+fn kwu(sat_per_kwu: u64) -> OnchainFeeRate {
+    OnchainFeeRate { sat_per_kwu }
+}
+
+fn vsize(tx: &Transaction) -> u64 {
+    tx.vsize() as u64
+}
+
+fn min_rate(error: OnchainWalletError) -> u64 {
+    match error {
+        OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu } => min_sat_per_kwu,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The most a transaction of `tx`'s shape pays at `sat_per_kwu` when it has change: the
+/// fee is set for signatures of the largest size, 16 units per input more than the
+/// smallest, and rounded up.
+fn most_at_rate(tx: &Transaction, sat_per_kwu: u64) -> u64 {
+    (sat_per_kwu * (tx.weight().to_wu() + 16 * tx.input.len() as u64 + 16)).div_ceil(1000) + 2
+}
+
+fn named(coins: &[OutPoint]) -> Option<Vec<OnchainOutPoint>> {
+    Some(
+        coins
+            .iter()
+            .map(|coin| OnchainOutPoint {
+                txid: coin.txid.to_string(),
+                vout: coin.vout,
+            })
+            .collect(),
+    )
+}
+
+fn shares_a_coin(prepared: &PreparedOnchainSend, tx: &Transaction) -> bool {
+    prepared.inputs().iter().any(|input| {
+        tx.input.iter().any(|spent| {
+            spent.previous_output.txid.to_string() == input.txid
+                && spent.previous_output.vout == input.vout
+        })
+    })
+}
+
+// ── Many versions of one payment ────────────────────────────────────────
+
+#[tokio::test]
+async fn thirty_fee_bumps_of_one_payment_each_pay_the_rate_asked_for() {
+    for sync_between in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000_000]).await;
+        let mut txid = accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 50_000, rate(1), None)
+                .await
+                .unwrap(),
+        );
+        let mut last_fee = fee_of(&chain, &chain.last_broadcast());
+        for bump in 1..=30u64 {
+            if sync_between {
+                wallet.clone().sync().await.unwrap();
+            }
+            // 2 sat/vB more each time: more than the last one paid plus the relay of
+            // the new one, so no bump needs more than it asks for.
+            let asked = rate(1 + 2 * bump);
+            let result = wallet
+                .clone()
+                .bump_fee_by_rbf(txid.to_string(), asked)
+                .await
+                .unwrap_or_else(|error| panic!("bump {bump}: {error:?}"));
+            txid = accepted(&result);
+            let sent = chain.last_broadcast();
+            let fee = fee_of(&chain, &sent);
+            assert!(
+                fee <= most_at_rate(&sent, asked.sat_per_kwu),
+                "bump {bump} pays {fee} at {} sat/kwu",
+                asked.sat_per_kwu
+            );
+            assert!(fee * 1000 >= asked.sat_per_kwu * sent.weight().to_wu());
+            assert!(fee >= last_fee + vsize(&sent), "bump {bump}");
+            last_fee = fee;
+        }
+        // Thirty bumps cost what the last one paid.
+        assert_eq!(
+            balance(&wallet).await.total_sats,
+            100_000_000 - 50_000 - last_fee
+        );
+
+        // One step that is too small is refused with the rate that would do, which is
+        // the last rate and 1 sat/vB for the relay of the new one.
+        let error = wallet
+            .clone()
+            .bump_fee_by_rbf(txid.to_string(), kwu(61 * 250 + 100))
+            .await
+            .unwrap_err();
+        let min = min_rate(error);
+        assert!(min > 61 * 250 + 250 && min < 61 * 250 + 250 + 40, "{min}");
+        let result = wallet
+            .clone()
+            .bump_fee_by_rbf(txid.to_string(), kwu(min))
+            .await
+            .unwrap();
+        accepted(&result);
+        let sent = chain.last_broadcast();
+        assert!(fee_of(&chain, &sent) <= most_at_rate(&sent, min));
+    }
+}
+
+#[tokio::test]
+async fn thirty_lost_fee_bumps_ask_for_the_best_paid_of_them_and_no_more() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let mut txid = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 50_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    // Each bump is lost by the server and dropped by a sync before the next one, so
+    // every version stays a transaction some node may hold.
+    let mut best = 0;
+    for bump in 1..=30u64 {
+        chain.drop_tx(txid);
+        wallet.clone().sync().await.unwrap();
+        let result = wallet
+            .clone()
+            .bump_fee_by_rbf(txid.to_string(), rate(1 + 2 * bump))
+            .await
+            .unwrap_or_else(|error| panic!("bump {bump}: {error:?}"));
+        txid = accepted(&result);
+        let sent = chain.last_broadcast();
+        best = fee_of(&chain, &sent);
+        assert!(best <= most_at_rate(&sent, rate(1 + 2 * bump).sat_per_kwu));
+    }
+    chain.drop_tx(txid);
+    wallet.clone().sync().await.unwrap();
+    // A new payment to the address replaces all thirty-one. They share one coin, so no
+    // node holds two of them: it asks for the best paid, not for the sum.
+    let error = wallet
+        .clone()
+        .send_to_address(recipient(), 50_000, rate(1), None)
+        .await
+        .unwrap_err();
+    let min = min_rate(error);
+    let sent_at = wallet
+        .clone()
+        .send_to_address(recipient(), 50_000, kwu(min), None)
+        .await
+        .unwrap();
+    accepted(&sent_at);
+    let sent = chain.last_broadcast();
+    let fee = fee_of(&chain, &sent);
+    assert!(fee >= best + vsize(&sent));
+    assert!(fee <= best + vsize(&sent) + 30, "{fee} for {best}");
+    assert!(fee <= most_at_rate(&sent, min));
+}
+
+#[tokio::test]
+async fn a_send_over_several_payments_with_many_versions_pays_the_best_of_each() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(
+        dir.path(),
+        &chain,
+        &[1_000_000, 1_000_000, 1_000_000, 1_000_000],
+    )
+    .await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins: Vec<OutPoint> = spendable(&wallet)
+        .await
+        .iter()
+        .map(|coin| OutPoint::new(coin.txid.parse().unwrap(), coin.vout))
+        .collect();
+    // Three payments to one address, each from its own coin, each bumped six times.
+    let mut best = Vec::new();
+    let mut last = Vec::new();
+    for (payment, coin) in coins.iter().take(3).enumerate() {
+        let mut txid = accepted(
+            &wallet
+                .clone()
+                .send_to_address(
+                    recipient(),
+                    40_000,
+                    rate(1),
+                    named(std::slice::from_ref(coin)),
+                )
+                .await
+                .unwrap(),
+        );
+        for bump in 1..=6u64 {
+            let asked = rate(1 + (2 + payment as u64) * bump);
+            txid = accepted(
+                &wallet
+                    .clone()
+                    .bump_fee_by_rbf(txid.to_string(), asked)
+                    .await
+                    .unwrap(),
+            );
+        }
+        best.push(fee_of(&chain, &chain.last_broadcast()));
+        last.push(txid);
+        // Confirmed coins only: the next payment does not build on this one's change.
+        wallet.clone().sync().await.unwrap();
+    }
+    for txid in &last {
+        chain.drop_tx(*txid);
+    }
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        stored_rows(&wallet),
+        "dropped:rbf:1,dropped:rbf:1,dropped:rbf:1"
+    );
+    assert_eq!(retired_rows(&wallet), 18);
+
+    // A new payment to the address spends a coin of each payment. A node can hold one
+    // version of each, so it asks for the best of each together.
+    let together: u64 = best.iter().sum();
+    let min = min_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 40_000, kwu(min), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs().len(), 3);
+    accepted(&prepared.clone().broadcast().await.unwrap());
+    let forced = chain.last_broadcast();
+    let fee = fee_of(&chain, &forced);
+    assert!(fee >= together + vsize(&forced));
+    assert!(
+        fee <= together + vsize(&forced) + 30,
+        "{fee} for {together}"
+    );
+    assert!(fee <= most_at_rate(&forced, min));
+
+    // That send is lost too. The next one conflicts with it and with one version of each
+    // payment: a node holds the send alone or the three, so it asks for the send, which
+    // paid more than the three.
+    chain.drop_tx(forced.compute_txid());
+    wallet.clone().sync().await.unwrap();
+    let min = min_rate(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, kwu(min), None)
+            .await
+            .unwrap(),
+    );
+    let next = chain.last_broadcast();
+    let next_fee = fee_of(&chain, &next);
+    assert!(next_fee >= fee + vsize(&next));
+    assert!(next_fee <= fee + vsize(&next) + 30, "{next_fee} for {fee}");
+}
+
+#[tokio::test]
+async fn a_minimum_above_the_highest_rate_is_a_rate_too_high() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // Sent at almost the highest rate the wallet takes, and lost.
+    let max = 1_250_000;
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 50_000, kwu(max - 100), None)
+            .await
+            .unwrap(),
+    );
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    let too_high = OnchainWalletError::FeeRateTooHigh {
+        max_sat_per_kwu: max,
+    };
+    // A replacement would need more than that rate: no call names a rate it would then
+    // refuse.
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(sent.to_string(), kwu(max))
+            .await,
+        Err(too_high.clone())
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 50_000, rate(1), None)
+            .await,
+        Err(too_high.clone())
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .quote_send_all(recipient(), rate(1), None)
+            .await,
+        Err(too_high)
+    );
+    // The same transaction again is no replacement.
+    resent(
+        &wallet
+            .clone()
+            .rebroadcast_transaction(sent.to_string())
+            .await
+            .unwrap(),
+    );
+}
+
+// ── Which coins a payment takes around them ─────────────────────────────
+
+#[tokio::test]
+async fn a_payment_to_someone_else_leaves_the_coins_of_a_dropped_payment_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000, 300_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let sent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(100), None)
+            .await
+            .unwrap(),
+    );
+    let dropped = chain.last_broadcast();
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+
+    // The larger coin is the dropped payment's. A payment the other coin covers takes
+    // that one, at the rate asked for.
+    let other = address_of(0x77);
+    let quote = wallet
+        .clone()
+        .calculate_total_fee(other.clone(), 50_000, rate(2), None)
+        .await
+        .unwrap();
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(other.clone(), 50_000, rate(2), None)
+        .await
+        .unwrap();
+    assert!(!shares_a_coin(&prepared, &dropped));
+    assert_eq!(prepared.mining_fee_sats(), quote);
+    assert!(quote < 400, "{quote}");
+    prepared.cancel().await.unwrap();
+
+    // One that needs the larger coin is a replacement of the dropped payment, and says
+    // what that takes.
+    let min = min_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(other.clone(), 500_000, rate(2), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(min > 25_000 + 250);
+    // Dismissed, the dropped payment is no longer the wallet's concern. A node that
+    // kept it has it still, so its coin costs the same.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(sent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(other.clone(), 500_000, rate(2), None)
+            .await,
+        Err(OnchainWalletError::ReplacementFeeTooLow {
+            min_sat_per_kwu: min
+        })
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(other.clone(), 50_000, rate(2), None)
+            .await,
+        Ok(quote)
+    );
+    let paid = wallet
+        .clone()
+        .send_to_address(other, 500_000, kwu(min), None)
+        .await
+        .unwrap();
+    accepted(&paid);
+    let replacement = chain.last_broadcast();
+    assert!(fee_of(&chain, &replacement) >= fee_of(&chain, &dropped) + vsize(&replacement));
+    // The uncontested coin went in first, and the contested one made up the rest.
+    assert_eq!(replacement.input.len(), 2);
+}
+
+#[tokio::test]
+async fn a_send_forced_onto_a_dropped_payments_coin_adds_confirmed_coins_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 5_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let small = coins
+        .iter()
+        .find(|coin| coin.value_sats == 100_000)
+        .unwrap();
+    let large = coins
+        .iter()
+        .find(|coin| coin.value_sats == 5_000_000)
+        .unwrap();
+    // The payment that will be dropped, from the small coin.
+    let dropped = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), Some(vec![outpoint(small)]))
+            .await
+            .unwrap(),
+    );
+    let dropped_tx = chain.last_broadcast();
+    // Another payment from the large coin: its change is unconfirmed.
+    let other = accepted(
+        &wallet
+            .clone()
+            .send_to_address(
+                address_of(0x66),
+                1_000_000,
+                rate(1),
+                Some(vec![outpoint(large)]),
+            )
+            .await
+            .unwrap(),
+    );
+    chain.drop_tx(dropped);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(rows(&wallet), "accepted:send:1,dropped:send:1");
+
+    // A new payment to the address replaces the dropped one, and nodes do not let a
+    // replacement add an unconfirmed coin. The only other coin is unconfirmed change.
+    for asked in [rate(1), rate(50)] {
+        assert_eq!(
+            wallet
+                .clone()
+                .prepare_send_to_address(recipient(), 500_000, asked, None)
+                .await
+                .err(),
+            Some(OnchainWalletError::InsufficientFunds)
+        );
+    }
+    // A send of everything to the address leaves the change where it is.
+    let min = min_rate(
+        wallet
+            .clone()
+            .quote_send_all(recipient(), rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    let all = wallet
+        .clone()
+        .quote_send_all(recipient(), kwu(min), None)
+        .await
+        .unwrap();
+    assert_eq!(all.left_out_inputs, 1);
+    assert!(all.recipient_amount_sats < 100_000);
+
+    // Once the change is confirmed it is added.
+    chain.confirm(other);
+    wallet.clone().sync().await.unwrap();
+    let prepared = at_the_rate_named(rate(1), |rate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(recipient(), 500_000, rate, None)
+    })
+    .await
+    .unwrap();
+    assert_eq!(prepared.inputs().len(), 2);
+    assert!(shares_a_coin(&prepared, &dropped_tx));
+    prepared.cancel().await.unwrap();
+}
+
+fn rows(wallet: &Arc<OnchainWallet>) -> String {
+    let rows = stored_rows(wallet);
+    let mut rows: Vec<&str> = rows.split(',').collect();
+    rows.sort_unstable();
+    rows.join(",")
+}
+
+// ── Transactions that spend from a rival ────────────────────────────────
+
+#[tokio::test]
+async fn a_replacement_pays_for_what_was_spent_from_the_one_it_replaces() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let parent_tx = chain.last_broadcast();
+    let parent_fee = fee_of(&chain, &parent_tx);
+    let child = accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(rate(60)), None)
+            .await
+            .unwrap(),
+    );
+    let child_tx = chain.last_broadcast();
+    assert_eq!(child_tx.compute_txid(), child);
+    let child_fee = 1_000_000
+        - 40_000
+        - parent_fee
+        - child_tx
+            .output
+            .iter()
+            .map(|output| output.value.to_sat())
+            .sum::<u64>();
+    // The server loses both.
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(rows(&wallet), "dropped:cpfp:1,dropped:send:1");
+
+    // A node that kept them drops the child with the parent, and asks a replacement of
+    // the parent for the fees of both, at a rate above the child's.
+    let min = min_rate(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(parent.to_string(), rate(3))
+            .await
+            .unwrap_err(),
+    );
+    let child_rate = child_fee * 1000 / child_tx.weight().to_wu();
+    assert!(min > child_rate + 250);
+    accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(parent.to_string(), kwu(min))
+            .await
+            .unwrap(),
+    );
+    let bump = chain.last_broadcast();
+    let fee = fee_of(&chain, &bump);
+    assert!(fee >= parent_fee + child_fee + vsize(&bump));
+    assert!(fee <= most_at_rate(&bump, min));
+}
+
+#[tokio::test]
+async fn a_second_child_replaces_a_first_one_the_server_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let first = accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(rate(30)), None)
+            .await
+            .unwrap(),
+    );
+    let first_tx = chain.last_broadcast();
+    let first_fee = fee_of(&chain, &first_tx);
+    chain.drop_tx(first);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(rows(&wallet), "accepted:send:1,dropped:cpfp:1");
+
+    // A new child spends the same output of the parent.
+    let min = min_rate(
+        wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(rate(5)), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(min > 30 * 250 + 250);
+    accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(kwu(min)), None)
+            .await
+            .unwrap(),
+    );
+    let second = chain.last_broadcast();
+    assert!(fee_of(&chain, &second) >= first_fee + vsize(&second));
+    assert!(fee_of(&chain, &second) <= most_at_rate(&second, min));
+}
+
+#[tokio::test]
+async fn a_prepared_fee_bump_whose_original_got_a_child_names_the_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let bump = wallet
+        .clone()
+        .prepare_bump_fee_by_rbf(original.to_string(), rate(5))
+        .await
+        .unwrap();
+    let child = accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(original.to_string(), Some(rate(10)), None)
+            .await
+            .unwrap(),
+    );
+    // The prepared bump and a new one say the same.
+    let has_descendant = OnchainWalletError::TransactionHasDescendant {
+        descendant_txid: child.to_string(),
+    };
+    let broadcasts = chain.broadcast_count();
+    assert_eq!(bump.clone().broadcast().await, Err(has_descendant.clone()));
+    assert_eq!(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(5))
+            .await,
+        Err(has_descendant)
+    );
+    assert_eq!(chain.broadcast_count(), broadcasts);
+    assert_eq!(rows(&wallet), "accepted:cpfp:1,accepted:send:1");
+}
