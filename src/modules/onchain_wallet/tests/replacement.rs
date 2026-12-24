@@ -1285,3 +1285,50 @@ async fn a_payment_adds_a_coin_when_its_coins_cannot_pay_what_their_rival_asks()
         min
     );
 }
+
+#[tokio::test]
+async fn a_payment_no_rate_makes_fails_for_its_funds_and_names_no_rate() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[8_000, 4_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let lost = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(19), None)
+            .await
+            .unwrap(),
+    );
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(lost);
+    wallet.clone().sync().await.unwrap();
+
+    // 9,000 of the 12,000 at 1 sat/vB is short of the lost send's fee, and at the rate
+    // that pays it the coins no longer hold the amount. Naming that rate would send the
+    // app to ask again for nothing.
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 9_000, rate(1), None)
+        .await;
+    assert_eq!(prepared.err(), Some(OnchainWalletError::InsufficientFunds));
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(recipient(), 9_000, rate(1), None)
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    // An amount the coins hold with that fee is named its rate.
+    let min = min_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 7_000, rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    wallet
+        .clone()
+        .calculate_total_fee(recipient(), 7_000, kwu(min), None)
+        .await
+        .unwrap();
+}
