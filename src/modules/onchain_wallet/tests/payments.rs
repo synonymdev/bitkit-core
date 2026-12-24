@@ -1840,7 +1840,7 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
     };
     run.tune();
     count("histories");
-    if options.away && seed % 3 == 0 {
+    if options.away && seed % 3 == 1 {
         // The app turned the type off before the history starts. It is back at the
         // first restart.
         run.wallet
