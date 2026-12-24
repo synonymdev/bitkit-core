@@ -33,7 +33,14 @@ val result = wallet.sync()
 
 // Sign first, show the fee, then broadcast or cancel.
 val rate = wallet.estimateFeeRates(listOf(6u)).first().feeRate ?: OnchainFeeRate(500u)
-val prepared = wallet.prepareSendToAddress(address = to, amountSats = 50_000u, feeRate = rate, utxosToSpend = null)
+val prepared = try {
+    wallet.prepareSendToAddress(address = to, amountSats = 50_000u, feeRate = rate, utxosToSpend = null)
+} catch (e: OnchainWalletException.ReplacementFeeTooLow) {
+    // It would replace an earlier transaction of this wallet, which takes a higher rate.
+    // The wallet never raises the rate itself: show it, and ask again with it.
+    if (!userAccepts(OnchainFeeRate(e.minSatPerKwu))) return
+    wallet.prepareSendToAddress(address = to, amountSats = 50_000u, feeRate = OnchainFeeRate(e.minSatPerKwu), utxosToSpend = null)
+}
 showFee(prepared.miningFeeSats())
 when (val sent = prepared.broadcast()) {
     is OnchainSendResult.Accepted -> showSent(sent.txid)
@@ -173,13 +180,31 @@ spends exactly what `spendable_sats` counts. `accelerate_by_cpfp` spends an inco
 unconfirmed output either way; the child's output is untrusted like its parent. There is no
 reserve.
 
-**Which coins a payment takes.** Without `utxos_to_spend`, a payment is paid from confirmed
-coins when they reach. The wallet's own unconfirmed change is added only when they do not,
-and unconfirmed coins of others after that, where
-`include_untrusted_pending_in_spendable` allows them. So an urgent payment does not wait
-behind a slow one whose change it could have spent. A payment that does need an unconfirmed
-coin cannot confirm before the transaction that coin comes from: at a low fee, that parent
-holds it back, and `accelerate_by_cpfp` on the payment lifts both.
+**Which coins a payment takes.** Without `utxos_to_spend`, a payment tries these in order
+and takes the first that pays:
+
+1. Coins that do not wait: confirmed ones, and the wallet's own unconfirmed change when
+   every unconfirmed transaction before it already pays the rate asked for. A miner takes
+   those as soon as it would take the payment, so such change is as good as confirmed.
+2. The same with the rest of the wallet's own change, which sits behind a transaction that
+   pays less than the rate asked for (or one the server is not known to have). The payment
+   would wait for that transaction, so this layout is compared with the one of step 1 by
+   its fee plus what it would cost to bring the transactions before it up to the rate, and
+   the cheaper is taken. The payment itself still pays only its own rate: at a low parent
+   fee the parent holds it back, and `accelerate_by_cpfp` on the payment lifts both. So a
+   small urgent payment does not wait behind a slow one whose change it could have spent,
+   and a large one is not paid from dozens of small confirmed coins at many times the fee
+   to avoid one unconfirmed input.
+3. Unconfirmed coins of others too, where `include_untrusted_pending_in_spendable` allows
+   them.
+4. Confirmed coins that a transaction this wallet handed out earlier also spends, when the
+   server lost that one (see "Replacing what a node may still hold"). The coins of steps 1
+   to 3 leave those out: a payment to someone else does not replace a dropped payment
+   when other coins can pay. A dismissed transaction's coins count as such too, because a
+   node may still hold it.
+
+A payment that could be paid only by an unconfirmed coin together with a coin of step 4
+fails with `InsufficientFunds`: nodes do not let a replacement add an unconfirmed coin.
 
 Among the coins of one such step a payment is laid out twice and the cheaper layout is
 sent: the coins that bring most after their own input fee at the rate asked for, as few as
@@ -190,12 +215,20 @@ Nothing is drawn at random, so the same wallet and request give the same coins a
 fee, and `calculate_total_fee`, a prepared send and a send agree. A payment of the most the
 coins can pay, which `quote_send_all` gives, is built too.
 
+One case differs, as it did in ldk-node, whose callers rely on it: for an amount the
+spendable balance covers but not with its fee on top, `calculate_total_fee` without
+`utxos_to_spend` returns the fee of sending everything, where the send fails with
+`InsufficientFunds`. An app that shows a fee for "the whole balance" before it knows the
+fee gets a number this way; send it with `send_all_to_address`. Every other failure of the
+send is the failure of the quote.
+
 Nodes relay a transaction with at most 24 unconfirmed transactions before it, and at most
 25 in a row from one unconfirmed transaction. A payment leaves out a coin that would take
-it past that. When no other coins reach, or a named coin would, the call fails with
-`TooManyUnconfirmedAncestors`: wait for a confirmation, or bump the last transaction of the
-chain. A send of everything leaves such coins in the wallet and counts them in
-`left_out_inputs`.
+it past that. When the other coins do not reach and the coins left out for this would have
+paid, or a named coin is such a coin, the call fails with `TooManyUnconfirmedAncestors`:
+wait for a confirmation, or bump the last transaction of the chain. An amount the wallet
+cannot pay with those coins either is `InsufficientFunds`. A send of everything leaves
+such coins in the wallet and counts them in `left_out_inputs`.
 
 The cheapest transaction for a payment is nearly always one large coin with change, so
 small coins are left where they are and a wallet that receives many small payments
@@ -300,10 +333,15 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   or `Accepted` by what the server has.
 - A sync whose server lists no such transaction marks it `Dropped` and frees its inputs only
   when the server confirms that in a second request, the last broadcast attempt ended
-  30 seconds ago or more, none runs or started during the sync, **and the sync before it
-  missed the transaction too**. Until then it stays. One sync against a server that was
-  just restarted, whose mempool is empty for a moment, therefore frees no coin. The count
-  is kept in memory: after a restart of the app it starts over.
+  30 seconds ago or more, none runs or started during the sync, **and an earlier sync
+  missed the transaction too, at least 60 seconds before or before the block this sync
+  brings**. Until then it stays. A server that was just restarted has an empty mempool for
+  a moment: one sync against it frees no coin, and neither do two right after each other,
+  as when the app comes to the foreground and the user refreshes. A new block that the
+  server shows without the transaction says its mempool is not merely loading. The first
+  miss is kept until the server lists the transaction again or the wallet drops it, also
+  through syncs that did not ask about it. It is kept in memory: after a restart of the
+  app it starts over.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
 - `rebroadcast_transaction` sends the same signed transaction again.
@@ -314,7 +352,8 @@ keeps transactions which left the mempool (electrs does), so the answer would be
 it" for good. A history too long to judge by (over 1,000 entries) or a refusal of the
 request counts as "do not know" and drops nothing. A connection error ends the lookups of
 that sync, and one sync asks about 20 transactions at most; the next one goes on where it
-stopped. A transaction whose unconfirmed parent the histories lack as well, such as the
+stopped, so with more lost transactions than that each is dropped the second time its
+turn comes. A transaction whose unconfirmed parent the histories lack as well, such as the
 child of an incoming payment its sender replaced, is dropped with the parent even without
 that answer: no node keeps a child without its parent.
 
@@ -324,8 +363,9 @@ round. A last attempt stored with a time in the future, made while the clock was
 counts as made when the wallet next opens or syncs, which stores that: the 30 seconds and
 the two weeks before a dismissal run from there. A clock that jumps forward does the opposite, and
 this is not corrected: every wait is over at once, so an `Unknown` entry can be dismissed
-early and a sync does not wait 30 seconds after an attempt. The second sync and the
-server's second answer are still needed before anything is dropped.
+early, a sync does not wait 30 seconds after an attempt and the 60 seconds between two
+misses are over. The second sync and the server's second answer are still needed before
+anything is dropped.
 
 **Reorgs deeper than six blocks.** A row is deleted when its transaction, or the one it
 lost to, is six blocks deep. A reorg that goes deeper finds the transaction untracked: when
@@ -378,8 +418,15 @@ transaction after two weeks by default, so by then no sync is likely to say more
 **A dismissed transaction can still confirm** when a node kept it. A payment made to the
 recipient after the dismissal then comes on top of it: nothing ties the two together any
 more. Dismiss only what the user gave up, and prefer `bump_fee_by_rbf`, which cannot pay
-twice. A dismissed transaction that confirms later is found by a sync like any payment from
-this wallet's coins.
+twice. A dismissed transaction that a server lists again, in its mempool or in a block, is
+tracked again from that sync on: it is back in `list_pending_broadcasts` as `Accepted`
+while it is pending, it counts for its payment, and it can be bumped. A dismissal whose
+write to the store failed did not happen: the call returns the error and the entry is
+still listed.
+
+When a wallet opens it takes no transaction out of its accounts. Only a sync does, and
+only one the wallets came to count again in that same sync because its replacement was
+dropped.
 
 ### One payment, paid once
 
@@ -449,21 +496,60 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   deeper reorg finds nothing.
 
 A send that the rule forces onto the coin of a dropped transaction is a replacement of it
-for a node that still holds that one. It is laid out as one: its fee is at least the fees
-of the transactions it would replace plus 1 sat/vB of its own size, at a rate above
-theirs, whatever lower rate was asked for. `calculate_total_fee`, `quote_send_all` and the
-prepared send show that fee.
+for a node that still holds that one, and pays as one (next section). It adds confirmed
+coins only: nodes do not let a replacement spend an unconfirmed coin the replaced
+transaction did not spend. A forced send of everything leaves the unconfirmed coins in the
+wallet and counts them in `left_out_inputs`.
+
+### Replacing what a node may still hold
+
+**The wallet never pays more than the fee rate it is asked for.** The fee of every
+transaction is the rate times its signed size, rounded up for signature sizes; the only
+addition is change too small for an output, which goes to the miner. (A child made by
+`accelerate_by_cpfp` pays for its parents by design: there the rate is the one the child
+and its parents reach together.)
+
+A transaction can need more than that. When one of its coins is also spent by a transaction
+this wallet handed out earlier and a server lost (`Dropped`, replaced by a fee bump that
+was itself lost, or dismissed), a node that kept the earlier one takes the new one only as a
+replacement: its fee must be at least the fees of everything it takes out of that node's
+mempool plus 1 sat/vB of its own size, at a rate above theirs. Then every call fails with
+`ReplacementFeeTooLow { min_sat_per_kwu }`: `calculate_total_fee`, `quote_send_all`,
+`calculate_send_all_fee`, the prepared and direct sends, `bump_fee_by_rbf`,
+`accelerate_by_cpfp` (for a second child where a first one was lost) and their prepared
+forms. Nothing is built or held. Show the user that rate and ask again with it; at that
+rate the call does not fail for its fee again. A minimum above 1,250,000 sat/kwu is
+`FeeRateTooHigh`.
+
+What a node can ask is worked out from the stored transactions, as the most any mempool
+could hold of them:
+
+- Versions of one payment (a send and its fee bumps) spend the same coin, so a node holds
+  one of them: the best paid counts, not their sum, however many there are.
+- Transactions that share no coin can sit in a mempool together: their fees add up.
+- A transaction counts with the stored transactions that spend from it, such as a child
+  made by `accelerate_by_cpfp`: a node drops those with it.
+- A dismissed transaction counts like any other. The wallet forgot it; a node may not have.
+- A confirmed transaction, and one that lost to a confirmed transaction, no longer count.
+
+This is exact for payments with fee bumps and for sends that span several of them. For
+other shapes it can name more than a node would ask, never less. The rate named is the
+lowest for the coins the call chose, so a payment with other coins to choose from may be
+possible at a lower rate with `utxos_to_spend`.
+
+With `utxos_to_spend`, and in a send of everything that the rule does not force, the
+wallet does not check that a replacement adds no unconfirmed coin. A node that still
+holds the replaced transaction refuses such a transaction, and one that does not takes it.
 
 ### Fee bumps
 
 `bump_fee_by_rbf` needs a pending transaction whose inputs are all the wallet's, that signals
 replace-by-fee, whose outputs no pending transaction of the wallet spends, and a rate at least
-1 sat/vB above its current one. When `list_pending_broadcasts` has another transaction that
+1 sat/vB above its current one. When the store has another transaction that
 spends one of the same coins (an earlier bump a server lost, say), a node may still hold
-that one, so the new rate must beat the best paid of them
-(`ReplacementFeeTooLow { min_sat_per_kwu }` gives the rate) and the new fee the sum of the
-fees of those that a node can hold together, which are the ones that do not spend a coin of
-each other. The replacement keeps the payment
+that one, so the bump must pay for it too, as the section above describes:
+`ReplacementFeeTooLow { min_sat_per_kwu }` gives the rate, and a bump at that rate pays
+that rate and no more. Thirty bumps of one payment each cost their own rate. The replacement keeps the payment
 outputs and takes the fee from the change. When the change does not reach, it adds the largest confirmed outputs that
 are worth their fee at the new rate, from any account, and what they leave becomes change,
 also when the original had none. A transaction whose only output is the wallet's (a child
@@ -477,7 +563,9 @@ A transaction this store did not broadcast that has a pay-to-witness-script-hash
 not replaced: `TransactionMayFundChannel`. It may be the funding transaction of a channel
 of the Lightning node that used the same seed before, and a replacement has another txid,
 so the channel would never open. `accelerate_by_cpfp` speeds it up and leaves the txid as
-it is. A send of this wallet to such an address has a row and can be bumped.
+it is. A send of this wallet to such an address has a row and can be bumped. A taproot
+channel is not covered: its funding output looks like any taproot payment, so refusing it
+would refuse every bump of a taproot payment made on another device.
 
 `rebroadcast_transaction` of a dropped fee bump whose original is in front again replaces
 that original. When a pending transaction of the wallet spends an output of the original,
@@ -486,7 +574,8 @@ it fails with `TransactionHasDescendant` like a bump of the original would.
 When a pending transaction of the wallet spends an output of the one to bump, replacing it
 would cancel that transaction too. The call fails with
 `TransactionHasDescendant { descendant_txid }`, which names the last transaction of that
-chain: bump that one, by RBF or with a child, and miners take the chain with it.
+chain: bump that one, by RBF or with a child, and miners take the chain with it. A
+prepared bump whose original got such a transaction before `broadcast` fails the same way.
 
 `accelerate_by_cpfp` without a fee rate reads the server's 2-block estimate and fails with
 `FeeEstimateUnavailable` when there is none. The child pays to a change address of the wallet
@@ -547,7 +636,9 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 | `changesets` | `account_id`, `data` (JSON), appended in order and merged on load |
 | `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, `conflicted` for one that lost to a confirmed transaction not yet six deep, `retired` for one that is listed no more but can still confirm, counts for its payment and keeps its change address taken, `dismissed` for one the app dismissed, which only keeps its change address), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts`, `payments` (the txids of the first transaction of each payment it belongs to) |
 
-`PRAGMA user_version` is the schema version (1). The wallet has one write: the staged change
+`PRAGMA user_version` is the schema version (2). Version 1 was written only by builds from
+before the first release and is refused as `StoreCorrupt`: delete the store and scan again.
+The wallet has one write: the staged change
 sets of every account, the sync times queued with them and the `broadcasts` rows go out in
 one transaction, whichever call makes it (a send, a sync, a new address, `stop`). So a sync
 result commits with its sync time and with the rows it settled, a sent transaction with its
@@ -587,7 +678,7 @@ of one leaves the state before it.
 | `UtxoNotSpendable` | a named output is unknown, spent, immature, untrusted or held by another send | list the spendable outputs again |
 | `TransactionTooLarge` | the transaction would be over 400,000 weight units | send in parts, or name fewer outputs |
 | `TransactionNotFound` | the wallet has no such transaction, or does not count it any more: it was replaced, dismissed, or dropped without an entry | sync |
-| `TooManyUnconfirmedAncestors` | the transaction would have more than 24 unconfirmed transactions before it, or be the 26th in a row | wait for a confirmation, or bump the last transaction of the chain |
+| `TooManyUnconfirmedAncestors` | the coins that would pay sit at the end of a chain of unconfirmed transactions: the transaction would have more than 24 before it, or be the 26th in a row | wait for a confirmation, or bump the last transaction of the chain |
 | `TransactionMayFundChannel` | a fee bump by RBF of a transaction this store did not broadcast that has a P2WSH output | use `accelerate_by_cpfp` |
 | `TransactionAlreadyBroadcast { txid }` | the transaction just built is one `list_pending_broadcasts` lists | `rebroadcast_transaction(txid)`, or `bump_fee_by_rbf` |
 | `TransactionAlreadyConfirmed` | a fee bump or rebroadcast of a confirmed transaction | nothing to do |
@@ -598,7 +689,7 @@ of one leaves the state before it.
 | `UnsettledBroadcastPaysAddress { txid }` | the send pays an address of a payment one of whose transactions has no outcome yet | `sync`, then send again |
 | `ParentTransactionDropped { parent_txid }` | a rebroadcast or fee bump of a dropped transaction whose parent is dropped too | `rebroadcast_transaction(parent_txid)` first |
 | `TransactionFeeUnknown` | the wallet does not know every input of the parent, so not its fee | pass a fee rate to `accelerate_by_cpfp` |
-| `ReplacementFeeTooLow { min_sat_per_kwu }` | the new rate is not 1 sat/vB above the current one, or above that of another listed transaction that spends the same coins | use at least `min_sat_per_kwu` |
+| `ReplacementFeeTooLow { min_sat_per_kwu }` | from any call that builds or quotes a transaction: at the rate asked for it would not replace a transaction this wallet handed out earlier that spends one of the same coins. For a bump, also a rate that is not 1 sat/vB above the current one | ask again with `min_sat_per_kwu`; the wallet does not raise the rate itself |
 | `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output worth adding | use `accelerate_by_cpfp` |
 | `FeeEstimateUnavailable` | the server has no estimate for the target | pass a fee rate |
 | `InputsAlreadySpent` | an input of a prepared, stored or dropped transaction was spent meanwhile | for a prepared send: build it again. For a tracked or dropped payment: `sync`, then check `list_transactions` for the transaction that spent the coin. It may be a replacement that already paid the recipient (a fee bump from another device, for one), so do not send the payment again before that |
@@ -628,6 +719,16 @@ its seed and history. More histories:
 
 ```bash
 cargo test --lib no_history_pays_a_payment_twice_long -- --ignored
+```
+
+`tests/fee_rule.rs` checks the fee rule of "Replacing what a node may still hold" the same
+way, on wallets of one and of four address types: no transaction pays more than its rate
+(plus change too small to make), and each pays what a node could ask of it, found by trying
+every mempool a node can have, with none of the code that builds a transaction. More
+histories:
+
+```bash
+FEE_RULE_SEEDS=1000..1400 cargo test --lib no_call_pays_more_than_its_rate_or_less_than_a_node_asks_long -- --ignored
 ```
 
 The regtest tests need bitcoind and electrs from bitkit-docker
