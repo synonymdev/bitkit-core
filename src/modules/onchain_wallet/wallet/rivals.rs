@@ -29,6 +29,8 @@ pub(super) struct Rivals {
     by_coin: HashMap<OutPoint, Vec<usize>>,
     /// By the transaction whose output they spend.
     children: HashMap<Txid, Vec<usize>>,
+    /// [`Self::MAX_EXACT`], lower in tests of what is done above it.
+    max_exact: usize,
 }
 
 /// What the rivals on a transaction's coins ask of it.
@@ -118,6 +120,7 @@ impl Rivals {
             rows,
             by_coin,
             children,
+            max_exact: Self::MAX_EXACT,
         }
     }
 
@@ -311,10 +314,11 @@ impl Rivals {
         let fee = match self.most_exactly(&direct, &never) {
             Some(fee) => fee,
             None => {
+                let under = self.counted_under(&direct, &skipped);
                 let mut paid: HashMap<usize, u64> = HashMap::new();
                 let worth: Vec<u64> = direct
                     .iter()
-                    .map(|at| self.worth(*at, &skipped, &mut paid))
+                    .map(|at| self.worth(*at, &under, &mut paid))
                     .collect();
                 // From here on a rival is its position in `direct`.
                 let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
@@ -350,7 +354,7 @@ impl Rivals {
             if never.contains(&at) || !found.insert(at) {
                 continue;
             }
-            if found.len() > Self::MAX_EXACT {
+            if found.len() > self.max_exact {
                 return None;
             }
             let Some(rival) = self.rows.get(at) else {
@@ -458,11 +462,51 @@ impl Rivals {
         Some(most)
     }
 
+    /// For each stored transaction that spends from one of `direct`, at any distance, the
+    /// one of its parents it is counted under. One that spends from two of them, a
+    /// payment from the change of two sends say, leaves a mempool once: it counts under
+    /// one parent, and a mempool that holds it holds that parent.
+    fn counted_under(&self, direct: &[usize], skipped: &HashSet<usize>) -> HashMap<usize, usize> {
+        let mut found: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = direct.to_vec();
+        while let Some(at) = queue.pop() {
+            let Some(rival) = self.rows.get(at) else {
+                continue;
+            };
+            for child in self.children.get(&rival.txid).into_iter().flatten() {
+                if !skipped.contains(child) && found.insert(*child) {
+                    queue.push(*child);
+                }
+            }
+        }
+        let is_direct: HashSet<usize> = direct.iter().copied().collect();
+        found
+            .iter()
+            .filter_map(|at| {
+                let parent = self
+                    .rows
+                    .get(*at)?
+                    .inputs
+                    .iter()
+                    .filter_map(|outpoint| self.at(&outpoint.txid))
+                    .filter(|parent| is_direct.contains(parent) || found.contains(parent))
+                    .min()?;
+                Some((*at, parent))
+            })
+            .collect()
+    }
+
     /// The most a node gets back for pushing out the rival `at`: its fee, and the most
     /// the stored transactions that spend from it are worth in one mempool. Those that
-    /// share a coin are never in one, so they count as rivals on one coin do. `paid`
-    /// keeps what was worked out.
-    fn worth(&self, at: usize, skipped: &HashSet<usize>, paid: &mut HashMap<usize, u64>) -> u64 {
+    /// share a coin are never in one, so they count as rivals on one coin do. `under`
+    /// has the parent each is counted under ([`Self::counted_under`]), and `paid` keeps
+    /// what was worked out.
+    fn worth(
+        &self,
+        at: usize,
+        under: &HashMap<usize, usize>,
+        paid: &mut HashMap<usize, u64>,
+    ) -> u64 {
         if let Some(known) = paid.get(&at) {
             return *known;
         }
@@ -475,11 +519,11 @@ impl Rivals {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|child| !skipped.contains(child))
+            .filter(|child| under.get(child) == Some(&at))
             .collect();
         let fees: Vec<u64> = children
             .iter()
-            .map(|child| self.worth(*child, skipped, paid))
+            .map(|child| self.worth(*child, under, paid))
             .collect();
         let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
         for (position, child) in children.iter().enumerate() {
@@ -743,6 +787,44 @@ mod tests {
         Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)))
             .floor(inputs.iter().copied(), &Beside::default())
             .map(|floor| floor.fee)
+    }
+
+    /// As [`floor_fee`] works it out when the stored transactions are too many to try
+    /// every mempool.
+    fn floor_fee_of_many(stored: &[(Transaction, u64)], inputs: &[OutPoint]) -> Option<u64> {
+        let mut rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+        rivals.max_exact = 0;
+        rivals
+            .floor(inputs.iter().copied(), &Beside::default())
+            .map(|floor| floor.fee)
+    }
+
+    #[test]
+    fn a_transaction_that_spends_from_two_rivals_counts_once() {
+        // Two sends on their own coins, and a payment from the change of both with a
+        // child of its own.
+        let first = tx(&[coin(0)], 1);
+        let second = tx(&[coin(1)], 2);
+        let from_both = tx(
+            &[
+                OutPoint::new(first.compute_txid(), 0),
+                OutPoint::new(second.compute_txid(), 0),
+            ],
+            3,
+        );
+        let child = tx(&[OutPoint::new(from_both.compute_txid(), 0)], 4);
+        let stored = vec![
+            (first, 1_000),
+            (second, 2_000),
+            (from_both, 400),
+            (child, 50),
+        ];
+        let spent = [coin(0), coin(1)];
+        assert_eq!(floor_fee(&stored, &spent), Some(3_450));
+        assert_eq!(floor_fee_of_many(&stored, &spent), Some(3_450));
+        // On the coin of one of them the other stays, and what spends from both goes.
+        assert_eq!(floor_fee_of_many(&stored, &[coin(0)]), Some(1_450));
+        assert_eq!(floor_fee_of_many(&stored, &[coin(1)]), Some(2_450));
     }
 
     /// The most any mempool asks, by trying every set of the stored transactions: a set
@@ -1232,7 +1314,13 @@ mod tests {
             }
             let spent: Vec<OutPoint> = (0..5u32).filter(|_| dice.below(2) == 0).map(coin).collect();
             let exact = exact(&stored, &spent);
-            let asked = floor_fee(&stored, &spent).unwrap_or(0);
+            // Few enough to try every mempool: exact.
+            assert_eq!(
+                floor_fee(&stored, &spent).unwrap_or(0),
+                exact,
+                "seed {seed}"
+            );
+            let asked = floor_fee_of_many(&stored, &spent).unwrap_or(0);
             assert!(
                 asked >= exact,
                 "seed {seed}: asks {asked}, a mempool can hold {exact}"
@@ -1269,7 +1357,7 @@ mod tests {
             }
             let spent: Vec<OutPoint> = (0..payments).map(coin).collect();
             assert_eq!(
-                floor_fee(&stored, &spent),
+                floor_fee_of_many(&stored, &spent),
                 Some(exact(&stored, &spent)),
                 "seed {seed}"
             );
