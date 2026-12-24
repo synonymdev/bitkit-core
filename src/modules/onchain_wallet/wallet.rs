@@ -39,7 +39,7 @@ mod send;
 pub(super) mod send_for_test {
     pub(in super::super) use super::send::{
         cpfp_child_rate, left_to_lift, rate_from_btc_per_kvb, Ancestor, VerifyForTest,
-        MAX_FEE_RATE_SAT_PER_KWU, MIN_FEE_RATE_SAT_PER_KWU,
+        MAX_FEE_RATE_SAT_PER_KWU, MAX_LOOKUPS_PER_SYNC, MIN_FEE_RATE_SAT_PER_KWU,
     };
 }
 

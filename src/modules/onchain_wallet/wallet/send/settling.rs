@@ -100,14 +100,18 @@ impl OnchainWallet {
         twice
     }
 
-    /// Takes out of every account, once, each stored transaction that is in no block, that
-    /// the server did not list in this sync, and that
+    /// Takes out of every account each stored transaction that is in no block, that the
+    /// server did not list in this sync, and that
     ///
     /// - is tracked and the server lost (`lost`),
     /// - is tracked and was dropped before: nothing but a listing brings it back, or
     /// - the wallets did not count before the sync, tracked or retired: one that another
-    ///   transaction of the wallet stands in front of, which would count again when that
-    ///   one is dropped, with no server having it.
+    ///   transaction of the wallet stands in front of, which counts again when that one
+    ///   is taken out, with no server having it.
+    ///
+    /// Taking one out can make another count again, so this is repeated until a pass
+    /// takes nothing out. Every pass takes at least one transaction out for good, which
+    /// ends it.
     ///
     /// Which stored transactions count is decided from the server's answers, not from
     /// what the wallets fall back to. One a counted child keeps in the wallets stays
@@ -118,47 +122,52 @@ impl OnchainWallet {
         lost: &HashSet<Txid>,
         counted_before: &HashSet<Txid>,
     ) {
-        let view = Counted::new(&state.aggregate);
-        let tracked = state
-            .sends
-            .broadcasts
-            .values()
-            .filter(|row| {
-                lost.contains(&row.txid)
-                    || row.state == OnchainBroadcastState::Dropped
-                    || (!counted_before.contains(&row.txid) && view.is_pending(&row.txid))
-            })
-            .map(|row| row.txid);
-        let retired = state
-            .sends
-            .retired
-            .keys()
-            .filter(|txid| !counted_before.contains(*txid))
-            .copied();
-        let mut out: Vec<(Txid, u64)> = tracked
-            .chain(retired)
-            .filter(|txid| !observed.contains(txid) && view.confirmed_height(txid).is_none())
-            .filter_map(|txid| {
-                // Only where an account still holds it as not dropped.
-                state
-                    .aggregate
-                    .wallets()
-                    .values()
-                    .filter_map(|wallet| {
-                        let seen = wallet.tx_graph().get_tx_node(txid)?.last_seen?;
-                        let gone = wallet
-                            .tx_graph()
-                            .get_last_evicted(txid)
-                            .is_some_and(|evicted| evicted >= seen);
-                        (!gone).then_some(seen)
-                    })
-                    .max()
-                    .map(|seen| (txid, seen))
-            })
-            .collect();
-        out.sort();
-        for (txid, seen) in out {
-            Self::evict(state, txid, seen);
+        loop {
+            let view = Counted::new(&state.aggregate);
+            let tracked = state
+                .sends
+                .broadcasts
+                .values()
+                .filter(|row| {
+                    lost.contains(&row.txid)
+                        || row.state == OnchainBroadcastState::Dropped
+                        || (!counted_before.contains(&row.txid) && view.is_pending(&row.txid))
+                })
+                .map(|row| row.txid);
+            let retired = state
+                .sends
+                .retired
+                .keys()
+                .filter(|txid| !counted_before.contains(*txid))
+                .copied();
+            let mut out: Vec<(Txid, u64)> = tracked
+                .chain(retired)
+                .filter(|txid| !observed.contains(txid) && view.confirmed_height(txid).is_none())
+                .filter_map(|txid| {
+                    // Only where an account still holds it as not dropped.
+                    state
+                        .aggregate
+                        .wallets()
+                        .values()
+                        .filter_map(|wallet| {
+                            let seen = wallet.tx_graph().get_tx_node(txid)?.last_seen?;
+                            let gone = wallet
+                                .tx_graph()
+                                .get_last_evicted(txid)
+                                .is_some_and(|evicted| evicted >= seen);
+                            (!gone).then_some(seen)
+                        })
+                        .max()
+                        .map(|seen| (txid, seen))
+                })
+                .collect();
+            if out.is_empty() {
+                return;
+            }
+            out.sort();
+            for (txid, seen) in out {
+                Self::evict(state, txid, seen);
+            }
         }
     }
 

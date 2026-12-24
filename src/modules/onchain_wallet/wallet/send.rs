@@ -76,7 +76,7 @@ pub(super) const DEFAULT_UNKNOWN_DISMISS_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 const CONFIRMATIONS_KEPT: u32 = 6;
 /// How many tracked transactions one sync asks the server about. The others wait for the
 /// next sync, which starts where this one ended.
-pub(super) const MAX_LOOKUPS_PER_SYNC: usize = 20;
+pub(in super::super) const MAX_LOOKUPS_PER_SYNC: usize = 20;
 /// How far back a chain of transactions the wallets do not count is followed.
 const MAX_UNCOUNTED_ANCESTORS: usize = 64;
 /// How many unconfirmed ancestors of a parent a CPFP rate looks at. Nodes relay at most 25.
