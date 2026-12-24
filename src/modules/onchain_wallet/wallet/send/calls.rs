@@ -335,9 +335,10 @@ impl OnchainWallet {
 
     #[cfg(test)]
     /// Makes the misses the syncs recorded `secs` older, as if that time had passed. A
-    /// stopped wallet has none.
+    /// stopped wallet has none. A write that a test makes fail goes out with the next one:
+    /// the rows in memory are older all the same.
     pub(in super::super::super) fn age_misses_for_test(&self, secs: u64) {
-        let aged = self.with_state(|state| {
+        let _ = self.with_state(|state| {
             let writes = state
                 .sends
                 .broadcasts
@@ -352,10 +353,6 @@ impl OnchainWallet {
                 .collect();
             Self::commit(state, writes, Vec::new())
         });
-        assert!(matches!(
-            aged,
-            Ok(()) | Err(OnchainWalletError::WalletStopped)
-        ));
     }
 
     #[cfg(test)]
