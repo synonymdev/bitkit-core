@@ -485,7 +485,9 @@ leave it out, and a call that names it fails with `AccountNotRegistered`. A new 
 the address such an entry pays cannot share a coin with it, and fails with
 `UnsettledBroadcastPaysAddress` or `DroppedBroadcastPaysAddress` until the entry is
 settled, sent again or dismissed. Adding the type or account again shows it as it is, and
-it is unloaded after the sync that finds no entry needing it.
+it is unloaded after the sync that finds no entry needing it. A dismissed entry needs
+none: while its account is not loaded, a server that lists the dismissed transaction
+again does not bring it back.
 
 ### One payment, paid once
 

@@ -353,6 +353,14 @@ async fn a_dropped_send_of_a_hidden_account_can_be_dismissed() {
             .await
             .unwrap();
         assert_eq!(pending(&wallet).await, vec![]);
+        // Nothing is left to settle: the account is unloaded, and stays so when the
+        // wallet is opened again without it.
+        assert_eq!(wallet.loaded_accounts_for_test(), 2);
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(wallet.loaded_accounts_for_test(), 1);
+        let (_copy, twin) = open_copy_of(dir.path(), &chain);
+        assert_eq!(twin.loaded_accounts_for_test(), 1);
+        twin.clone().stop().await.unwrap();
         pay_the_same_address(&wallet).await.unwrap();
         give_back(&wallet).await;
 
