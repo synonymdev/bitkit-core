@@ -362,8 +362,8 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   a moment: one sync against it frees no coin, and neither do two right after each other,
   as when the app comes to the foreground and the user refreshes. The first
   miss is kept until the server lists the transaction again or the wallet drops it, also
-  through syncs that did not ask about it. A broadcast or rebroadcast of the transaction
-  that the server accepts forgets it, and `set_electrum_server` with another server
+  through syncs that did not ask about it. A rebroadcast of the transaction forgets it,
+  whatever its answer, and `set_electrum_server` with another server
   forgets every miss: what one server lacks says nothing of the next. Its time is stored
   with the entry, so the second miss can come in a later session of the app: a wallet
   that is only ever open for a moment drops a lost payment too. A wallet that is opened

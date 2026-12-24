@@ -586,9 +586,6 @@ impl OnchainWallet {
                                 wallet.apply_unconfirmed_txs([(Arc::clone(tx), seen)]);
                             }
                             row.state = OnchainBroadcastState::Accepted;
-                            // The server has it now: a sync that missed it before says
-                            // nothing any more.
-                            row.missed_at = None;
                             // What it took the place of is tracked no more: the
                             // transaction it replaced, and a dropped one of the same
                             // payment whose coin it spends.
@@ -858,6 +855,9 @@ impl OnchainWallet {
             let mut row = before.clone();
             row.attempts = row.attempts.saturating_add(1);
             row.last_attempt_at = now_secs();
+            // Whatever the answer, it may be at the server from here on: a sync that
+            // missed it before says nothing any more.
+            row.missed_at = None;
             if row.state == OnchainBroadcastState::Dropped {
                 row.state = OnchainBroadcastState::Unknown;
             }
@@ -900,9 +900,6 @@ impl OnchainWallet {
                             wallet.apply_unconfirmed_txs([(Arc::clone(&tx), seen)]);
                         }
                         row.state = OnchainBroadcastState::Accepted;
-                        // The server has it now: a sync that missed it before says
-                        // nothing any more.
-                        row.missed_at = None;
                         writes.extend(
                             state
                                 .sends
