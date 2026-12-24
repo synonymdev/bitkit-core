@@ -27,12 +27,16 @@ pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
 
 /// Version of the schema below, kept in `PRAGMA user_version`. A later version adds a
 /// migration step in [`Store::migrate`]; a store with a higher version is refused.
-pub(super) const SCHEMA_VERSION: u32 = 1;
+///
+/// Version 1 was the schema of builds from before the first release, which changed
+/// without a new number. No release wrote it and nothing migrates it: such a store is
+/// refused as corrupt, and the app deletes it and scans again.
+pub(super) const SCHEMA_VERSION: u32 = 2;
 
 /// Rows of one account above which a load rewrites them as one.
 const COMPACT_ROWS_ON_LOAD: usize = 32;
 
-const SCHEMA_V1: &str = "
+const SCHEMA: &str = "
     CREATE TABLE wallet_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         network TEXT NOT NULL,
@@ -326,6 +330,12 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(OnchainWalletError::StoreUnsupportedVersion { found: version });
         }
+        // Version 1: see `SCHEMA_VERSION`.
+        if version != 0 && version < SCHEMA_VERSION {
+            return Err(OnchainWalletError::corrupt(
+                "the store was written by a development version of this library",
+            ));
+        }
         if version == 0 {
             let tx = connection
                 .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -344,7 +354,7 @@ impl Store {
                     "unexpected tables in an unversioned store",
                 ));
             }
-            tx.execute_batch(SCHEMA_V1).map_err(sql_error)?;
+            tx.execute_batch(SCHEMA).map_err(sql_error)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                 .map_err(sql_error)?;
             tx.commit().map_err(sql_error)?;

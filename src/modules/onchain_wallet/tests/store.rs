@@ -126,6 +126,23 @@ fn a_store_from_a_newer_version_is_refused() {
 }
 
 #[test]
+fn a_store_from_before_the_first_release_is_corrupt_and_can_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    // Builds from before the first release wrote version 1, with other tables. Nothing
+    // migrates those: the store is refused before a query can fail on a missing column.
+    raw(dir.path())
+        .pragma_update(None, "user_version", 1)
+        .unwrap();
+    assert!(matches!(
+        open_store(dir.path()).err(),
+        Some(OnchainWalletError::StoreCorrupt { .. })
+    ));
+    delete_store(dir.path().to_str().unwrap()).unwrap();
+    open_store(dir.path()).unwrap();
+}
+
+#[test]
 fn a_file_that_is_no_database_is_corrupt_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(STORE_FILE_NAME), vec![0x42; 8192]).unwrap();
