@@ -17,7 +17,7 @@ use super::send::MIN_FEE_RATE_SAT_PER_KWU;
 struct Rival {
     txid: Txid,
     fee: u64,
-    sat_per_kwu: u64,
+    weight: u64,
     inputs: Vec<OutPoint>,
 }
 
@@ -36,7 +36,8 @@ pub(super) struct Floor {
     /// No node holds rivals on these coins that pay more than this together, with the
     /// transactions that spend from them.
     pub fee: u64,
-    /// The highest rate of any of them.
+    /// The highest rate one of them reaches, alone or together with transactions that
+    /// spend from it.
     pub top_sat_per_kwu: u64,
 }
 
@@ -53,6 +54,10 @@ impl Rivals {
     /// all the others. The answer is then higher than needed, never lower.
     const MAX_PEELED: usize = 64;
 
+    /// With more transactions than this spending from a rival, the rate they reach
+    /// together is not searched. The answer is then higher than needed, never lower.
+    const MAX_SEARCHED: usize = 10;
+
     /// From each transaction and its fee. One given twice counts once.
     pub(super) fn new<'a>(transactions: impl Iterator<Item = (&'a Transaction, u64)>) -> Self {
         let mut seen: HashSet<Txid> = HashSet::new();
@@ -65,7 +70,7 @@ impl Rivals {
             rows.push(Rival {
                 txid,
                 fee,
-                sat_per_kwu: rate_of(fee, tx.weight().to_wu()),
+                weight: tx.weight().to_wu(),
                 inputs: tx.input.iter().map(|input| input.previous_output).collect(),
             });
         }
@@ -118,7 +123,16 @@ impl Rivals {
     /// shapes it can be more than any node asks, and is never less.
     ///
     /// Each rival counts with the stored transactions that spend from it: a node pushes
-    /// those out with it, and asks for their fees too.
+    /// those out with it, and asks for their fees too. Of those that share a coin, a
+    /// second version of a child say, a node holds one, and the best paid counts.
+    ///
+    /// The rate to beat is the highest a rival reaches together with any set of those
+    /// transactions a mempool can hold with it: no two of the set share a coin, and each
+    /// has its parents in it. A node before cluster mempool asks for more than the rate
+    /// of each transaction that shares a coin with the new one, a node with it for more
+    /// than the rate of the chunk each of them is mined in, and neither is above this.
+    /// A child alone is no such set: its rate is its parent's concern only together with
+    /// the parent.
     pub(super) fn floor(&self, inputs: impl Iterator<Item = OutPoint>) -> Option<Floor> {
         let direct = self.direct(inputs);
         if direct.is_empty() {
@@ -126,15 +140,15 @@ impl Rivals {
         }
         let is_direct: HashSet<usize> = direct.iter().copied().collect();
         let mut top = 0u64;
+        let mut paid: HashMap<usize, u64> = HashMap::new();
         let mut worth: Vec<u64> = Vec::with_capacity(direct.len());
         for at in &direct {
             let Some(rival) = self.rows.get(*at) else {
                 worth.push(0);
                 continue;
             };
-            let mut fee = rival.fee;
-            top = top.max(rival.sat_per_kwu);
             let mut seen: HashSet<usize> = HashSet::new();
+            let mut descendants: Vec<&Rival> = Vec::new();
             let mut queue = vec![rival.txid];
             while let Some(txid) = queue.pop() {
                 for child in self.children.get(&txid).into_iter().flatten() {
@@ -144,13 +158,21 @@ impl Rivals {
                         continue;
                     }
                     if let Some(descendant) = self.rows.get(*child) {
-                        fee = fee.saturating_add(descendant.fee);
-                        top = top.max(descendant.sat_per_kwu);
+                        descendants.push(descendant);
                         queue.push(descendant.txid);
                     }
                 }
             }
-            worth.push(fee);
+            // In one order, whatever order they were found in.
+            descendants.sort_by_key(|descendant| descendant.txid);
+            let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
+            for (position, descendant) in descendants.iter().enumerate() {
+                for outpoint in &descendant.inputs {
+                    by_coin.entry(*outpoint).or_default().push(position);
+                }
+            }
+            worth.push(self.worth(*at, &is_direct, &mut paid));
+            top = top.max(Self::top_rate(rival, &descendants, &by_coin));
         }
         // From here on a rival is its position in `direct`.
         let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
@@ -169,6 +191,114 @@ impl Rivals {
             fee: Self::most(&all, &worth, &by_coin),
             top_sat_per_kwu: top,
         })
+    }
+
+    /// The most a node gets back for pushing out the rival `at`: its fee, and the most
+    /// the stored transactions that spend from it are worth in one mempool. Those that
+    /// share a coin are never in one, so they count as rivals on one coin do. `paid`
+    /// keeps what was worked out.
+    fn worth(&self, at: usize, is_direct: &HashSet<usize>, paid: &mut HashMap<usize, u64>) -> u64 {
+        if let Some(known) = paid.get(&at) {
+            return *known;
+        }
+        let Some(rival) = self.rows.get(at) else {
+            return 0;
+        };
+        // One that spends a coin of the new transaction itself is counted on its own.
+        let children: Vec<usize> = self
+            .children
+            .get(&rival.txid)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|child| !is_direct.contains(child))
+            .collect();
+        let fees: Vec<u64> = children
+            .iter()
+            .map(|child| self.worth(*child, is_direct, paid))
+            .collect();
+        let mut by_coin: BTreeMap<OutPoint, Vec<usize>> = BTreeMap::new();
+        for (position, child) in children.iter().enumerate() {
+            for outpoint in self
+                .rows
+                .get(*child)
+                .into_iter()
+                .flat_map(|child| &child.inputs)
+            {
+                by_coin.entry(*outpoint).or_default().push(position);
+            }
+        }
+        let all: Vec<usize> = (0..children.len()).collect();
+        let total = rival.fee.saturating_add(Self::most(&all, &fees, &by_coin));
+        paid.insert(at, total);
+        total
+    }
+
+    /// The highest rate `rival` reaches together with a set of `descendants` that a
+    /// mempool can hold with it, the empty set included. `by_coin` has the positions of
+    /// the descendants that spend each coin.
+    fn top_rate(
+        rival: &Rival,
+        descendants: &[&Rival],
+        by_coin: &BTreeMap<OutPoint, Vec<usize>>,
+    ) -> u64 {
+        let alone = rate_of(rival.fee, rival.weight);
+        if descendants.len() > Self::MAX_SEARCHED {
+            // No set reaches more than the best of its members.
+            return descendants
+                .iter()
+                .map(|descendant| rate_of(descendant.fee, descendant.weight))
+                .fold(alone, u64::max);
+        }
+        let place: HashMap<Txid, usize> = descendants
+            .iter()
+            .enumerate()
+            .map(|(position, descendant)| (descendant.txid, position))
+            .collect();
+        // Per descendant, those it shares a coin with and those it spends from.
+        let mut conflicts = vec![0u32; descendants.len()];
+        for spenders in by_coin.values() {
+            for a in spenders {
+                for b in spenders {
+                    if a != b {
+                        if let Some(mask) = conflicts.get_mut(*a) {
+                            *mask |= 1 << b;
+                        }
+                    }
+                }
+            }
+        }
+        let parents: Vec<u32> = descendants
+            .iter()
+            .map(|descendant| {
+                descendant
+                    .inputs
+                    .iter()
+                    .filter_map(|outpoint| place.get(&outpoint.txid))
+                    .fold(0u32, |mask, parent| mask | 1 << parent)
+            })
+            .collect();
+        let mut best = alone;
+        'sets: for set in 1u32..1 << descendants.len() {
+            let mut fee = rival.fee;
+            let mut weight = rival.weight;
+            for (position, descendant) in descendants.iter().enumerate() {
+                if set & 1 << position == 0 {
+                    continue;
+                }
+                let apart = conflicts.get(position).is_some_and(|mask| set & mask == 0);
+                let whole = parents
+                    .get(position)
+                    .is_some_and(|mask| set & mask == *mask);
+                if !apart || !whole {
+                    continue 'sets;
+                }
+                fee = fee.saturating_add(descendant.fee);
+                weight = weight.saturating_add(descendant.weight);
+            }
+            best = best.max(rate_of(fee, weight));
+        }
+        best
     }
 
     /// The most the rivals `members` can pay together in one mempool, or more.
@@ -479,11 +609,199 @@ mod tests {
         let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
         let floor = rivals.floor([coin(0)].into_iter()).unwrap();
         assert_eq!(floor.fee, 141 + 6_570 + 30);
-        // The rate to beat is the highest of them all.
+        // The rate to beat is what the parent reaches with its child, which is below the
+        // child's own: a node weighs the child together with the parent it needs.
+        let weight = |at: usize| stored[at].0.weight().to_wu();
+        let with_child = rate_of(141 + 6_570, weight(0) + weight(1));
+        assert_eq!(floor.top_sat_per_kwu, with_child);
+        assert!(with_child < rate_of(6_570, weight(1)));
+        // The grandchild pays less than that and would lower it.
+        assert!(with_child > rate_of(141 + 6_570 + 30, weight(0) + weight(1) + weight(2)));
+    }
+
+    #[test]
+    fn a_rival_alone_sets_the_rate_when_what_spends_from_it_pays_less() {
+        let parent = tx(&[coin(0)], 0);
+        let child = tx(&[OutPoint::new(parent.compute_txid(), 0)], 1);
+        let stored = [(parent, 9_000), (child, 150)];
+        let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+        let floor = rivals.floor([coin(0)].into_iter()).unwrap();
+        assert_eq!(floor.fee, 9_150);
         assert_eq!(
             floor.top_sat_per_kwu,
-            rate_of(6_570, stored[1].0.weight().to_wu())
+            rate_of(9_000, stored[0].0.weight().to_wu())
         );
+    }
+
+    #[test]
+    fn versions_of_a_child_count_once_the_best_paid() {
+        // A parent and five versions of the child that paid for it, each on the
+        // parent's one output: a node holds one of them.
+        let parent = tx(&[coin(0)], 0);
+        let output = OutPoint::new(parent.compute_txid(), 0);
+        let mut stored = vec![(parent, 141)];
+        for version in 1..=5u64 {
+            stored.push((tx(&[output], version), 1_095 * version));
+        }
+        let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+        let floor = rivals.floor([coin(0)].into_iter()).unwrap();
+        assert_eq!(floor.fee, 141 + 5_475);
+        assert_eq!(floor.fee, exact(&stored, &[coin(0)]));
+        // The rate is that of the parent with the best paid version, not with all five.
+        let weight = |at: usize| stored[at].0.weight().to_wu();
+        assert_eq!(
+            floor.top_sat_per_kwu,
+            rate_of(141 + 5_475, weight(0) + weight(5))
+        );
+        // A grandchild on the fourth version counts with that version only.
+        let grandchild = tx(&[OutPoint::new(stored[4].0.compute_txid(), 0)], 9);
+        stored.push((grandchild, 2_000));
+        assert_eq!(floor_fee(&stored, &[coin(0)]), Some(141 + 4_380 + 2_000));
+        assert_eq!(
+            floor_fee(&stored, &[coin(0)]),
+            Some(exact(&stored, &[coin(0)]))
+        );
+    }
+
+    #[test]
+    fn a_child_that_spends_a_coin_of_the_new_transaction_counts_once() {
+        // The child spends the parent's output and a coin of the wallet. A transaction
+        // on both coins pushes out the two, and pays for each once.
+        let parent = tx(&[coin(0)], 0);
+        let child = tx(&[OutPoint::new(parent.compute_txid(), 0), coin(1)], 1);
+        let stored = [(parent, 400), (child, 2_500)];
+        assert_eq!(floor_fee(&stored, &[coin(0), coin(1)]), Some(2_900));
+        assert_eq!(exact(&stored, &[coin(0), coin(1)]), 2_900);
+        assert_eq!(floor_fee(&stored, &[coin(0)]), Some(2_900));
+        assert_eq!(floor_fee(&stored, &[coin(1)]), Some(2_500));
+    }
+
+    /// The highest rate a transaction that shares a coin with `inputs` reaches in any
+    /// mempool, together with any set of the transactions there that spend from it which
+    /// holds the parents of its members.
+    fn exact_rate(stored: &[(Transaction, u64)], inputs: &[OutPoint]) -> u64 {
+        let txids: Vec<Txid> = stored.iter().map(|(tx, _)| tx.compute_txid()).collect();
+        let spends = |at: usize| -> Vec<OutPoint> {
+            stored[at]
+                .0
+                .input
+                .iter()
+                .map(|input| input.previous_output)
+                .collect()
+        };
+        let parents = |at: usize| -> Vec<usize> {
+            spends(at)
+                .iter()
+                .filter_map(|coin| txids.iter().position(|txid| *txid == coin.txid))
+                .collect()
+        };
+        let mut best = 0u64;
+        for set in 1u32..(1 << stored.len()) {
+            let members: Vec<usize> = (0..stored.len())
+                .filter(|at| set & (1 << at) != 0)
+                .collect();
+            let apart = members.iter().all(|a| {
+                members
+                    .iter()
+                    .all(|b| a == b || !spends(*a).iter().any(|coin| spends(*b).contains(coin)))
+            });
+            // One member shares a coin with the new transaction, and every other one
+            // descends from it through members.
+            let roots: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|member| spends(*member).iter().any(|coin| inputs.contains(coin)))
+                .collect();
+            if !apart || roots.is_empty() {
+                continue;
+            }
+            for root in roots {
+                let whole = members.iter().all(|member| {
+                    *member == root
+                        || (!parents(*member).is_empty()
+                            && parents(*member)
+                                .iter()
+                                .all(|parent| members.contains(parent)))
+                });
+                let mut reached: HashSet<usize> = HashSet::from([root]);
+                loop {
+                    let more: Vec<usize> = members
+                        .iter()
+                        .copied()
+                        .filter(|member| !reached.contains(member))
+                        .filter(|member| parents(*member).iter().any(|p| reached.contains(p)))
+                        .collect();
+                    if more.is_empty() {
+                        break;
+                    }
+                    reached.extend(more);
+                }
+                if !whole || reached.len() != members.len() {
+                    continue;
+                }
+                let fee: u64 = members.iter().map(|at| stored[*at].1).sum();
+                let weight: u64 = members
+                    .iter()
+                    .map(|at| stored[*at].0.weight().to_wu())
+                    .sum();
+                best = best.max(rate_of(fee, weight));
+            }
+        }
+        best
+    }
+
+    #[test]
+    fn the_rate_asked_is_never_below_what_a_transaction_reaches_with_what_spends_from_it() {
+        let mut above = 0;
+        let mut with_descendants = 0;
+        for seed in 1..=3_000u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            let count = 1 + dice.below(9) as usize;
+            let mut stored: Vec<(Transaction, u64)> = Vec::new();
+            for salt in 0..count {
+                let mut inputs: Vec<OutPoint> = Vec::new();
+                for _ in 0..=dice.below(2) {
+                    let outpoint = if !stored.is_empty() && dice.below(2) == 0 {
+                        let parent = dice.below(stored.len() as u64) as usize;
+                        OutPoint::new(stored[parent].0.compute_txid(), 0)
+                    } else {
+                        coin(dice.below(4) as u32)
+                    };
+                    if !inputs.contains(&outpoint) {
+                        inputs.push(outpoint);
+                    }
+                }
+                stored.push((tx(&inputs, salt as u64), 100 + dice.below(5_000)));
+            }
+            let spent: Vec<OutPoint> = (0..4u32).filter(|_| dice.below(2) == 0).map(coin).collect();
+            let rivals = Rivals::new(stored.iter().map(|(tx, fee)| (tx, *fee)));
+            let Some(floor) = rivals.floor(spent.iter().copied()) else {
+                continue;
+            };
+            let exact = exact_rate(&stored, &spent);
+            assert!(
+                floor.top_sat_per_kwu >= exact,
+                "seed {seed}: asks {}, a transaction reaches {exact}",
+                floor.top_sat_per_kwu
+            );
+            // Never above the best rate of any single stored transaction either.
+            let single = stored
+                .iter()
+                .map(|(tx, fee)| rate_of(*fee, tx.weight().to_wu()))
+                .max()
+                .unwrap();
+            assert!(floor.top_sat_per_kwu <= single, "seed {seed}");
+            if floor.top_sat_per_kwu > exact {
+                above += 1;
+            }
+            if stored.len() > 3 {
+                with_descendants += 1;
+            }
+        }
+        // It is that rate, except where a transaction descends from the rival through
+        // one that is counted on its own.
+        assert!(with_descendants > 1_500, "{with_descendants}");
+        assert!(above < 300, "{above}");
     }
 
     #[test]

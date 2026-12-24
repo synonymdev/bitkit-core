@@ -551,7 +551,7 @@ async fn a_replacement_pays_for_what_was_spent_from_the_one_it_replaces() {
     assert_eq!(rows(&wallet), "dropped:cpfp:1,dropped:send:1");
 
     // A node that kept them drops the child with the parent, and asks a replacement of
-    // the parent for the fees of both, at a rate above the child's.
+    // the parent for the fees of both. The child's own rate is not one to beat.
     let min = min_rate(
         wallet
             .clone()
@@ -560,7 +560,7 @@ async fn a_replacement_pays_for_what_was_spent_from_the_one_it_replaces() {
             .unwrap_err(),
     );
     let child_rate = child_fee * 1000 / child_tx.weight().to_wu();
-    assert!(min > child_rate + 250);
+    assert!(min < child_rate);
     accepted(
         &wallet
             .clone()
@@ -816,4 +816,226 @@ async fn a_retired_fee_bump_that_lost_to_a_block_is_no_rival_from_that_block_on(
         chain.mine();
         wallet.clone().sync().await.unwrap();
     }
+}
+
+/// A payment at 1 sat/vB from `coins` and a child at `child_rate`, both lost by the
+/// server and dropped by the wallet. Returns the two transactions with their fees.
+async fn a_lost_parent_and_child(
+    wallet: &Arc<OnchainWallet>,
+    chain: &FakeChain,
+    amount: u64,
+    child_rate: OnchainFeeRate,
+) -> ((Transaction, u64), (Transaction, u64)) {
+    wallet.set_eviction_grace_for_test(0);
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), amount, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let parent_tx = chain.last_broadcast();
+    accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(child_rate), None)
+            .await
+            .unwrap(),
+    );
+    let child_tx = chain.last_broadcast();
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(wallet), "dropped:send:1,dropped:cpfp:1");
+    let fees = (fee_of(chain, &parent_tx), fee_of(chain, &child_tx));
+    ((parent_tx, fees.0), (child_tx, fees.1))
+}
+
+#[tokio::test]
+async fn a_lost_parent_is_replaced_at_the_rate_it_reached_with_its_child() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[10_000_000]).await;
+    let ((parent, parent_fee), (child, child_fee)) =
+        a_lost_parent_and_child(&wallet, &chain, 50_000, rate(100)).await;
+    let txid = parent.compute_txid().to_string();
+    let child_rate = child_fee * 1000 / child.weight().to_wu();
+    let package =
+        (parent_fee + child_fee) * 1000 / (parent.weight().to_wu() + child.weight().to_wu());
+    assert!(child_rate > 2 * package);
+
+    // The replacement pushes out both, so it pays for both and for its own relay. That
+    // is more than the rate the two reached together asks, and it is all a node asks:
+    // the child's own rate, which is higher, is not a rate to beat.
+    let min = min_rate(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(txid.clone(), rate(3))
+            .await
+            .unwrap_err(),
+    );
+    assert!(min < child_rate, "{min} against the child's {child_rate}");
+    let prepared = wallet
+        .clone()
+        .prepare_bump_fee_by_rbf(txid.clone(), kwu(min))
+        .await
+        .unwrap();
+    let needed = parent_fee + child_fee + prepared.weight_units().div_ceil(4);
+    assert!(prepared.mining_fee_sats() >= needed);
+    assert!(
+        prepared.mining_fee_sats() <= needed + 1,
+        "{} for {needed}",
+        prepared.mining_fee_sats()
+    );
+    prepared.cancel().await.unwrap();
+    // One below is refused with the same rate.
+    assert_eq!(
+        min_rate(
+            wallet
+                .clone()
+                .bump_fee_by_rbf(txid, kwu(min - 1))
+                .await
+                .unwrap_err()
+        ),
+        min
+    );
+}
+
+#[tokio::test]
+async fn a_heavy_lost_parent_is_not_asked_for_the_rate_of_the_child_that_lifted_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000u64; 20]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // A payment from all twenty coins at 1 sat/vB, and the child the wallet proposes
+    // for the two to reach 20 sat/vB together.
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 1_900_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let parent_tx = chain.last_broadcast();
+    let child_rate = wallet
+        .clone()
+        .calculate_cpfp_fee_rate_for_target(parent.to_string(), rate(20), None)
+        .await
+        .unwrap();
+    assert!(child_rate.sat_per_kwu > 60_000);
+    accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(child_rate), None)
+            .await
+            .unwrap(),
+    );
+    let child_tx = chain.last_broadcast();
+    let both = fee_of(&chain, &parent_tx) + fee_of(&chain, &child_tx);
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+
+    // The two reached 20 sat/vB. At 25 a transaction as heavy as the parent is made: a
+    // fee bump of it, and a send of everything.
+    let bump = wallet
+        .clone()
+        .prepare_bump_fee_by_rbf(parent.to_string(), rate(25))
+        .await
+        .unwrap();
+    assert!(bump.mining_fee_sats() >= both + bump.weight_units().div_ceil(4));
+    bump.cancel().await.unwrap();
+    let everything = wallet
+        .clone()
+        .quote_send_all(address_of(0x77), rate(25), None)
+        .await
+        .unwrap();
+    assert!(everything.fee_sats >= both);
+    assert_eq!(everything.left_out_inputs, 0);
+    // A payment that needs half the coins is lighter, and pays the fees of the two at a
+    // higher rate, which is still far below the child's.
+    let pay = |rate: OnchainFeeRate| {
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 1_000_000, rate, None)
+    };
+    let min = min_rate(pay(rate(25)).await.unwrap_err());
+    assert!(min < 12_000, "{min}");
+    let fee = pay(kwu(min)).await.unwrap();
+    assert!((both..both + 1_000).contains(&fee), "{fee} for {both}");
+    // At 20 it is refused: it has to pay for its own relay on top of the two.
+    let min = min_rate(
+        wallet
+            .clone()
+            .quote_send_all(address_of(0x77), rate(20), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!((5_250..6_000).contains(&min), "{min}");
+}
+
+#[tokio::test]
+async fn lost_versions_of_a_child_count_once_for_the_replacement_of_their_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[10_000_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 50_000, rate(1), None)
+            .await
+            .unwrap(),
+    );
+    let parent_fee = fee_of(&chain, &chain.last_broadcast());
+    // A child at 10 sat/vB, bumped four times up to 50.
+    let mut child = accepted(
+        &wallet
+            .clone()
+            .accelerate_by_cpfp(parent.to_string(), Some(rate(10)), None)
+            .await
+            .unwrap(),
+    );
+    let mut fees = vec![fee_of(&chain, &chain.last_broadcast())];
+    for step in 1..=4u64 {
+        child = accepted(
+            &wallet
+                .clone()
+                .bump_fee_by_rbf(child.to_string(), rate(10 + 10 * step))
+                .await
+                .unwrap(),
+        );
+        fees.push(fee_of(&chain, &chain.last_broadcast()));
+    }
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+
+    // A node holds one version of the child. The replacement of the parent pays for the
+    // parent, the best paid version and its own relay.
+    let best = *fees.iter().max().unwrap();
+    assert!(fees.iter().sum::<u64>() > 2 * best);
+    let min = min_rate(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(parent.to_string(), rate(3))
+            .await
+            .unwrap_err(),
+    );
+    let prepared = wallet
+        .clone()
+        .prepare_bump_fee_by_rbf(parent.to_string(), kwu(min))
+        .await
+        .unwrap();
+    let needed = parent_fee + best + prepared.weight_units().div_ceil(4);
+    assert!(prepared.mining_fee_sats() >= needed);
+    assert!(
+        prepared.mining_fee_sats() <= needed + 1,
+        "{} for {needed}",
+        prepared.mining_fee_sats()
+    );
+    prepared.cancel().await.unwrap();
 }
