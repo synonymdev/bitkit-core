@@ -1487,7 +1487,7 @@ impl OnchainWallet {
                 }
             }
             let lost = self.lost_twice(state, lost, &seen, tip);
-            let counted_before = state.sends.retired_counted(&state.aggregate);
+            let counted_before = state.sends.counted(&state.aggregate);
             // What the server said of a transaction before this wallet replaced it, or
             // sent another in its place, is out of date.
             let outdated = Self::outdated_by_sends(state, &tracked, &fetched);

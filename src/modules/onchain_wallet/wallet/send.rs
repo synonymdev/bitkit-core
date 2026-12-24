@@ -77,6 +77,9 @@ pub(super) const MAX_LOOKUPS_PER_SYNC: usize = 20;
 const MAX_UNCOUNTED_ANCESTORS: usize = 64;
 /// How many unconfirmed ancestors of a parent a CPFP rate looks at. Nodes relay at most 25.
 const MAX_PACKAGE_ANCESTORS: usize = 25;
+/// How often a sync works the rows out again after taking a transaction out brought
+/// another one back.
+const MAX_SETTLE_ROUNDS: usize = 8;
 /// How often a replacement's minimum rate is worked out again before it is named.
 const MAX_RATE_ROUNDS: usize = 16;
 const MAX_FEE_TARGETS: usize = 32;
@@ -237,13 +240,13 @@ impl SendBook {
         self.unreported.truncate(mark.unreported);
     }
 
-    /// The retired transactions the wallets count as pending: ones a server listed again
-    /// after they were replaced or dismissed.
-    pub(super) fn retired_counted(&self, aggregate: &Aggregate) -> HashSet<Txid> {
+    /// The stored transactions, tracked or retired, that the wallets count now.
+    pub(super) fn counted(&self, aggregate: &Aggregate) -> HashSet<Txid> {
         let view = Counted::new(aggregate);
-        self.retired
+        self.broadcasts
             .keys()
-            .filter(|txid| view.is_pending(txid))
+            .chain(self.retired.keys())
+            .filter(|txid| view.counts(txid))
             .copied()
             .collect()
     }
@@ -3727,10 +3730,12 @@ impl OnchainWallet {
     /// - Replaced by a fee bump the server took: the row is retired.
     /// - Retired, and counted again: a wallet falls back to a replaced transaction when
     ///   its replacement is dropped. Listed by the server, it is tracked again, a dismissed
-    ///   one too. One that came back in this pass without the server listing it is taken
-    ///   out of every account. `counted_before` are the retired transactions the wallets
-    ///   counted before the pass, which stay: `None` when the pass dropped nothing, as
-    ///   when a wallet is opened.
+    ///   one too.
+    /// - Counted again in this pass without the server listing it, tracked or retired:
+    ///   taken out of every account, and a tracked one is `Dropped`. So is a tracked one
+    ///   the server lost, and one that was dropped before. `counted_before` are the
+    ///   stored transactions the wallets counted before the pass: `None` when the pass
+    ///   is no sync, as when a wallet is opened, which takes nothing out.
     pub(super) fn settle_broadcasts(
         &self,
         state: &mut WalletState,
@@ -3748,53 +3753,89 @@ impl OnchainWallet {
                 .max()
                 .unwrap_or(0)
         };
-        // Each eviction can bring back the one before it: a bump of a bump falls back to
-        // the first bump, then to the original.
-        let evict_fallen_back = |state: &mut WalletState| {
+        // Which stored transactions count is decided here from the server's answers, not
+        // from what the wallets fall back to. Taking a transaction out brings back the one
+        // it replaced: a bump of a bump falls back to the first bump, then to the
+        // original. The wallets then count that one, and the server said nothing for it
+        // in this pass. A pending stored transaction the server does not list is taken
+        // out when
+        //
+        // - it is tracked and the server lost it (`lost`),
+        // - it is tracked and was dropped before: nothing but a listing brings it back,
+        // - the wallets did not count it before this pass, tracked or retired.
+        //
+        // One a counted child keeps in the wallets stays, and is not tried twice. A pass
+        // that is no sync (`counted_before` is `None`) takes nothing out.
+        let drop_unlisted = |state: &mut WalletState| {
             let Some(counted_before) = counted_before else {
                 return;
             };
-            // One that a counted child keeps in the wallets stays counted, and is not
-            // tried twice.
             let mut tried: HashSet<Txid> = HashSet::new();
             loop {
-                let fallen_back: Vec<Txid> = {
+                let found: Vec<Txid> = {
                     let view = Counted::new(&state.aggregate);
-                    let mut found: Vec<Txid> = state
+                    let tracked = state
+                        .sends
+                        .broadcasts
+                        .values()
+                        .filter(|row| {
+                            lost.contains(&row.txid)
+                                || (!row.confirmed
+                                    && !observed.contains(&row.txid)
+                                    && (row.state == OnchainBroadcastState::Dropped
+                                        || !counted_before.contains(&row.txid)))
+                        })
+                        .map(|row| row.txid);
+                    let retired = state
                         .sends
                         .retired
                         .keys()
-                        .filter(|txid| view.is_pending(txid) && !observed.contains(*txid))
-                        .filter(|txid| !counted_before.contains(*txid))
-                        .filter(|txid| !tried.contains(*txid))
-                        .copied()
+                        .filter(|txid| !observed.contains(*txid) && !counted_before.contains(*txid))
+                        .copied();
+                    let mut found: Vec<Txid> = tracked
+                        .chain(retired)
+                        .filter(|txid| view.is_pending(txid) && !tried.contains(txid))
                         .collect();
                     found.sort();
                     found
                 };
-                if fallen_back.is_empty() {
+                if found.is_empty() {
                     break;
                 }
-                for txid in fallen_back {
+                for txid in found {
                     let seen = last_seen(state, txid);
                     Self::evict(state, txid, seen);
                     tried.insert(txid);
                 }
             }
         };
-        evict_fallen_back(state);
-        let writes = Self::settle_writes(state, observed, lost);
         // A transaction can be out of one account and still count in another that never
-        // saw what displaced it. Dropped, it is out of all of them.
-        for write in &writes {
-            if let BroadcastWrite::Put(row) = write {
-                if row.state == OnchainBroadcastState::Dropped && !row.conflicted {
-                    let seen = last_seen(state, row.txid);
-                    Self::evict(state, row.txid, seen);
+        // saw what displaced it. Dropped, it is out of all of them, which can bring
+        // another one back: the rows are worked out again until nothing comes back.
+        let mut writes;
+        let mut rounds = 0;
+        loop {
+            drop_unlisted(state);
+            writes = Self::settle_writes(state, observed, lost);
+            let before = state.sends.counted(&state.aggregate);
+            for write in &writes {
+                if let BroadcastWrite::Put(row) = write {
+                    if row.state == OnchainBroadcastState::Dropped && !row.conflicted {
+                        let seen = last_seen(state, row.txid);
+                        Self::evict(state, row.txid, seen);
+                    }
                 }
             }
+            rounds += 1;
+            let came_back = state
+                .sends
+                .counted(&state.aggregate)
+                .iter()
+                .any(|txid| !before.contains(txid));
+            if !came_back || rounds >= MAX_SETTLE_ROUNDS {
+                break;
+            }
         }
-        evict_fallen_back(state);
         Self::commit(state, writes, Vec::new())
     }
 
