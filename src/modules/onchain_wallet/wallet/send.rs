@@ -3453,8 +3453,10 @@ impl OnchainWallet {
     /// delete or retire the row, in one stored write. A tracked transaction that the
     /// wallets counted only through this one, one that a sync found the server without
     /// while its child was on the way, is marked dropped in the same write. `Err` means
-    /// nothing changed: the transactions count as they did and the rows are as they were,
-    /// in memory and in the store.
+    /// the rows are as they were, in memory and in the store, and a transaction the
+    /// wallets counted counts again. One that was not counted, because it stood behind
+    /// another transaction, keeps its eviction staged: putting it back would put it in
+    /// front of that one. Its row stays, and the next sync marks it dropped.
     fn take_back(
         state: &mut WalletState,
         row: &BroadcastRow,

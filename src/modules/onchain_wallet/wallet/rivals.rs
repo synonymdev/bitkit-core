@@ -2,10 +2,10 @@
 //! earlier that spend the same coins. Nothing here reads the wallets.
 //!
 //! A node that kept one of those takes a transaction spending one of its coins only as a
-//! replacement: at a higher rate than each transaction it pushes out, and with a fee of at
-//! least theirs together plus 1 sat/vB for its own relay (BIP 125 rules 3 and 4). The
-//! wallet does not know which of them a node holds, so it asks for the most any node
-//! could ask.
+//! replacement: with a fee of at least theirs together plus 1 sat/vB for its own relay
+//! (BIP 125 rules 3 and 4), and at a higher rate than each transaction that shares a coin
+//! with it, which is Bitcoin Core's rule and not one of BIP 125. The wallet does not know
+//! which of them a node holds, so it asks for the most any node could ask, or more.
 //!
 //! Rates are compared as a node compares them: the fee over the size in virtual bytes,
 //! which is a quarter of the weight rounded up, in sat per 1000 of them rounded down.
