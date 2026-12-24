@@ -2124,97 +2124,154 @@ impl OnchainWallet {
                 // The best set among `pool`, or whether coins that would have covered the
                 // amount were passed over for the unconfirmed chain before them.
                 let pay_from = |pool: Vec<&Offer>| -> Result<(Vec<Coin>, Plan), bool> {
-                    let mut order = pool.clone();
-                    order.sort_by_key(|offer| {
-                        let coin = &offer.candidate.coin;
-                        (
-                            offer.contested,
-                            place.get(&coin.outpoint).copied().unwrap_or(0),
-                            std::cmp::Reverse(coin.effective_value(rate)),
-                            coin.outpoint,
-                        )
-                    });
-                    let mut order = order.into_iter();
-                    let mut chain = Chain::new(&view);
-                    if chain.take_all(&forced).is_err() {
+                    if Chain::new(&view).take_all(&forced).is_err() {
                         return Err(true);
                     }
-                    let mut inputs = forced.clone();
-                    let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
-                    let mut passed_over = 0u64;
-                    // The transactions whose unconfirmed outputs were taken from the pool,
-                    // kept when the set can have a rival on it.
-                    let replaces = !forced.is_empty() || pool.iter().any(|offer| offer.contested);
-                    let mut unconfirmed_parents: Vec<Txid> = Vec::new();
-                    // The first set that pays the amount, kept in case no larger one
-                    // pays what the rivals on its coins ask either.
-                    let mut short_of_rivals: Option<(Vec<Coin>, Plan)> = None;
-                    let by_value = loop {
-                        // No layout pays more than its inputs hold.
-                        if value >= amount_sats {
-                            if let Ok(plan) = layout(&inputs) {
-                                let reach = Self::funds_reach(
-                                    &rivals,
-                                    &view,
-                                    &inputs,
-                                    rate,
-                                    &plan,
-                                    &|rate| {
-                                        build::plan(
-                                            &inputs,
-                                            &payments,
-                                            Remainder::Change(&change_script),
-                                            change_at,
-                                            rate,
-                                        )
-                                    },
-                                );
-                                if reach {
-                                    break Some((inputs, plan));
-                                }
-                                if short_of_rivals.is_none() {
-                                    short_of_rivals = Some((inputs.clone(), plan));
-                                }
-                            }
+                    // The coins of `among` that bring most after their own fee, as few
+                    // as pay the amount, with what they hold and what the coins passed
+                    // over for the chain before them hold.
+                    let most_first = |among: &[&Offer]| -> (Option<(Vec<Coin>, Plan)>, u64, u64) {
+                        let mut order = among.to_vec();
+                        order.sort_by_key(|offer| {
+                            let coin = &offer.candidate.coin;
+                            (
+                                offer.contested,
+                                place.get(&coin.outpoint).copied().unwrap_or(0),
+                                std::cmp::Reverse(coin.effective_value(rate)),
+                                coin.outpoint,
+                            )
+                        });
+                        let mut order = order.into_iter();
+                        let mut chain = Chain::new(&view);
+                        if chain.take_all(&forced).is_err() {
+                            return (None, 0, 0);
                         }
-                        match order.next() {
-                            Some(offer) => {
-                                let coin = &offer.candidate.coin;
-                                // A replacement must not add an unconfirmed coin: with
-                                // this coin, every rival on the set has to have spent
-                                // from the parents of its unconfirmed ones.
-                                let checked = replaces && (offer.contested || !confirmed(offer));
-                                let mut parents = Vec::new();
-                                if checked {
-                                    parents.clone_from(&unconfirmed_parents);
-                                    if !confirmed(offer) {
-                                        parents.push(coin.outpoint.txid);
-                                    }
-                                }
-                                let adds_none = parents.is_empty()
-                                    || rivals.all_spend_from(
-                                        inputs
-                                            .iter()
-                                            .map(|taken| taken.outpoint)
-                                            .chain(std::iter::once(coin.outpoint)),
-                                        &parents,
+                        let mut inputs = forced.clone();
+                        let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
+                        let mut passed_over = 0u64;
+                        // The transactions whose unconfirmed outputs were taken from the pool,
+                        // kept when the set can have a rival on it.
+                        let replaces =
+                            !forced.is_empty() || among.iter().any(|offer| offer.contested);
+                        let mut unconfirmed_parents: Vec<Txid> = Vec::new();
+                        // The first set that pays the amount, kept in case no larger one
+                        // pays what the rivals on its coins ask either.
+                        let mut short_of_rivals: Option<(Vec<Coin>, Plan)> = None;
+                        let found = loop {
+                            // No layout pays more than its inputs hold.
+                            if value >= amount_sats {
+                                if let Ok(plan) = layout(&inputs) {
+                                    let reach = Self::funds_reach(
+                                        &rivals,
+                                        &view,
+                                        &inputs,
+                                        rate,
+                                        &plan,
+                                        &|rate| {
+                                            build::plan(
+                                                &inputs,
+                                                &payments,
+                                                Remainder::Change(&change_script),
+                                                change_at,
+                                                rate,
+                                            )
+                                        },
                                     );
-                                if !adds_none {
-                                    continue;
-                                }
-                                if chain.take(coin.outpoint.txid) {
-                                    value = value.saturating_add(coin.value());
-                                    inputs.push(coin.clone());
-                                    if checked {
-                                        unconfirmed_parents = parents;
+                                    if reach {
+                                        break Some((inputs, plan));
                                     }
-                                } else {
-                                    passed_over = passed_over.saturating_add(coin.value());
+                                    if short_of_rivals.is_none() {
+                                        short_of_rivals = Some((inputs.clone(), plan));
+                                    }
                                 }
                             }
-                            None => break short_of_rivals.take(),
-                        }
+                            match order.next() {
+                                Some(offer) => {
+                                    let coin = &offer.candidate.coin;
+                                    // A replacement must not add an unconfirmed coin: with
+                                    // this coin, every rival on the set has to have spent
+                                    // from the parents of its unconfirmed ones.
+                                    let checked =
+                                        replaces && (offer.contested || !confirmed(offer));
+                                    let mut parents = Vec::new();
+                                    if checked {
+                                        parents.clone_from(&unconfirmed_parents);
+                                        if !confirmed(offer) {
+                                            parents.push(coin.outpoint.txid);
+                                        }
+                                    }
+                                    let adds_none = parents.is_empty()
+                                        || rivals.all_spend_from(
+                                            inputs
+                                                .iter()
+                                                .map(|taken| taken.outpoint)
+                                                .chain(std::iter::once(coin.outpoint)),
+                                            &parents,
+                                        );
+                                    if !adds_none {
+                                        continue;
+                                    }
+                                    if chain.take(coin.outpoint.txid) {
+                                        value = value.saturating_add(coin.value());
+                                        inputs.push(coin.clone());
+                                        if checked {
+                                            unconfirmed_parents = parents;
+                                        }
+                                    } else {
+                                        passed_over = passed_over.saturating_add(coin.value());
+                                    }
+                                }
+                                None => break short_of_rivals.take(),
+                            }
+                        };
+                        (found, value, passed_over)
                     };
+                    let (mut by_value, value, passed_over) = most_first(&pool);
+                    // With a rival on the coins the fee is what the rival asks, when
+                    // that is more than the rate gives.
+                    let replaces = !forced.is_empty() || pool.iter().any(|offer| offer.contested);
+                    let cost = |set: &(Vec<Coin>, Plan)| {
+                        let (nonstandard, mut fee, count) = cost(set);
+                        if replaces {
+                            let (inputs, plan) = set;
+                            let asked = rivals.short_of(
+                                inputs.iter().map(|coin| coin.outpoint),
+                                &standing_on(&view, inputs),
+                                rate.to_sat_per_kwu(),
+                                plan.fee,
+                                plan.weight,
+                            );
+                            if let Some(min) = asked {
+                                let at = FeeRate::from_sat_per_kwu(min);
+                                fee = fee.max(build::fee_at(at, plan.weight));
+                            }
+                        }
+                        (nonstandard, fee, count)
+                    };
+                    // The coin that brings most is not the cheapest to spend when the
+                    // coins are of several address types: a legacy input costs more
+                    // than twice a taproot one. The coins of each type alone are laid
+                    // out too, and the cheapest layout is taken.
+                    let mut kinds: Vec<u64> = pool
+                        .iter()
+                        .map(|offer| offer.candidate.coin.weight())
+                        .collect();
+                    kinds.sort_unstable();
+                    kinds.dedup();
+                    if kinds.len() > 1 {
+                        for kind in kinds {
+                            let alike: Vec<&Offer> = pool
+                                .iter()
+                                .copied()
+                                .filter(|offer| offer.candidate.coin.weight() == kind)
+                                .collect();
+                            if let (Some(set), _, _) = most_first(&alike) {
+                                if by_value.as_ref().is_none_or(|best| cost(&set) < cost(best)) {
+                                    by_value = Some(set);
+                                }
+                            }
+                        }
+                    }
                     // A forced coin is not one Branch and Bound may leave out, and it is
                     // not offered a coin that would make the payment a replacement.
                     let free: Vec<Candidate> = pool
