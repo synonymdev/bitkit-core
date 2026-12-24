@@ -209,7 +209,9 @@ transaction spent, and a payment that could be paid only with one fails with
 dropped payment was made from say, is none the replacement adds. It is taken while every
 lost transaction on the payment's coins spent from the same transaction: a node may hold
 any one of them without the others, and one that holds only a transaction that did not
-spend it would refuse the payment.
+spend it would refuse the payment. An unconfirmed coin the payment has to spend, because
+its address is that of an unsettled payment, counts the same way: a coin of a lost
+transaction that did not spend from the same transaction is not added beside it.
 
 Among the coins of one such step a payment is laid out several ways and the cheapest
 layout is sent: the coins that bring most after their own input fee at the rate asked for,
@@ -628,8 +630,8 @@ their own fee come first, whether a lost transaction spends them or not, so the 
 takes as few coins as pay it. With other coins to choose from, a lower rate may still be
 possible with `utxos_to_spend`.
 
-With `utxos_to_spend`, and in a send of everything that the rule does not force, the
-wallet does not check that a replacement adds no unconfirmed coin. A node that still
+With `utxos_to_spend`, and in a send of everything that has no coin of an unsettled
+payment to spend, the wallet does not check that a replacement adds no unconfirmed coin. A node that still
 holds the replaced transaction refuses such a transaction, and one that does not takes it.
 
 ### Fee bumps
