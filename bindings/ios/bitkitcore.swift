@@ -1371,6 +1371,10 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
      * A broadcast whose outcome is still `Unknown` two weeks after its last attempt can be
      * dismissed too. The wallet stops counting the transaction and its coins are free
      * again, with the same risk. Any other broadcast is refused.
+     *
+     * The earlier transactions of the same payment that this one took the place of are
+     * dismissed with it. The txid of a transaction that is no longer listed but still
+     * counts for its payment, as `DroppedBroadcastPaysAddress` can name one, is accepted.
      */
     func dismissDroppedBroadcast(txid: String) async throws 
     
@@ -1937,6 +1941,10 @@ open func calculateTotalFee(address: String, amountSats: UInt64, feeRate: Onchai
      * A broadcast whose outcome is still `Unknown` two weeks after its last attempt can be
      * dismissed too. The wallet stops counting the transaction and its coins are free
      * again, with the same risk. Any other broadcast is refused.
+     *
+     * The earlier transactions of the same payment that this one took the place of are
+     * dismissed with it. The txid of a transaction that is no longer listed but still
+     * counts for its payment, as `DroppedBroadcastPaysAddress` can name one, is accepted.
      */
 open func dismissDroppedBroadcast(txid: String)async throws   {
     return
@@ -28758,9 +28766,10 @@ public enum OnchainBroadcastState {
      * wallet stopped counting it: it is not in `list_transactions` and its coins are
      * spendable again. The signed transaction is kept, because another node may still
      * have it. To retry the payment call `rebroadcast_transaction` or `bump_fee_by_rbf`
-     * with its txid, which cannot pay twice; a new send only cannot pay twice when it
-     * spends one of the same coins. The entry ends when a sync sees the transaction again
-     * (`Accepted`), when it or a transaction spending one of its coins confirms, or with
+     * with its txid, which cannot pay twice; a new send to the same address is made to
+     * spend one of its coins, or fails. The entry ends when a sync sees the transaction
+     * again (`Accepted`), when a fee bump of it or such a new send is accepted, when it or
+     * a transaction spending one of its coins confirms, or with
      * `dismiss_dropped_broadcast`.
      */
     case dropped
@@ -29203,7 +29212,8 @@ public enum OnchainSendResult {
     )
     /**
      * The server refused it. It is in no mempool through this wallet, its coins are
-     * spendable again, and it is no longer listed.
+     * spendable again, and it is no longer listed. Never returned for a send whose fee
+     * bump went out meanwhile: that one is `Unknown`.
      */
     case rejected(txid: String, reason: OnchainBroadcastRejection
     )
@@ -29211,7 +29221,13 @@ public enum OnchainSendResult {
      * The connection failed after the transaction was handed to it, or the answer made no
      * sense, so the transaction may or may not be in the network. It stays listed and its
      * coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
-     * transaction again. Do not send the payment again while it is listed.
+     * transaction again. Do not send the payment again while it is listed: a send to the
+     * same address fails with `UnsettledBroadcastPaysAddress` until a sync settled it.
+     *
+     * Also the result of a send that `bump_fee_by_rbf` replaced while its own answer was
+     * awaited, whatever the server said to it. The replacement then carries the payment
+     * and spends the coins; it is the entry of `list_pending_broadcasts` whose
+     * `replaces_txid` is this `txid`.
      */
     case unknown(txid: String, feeSats: UInt64
     )
@@ -29481,14 +29497,35 @@ public enum OnchainWalletError: Swift.Error {
     case TransactionAlreadyBroadcast(txid: String
     )
     /**
-     * The send pays an address that the broadcast `txid`, listed as `Dropped`, also pays,
-     * and cannot spend one of that transaction's coins. Both could then confirm and pay
-     * the recipient twice. Answer the dropped broadcast first: send it again with
-     * `rebroadcast_transaction`, replace it with `bump_fee_by_rbf`, or give it up with
-     * `dismiss_dropped_broadcast`, after which sends to the address are free again.
+     * The send pays an address that the broadcast `txid` also pays, which no server has
+     * any more, and cannot spend a coin of every transaction of that payment. One of them
+     * and the new send could then both confirm and pay the recipient twice. Answer the
+     * dropped broadcast first: send it again with `rebroadcast_transaction`, replace it
+     * with `bump_fee_by_rbf`, or give it up with `dismiss_dropped_broadcast`, after which
+     * sends to the address are free again. `txid` is an entry of
+     * `list_pending_broadcasts` when the payment has one there.
      */
     case DroppedBroadcastPaysAddress(txid: String
     )
+    /**
+     * The send pays an address that the broadcast `txid` also pays, and no server has
+     * said yet whether it has that one: its answer is still awaited, or was lost. Until it
+     * is settled, a second payment could confirm beside it. Sync, which settles it, and
+     * send again; or raise its fee with `bump_fee_by_rbf`, which is the same payment.
+     */
+    case UnsettledBroadcastPaysAddress(txid: String
+    )
+    /**
+     * The transaction has no stored broadcast of this wallet and pays a script-hash
+     * output, so it may fund a Lightning channel, whose transaction id must not change.
+     * It is not replaced. `accelerate_by_cpfp` raises its fee without changing it.
+     */
+    case TransactionMayFundChannel
+    /**
+     * The send would spend unconfirmed coins whose chain of unconfirmed transactions is
+     * as long as nodes relay. Wait for a confirmation, or name confirmed outputs.
+     */
+    case TooManyUnconfirmedAncestors
     /**
      * The transaction spends an output of `parent_txid`, which a sync dropped. Sending
      * the child alone would be refused. Send the parent again first.
@@ -29628,29 +29665,34 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
         case 37: return .DroppedBroadcastPaysAddress(
             txid: try FfiConverterString.read(from: &buf)
             )
-        case 38: return .ParentTransactionDropped(
+        case 38: return .UnsettledBroadcastPaysAddress(
+            txid: try FfiConverterString.read(from: &buf)
+            )
+        case 39: return .TransactionMayFundChannel
+        case 40: return .TooManyUnconfirmedAncestors
+        case 41: return .ParentTransactionDropped(
             parentTxid: try FfiConverterString.read(from: &buf)
             )
-        case 39: return .TransactionHasDescendant(
+        case 42: return .TransactionHasDescendant(
             descendantTxid: try FfiConverterString.read(from: &buf)
             )
-        case 40: return .TransactionFeeUnknown
-        case 41: return .UneconomicalOutputs
-        case 42: return .ReplacementFeeTooLow(
+        case 43: return .TransactionFeeUnknown
+        case 44: return .UneconomicalOutputs
+        case 45: return .ReplacementFeeTooLow(
             minSatPerKwu: try FfiConverterUInt64.read(from: &buf)
             )
-        case 43: return .NoChangeOutput
-        case 44: return .TransactionTooLarge
-        case 45: return .TransactionVerificationFailed(
+        case 46: return .NoChangeOutput
+        case 47: return .TransactionTooLarge
+        case 48: return .TransactionVerificationFailed(
             reason: try FfiConverterString.read(from: &buf)
             )
-        case 46: return .SigningFailed
-        case 47: return .PreparedSendCancelled
-        case 48: return .PreparedSendExpired
-        case 49: return .PreparedSendAlreadyBroadcast
-        case 50: return .FeeEstimateUnavailable
-        case 51: return .InputsAlreadySpent
-        case 52: return .Internal(
+        case 49: return .SigningFailed
+        case 50: return .PreparedSendCancelled
+        case 51: return .PreparedSendExpired
+        case 52: return .PreparedSendAlreadyBroadcast
+        case 53: return .FeeEstimateUnavailable
+        case 54: return .InputsAlreadySpent
+        case 55: return .Internal(
             reason: try FfiConverterString.read(from: &buf)
             )
 
@@ -29825,68 +29867,81 @@ public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
             FfiConverterString.write(txid, into: &buf)
             
         
-        case let .ParentTransactionDropped(parentTxid):
+        case let .UnsettledBroadcastPaysAddress(txid):
             writeInt(&buf, Int32(38))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case .TransactionMayFundChannel:
+            writeInt(&buf, Int32(39))
+        
+        
+        case .TooManyUnconfirmedAncestors:
+            writeInt(&buf, Int32(40))
+        
+        
+        case let .ParentTransactionDropped(parentTxid):
+            writeInt(&buf, Int32(41))
             FfiConverterString.write(parentTxid, into: &buf)
             
         
         case let .TransactionHasDescendant(descendantTxid):
-            writeInt(&buf, Int32(39))
+            writeInt(&buf, Int32(42))
             FfiConverterString.write(descendantTxid, into: &buf)
             
         
         case .TransactionFeeUnknown:
-            writeInt(&buf, Int32(40))
+            writeInt(&buf, Int32(43))
         
         
         case .UneconomicalOutputs:
-            writeInt(&buf, Int32(41))
+            writeInt(&buf, Int32(44))
         
         
         case let .ReplacementFeeTooLow(minSatPerKwu):
-            writeInt(&buf, Int32(42))
+            writeInt(&buf, Int32(45))
             FfiConverterUInt64.write(minSatPerKwu, into: &buf)
             
         
         case .NoChangeOutput:
-            writeInt(&buf, Int32(43))
+            writeInt(&buf, Int32(46))
         
         
         case .TransactionTooLarge:
-            writeInt(&buf, Int32(44))
+            writeInt(&buf, Int32(47))
         
         
         case let .TransactionVerificationFailed(reason):
-            writeInt(&buf, Int32(45))
+            writeInt(&buf, Int32(48))
             FfiConverterString.write(reason, into: &buf)
             
         
         case .SigningFailed:
-            writeInt(&buf, Int32(46))
-        
-        
-        case .PreparedSendCancelled:
-            writeInt(&buf, Int32(47))
-        
-        
-        case .PreparedSendExpired:
-            writeInt(&buf, Int32(48))
-        
-        
-        case .PreparedSendAlreadyBroadcast:
             writeInt(&buf, Int32(49))
         
         
-        case .FeeEstimateUnavailable:
+        case .PreparedSendCancelled:
             writeInt(&buf, Int32(50))
         
         
-        case .InputsAlreadySpent:
+        case .PreparedSendExpired:
             writeInt(&buf, Int32(51))
         
         
-        case let .Internal(reason):
+        case .PreparedSendAlreadyBroadcast:
             writeInt(&buf, Int32(52))
+        
+        
+        case .FeeEstimateUnavailable:
+            writeInt(&buf, Int32(53))
+        
+        
+        case .InputsAlreadySpent:
+            writeInt(&buf, Int32(54))
+        
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(55))
             FfiConverterString.write(reason, into: &buf)
             
         }
@@ -41679,7 +41734,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_total_fee() != 29266) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 50048) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 59267) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_estimate_fee_rates() != 28422) {
