@@ -419,9 +419,16 @@ impl SendBook {
             .fold(now, u64::max)
     }
 
-    /// The error for a new payment that shares no input with `version`. It names a
-    /// transaction the app lists when the payment has one.
-    fn refusal(&self, version: &BroadcastRow, tracked: bool) -> OnchainWalletError {
+    /// The error for a new payment that shares no input with `version`, a transaction of
+    /// one of `open_payments`, the payments that are not settled. It names a transaction the app lists and can act
+    /// on when the payment has one: never one a server lists, which belongs to a payment
+    /// that is settled.
+    fn refusal(
+        &self,
+        version: &BroadcastRow,
+        tracked: bool,
+        open_payments: &[Txid],
+    ) -> OnchainWalletError {
         let unsettled = |row: &BroadcastRow| OnchainWalletError::UnsettledBroadcastPaysAddress {
             txid: row.txid.to_string(),
         };
@@ -438,11 +445,11 @@ impl SendBook {
         let mut siblings: Vec<&BroadcastRow> = self
             .broadcasts
             .values()
-            .filter(|row| listed(row))
+            .filter(|row| listed(row) && row.state != OnchainBroadcastState::Accepted)
             .filter(|row| {
-                row.payments
-                    .iter()
-                    .any(|payment| version.payments.contains(payment))
+                row.payments.iter().any(|payment| {
+                    version.payments.contains(payment) && open_payments.contains(payment)
+                })
             })
             .collect();
         siblings.sort_by_key(|row| (row.created_at, row.txid));
@@ -1630,7 +1637,7 @@ impl OnchainWallet {
                 .iter()
                 .map(|input| input.previous_output)
                 .collect();
-            let refused = || state.sends.refusal(version, *tracked);
+            let refused = || state.sends.refusal(version, *tracked, &unsettled.payments);
             match chosen {
                 Some(chosen) => {
                     if !inputs.iter().any(|outpoint| chosen.contains(outpoint)) {
