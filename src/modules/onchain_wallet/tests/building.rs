@@ -364,11 +364,11 @@ async fn a_fee_bump_beats_an_earlier_bump_the_server_lost() {
     let counted = listed(&wallet).await;
     assert!(counted.contains(&original.to_string()));
     assert!(!counted.contains(&first_tx.compute_txid().to_string()));
+    // The lost bump left the list, and still counts for the fee.
     let rows = pending(&wallet).await;
-    assert!(rows.iter().any(|row| {
-        row.txid == first_tx.compute_txid().to_string()
-            && row.state == OnchainBroadcastState::Dropped
-    }));
+    assert!(rows
+        .iter()
+        .all(|row| row.txid != first_tx.compute_txid().to_string()));
 
     // A node that kept the first bump refuses a second one that pays less than it.
     let floor = named_rate(

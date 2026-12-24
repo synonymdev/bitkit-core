@@ -428,7 +428,7 @@ A `Dropped` entry ends in one of these ways:
 | What happens | The entry |
 |---|---|
 | a sync sees the transaction at the server again | `Accepted` |
-| a sync sees another transaction of its payment that spends one of its coins at the server | off the list, kept unlisted for the rule below; a lost fee bump of the listed transaction stays listed, since sending it again replaces that one |
+| a sync sees another transaction of its payment that spends one of its coins at the server | off the list, kept unlisted for the rule below; a lost fee bump of the listed transaction too: bump the listed one again instead |
 | the transaction confirms | off the list; the transaction is in `list_transactions` |
 | a fee bump of it, or a new send to its address that spends one of its coins, is accepted by a server | off the list: the new transaction is the payment's entry |
 | a transaction spending one of its coins, or a coin of a transaction it descends from, confirms | off the list, and deleted when that block is six deep |
@@ -522,8 +522,9 @@ that is `Dropped`, one that a fee bump replaced. The rule:
   are kept, unlisted, and still count for the rule should the new one be dropped too.
   When a server lists one of them again, it is tracked and listed again, and the dropped
   transactions of the payment on its coins leave the list in turn, also ones made after
-  it: none of them can be sent again or bumped over the listed one. A lost fee bump of
-  the listed transaction is the exception and stays listed.
+  it: none of them can be sent again or bumped over the listed one. That holds for a
+  lost fee bump of the listed transaction too: it still counts for the rule and for the
+  fee of the next bump, and is listed again when a server lists it.
 - `dismiss_dropped_broadcast` takes a transaction out of the rule, with the earlier ones
   of its payment that it took the place of and that the app does not list: the ones it
   replaced, and one that lost to a transaction in a block and waits for that block to be

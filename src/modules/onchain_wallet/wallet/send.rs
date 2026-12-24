@@ -346,32 +346,16 @@ impl SendBook {
         self.beside_in_payment(row, false)
     }
 
-    /// The tracked transactions that cannot confirm beside `row`, which a server lists,
-    /// and that the app can do nothing with: the ones of its payments that spend one of
-    /// its coins, made before it or after it, except its own fee bumps. A follow-up send
-    /// that was lost on its way is one made after: it cannot be sent again over `row`.
+    /// The tracked transactions that cannot confirm beside `row`, which a server lists:
+    /// the ones of its payments that spend one of its coins, made before it or after it.
+    /// A follow-up send or a fee bump that was lost on its way is one made after: it
+    /// cannot be sent again over `row`.
     fn displaced_by_listed(&self, row: &BroadcastRow) -> Vec<Txid> {
         self.beside_in_payment(row, true)
             .into_iter()
-            .filter(|(other, tracked)| *tracked && !self.bumps(other, &row.txid))
+            .filter(|(_, tracked)| *tracked)
             .map(|(other, _)| other)
             .collect()
-    }
-
-    /// Whether `txid` is a fee bump of `original`, or a bump of one. Such a transaction
-    /// stays listed when a server lost it and lists the original: sending it again
-    /// replaces the original, which is what the user asked for.
-    fn bumps(&self, txid: &Txid, original: &Txid) -> bool {
-        let mut at = *txid;
-        // A chain of bumps is as long as the rows at most.
-        for _ in 0..=self.broadcasts.len().saturating_add(self.retired.len()) {
-            match self.version(&at).and_then(|row| row.replaces) {
-                Some(replaced) if replaced == *original => return true,
-                Some(replaced) => at = replaced,
-                None => return false,
-            }
-        }
-        false
     }
 
     fn beside_in_payment(&self, row: &BroadcastRow, later_too: bool) -> Vec<(Txid, bool)> {
@@ -3931,22 +3915,6 @@ impl OnchainWallet {
         self.dispatch(id, true).map_err(|(error, _)| error)
     }
 
-    /// The transactions the wallets count that spend an input of `tx`.
-    fn counted_conflicts(view: &Counted<'_>, tx: &Transaction) -> HashSet<Txid> {
-        let txid = tx.compute_txid();
-        let mut conflicts = HashSet::new();
-        for wallet in view.aggregate().wallets().values() {
-            for input in &tx.input {
-                for spender in wallet.tx_graph().outspends(input.previous_output) {
-                    if *spender != txid && view.counts(spender) {
-                        conflicts.insert(*spender);
-                    }
-                }
-            }
-        }
-        conflicts
-    }
-
     /// The transaction `txid` when it can be handed to a server again, with its row when
     /// the wallet broadcast it and whether the wallets count it now. One they do not count
     /// is refused when putting it back would change anything else they count.
@@ -3969,33 +3937,9 @@ impl OnchainWallet {
         match tx_state(&view, &tx) {
             TxState::Pending => Ok((tx, row, true)),
             TxState::Confirmed => Err(OnchainWalletError::TransactionAlreadyConfirmed),
-            TxState::Conflicted { confirmed: true } => Err(OnchainWalletError::InputsAlreadySpent),
-            // A fee bump the transaction it replaces is in front of again, as after a
-            // lost answer: sending it again is the same replacement. Against any other
-            // transaction of the wallet it would be a double spend of the wallet's own.
-            TxState::Conflicted { confirmed: false } => {
-                check_parents(&view, &state.sends, &tx)?;
-                let replaces = row.as_ref().and_then(|row| row.replaces);
-                let conflicts = Self::counted_conflicts(&view, &tx);
-                let only_replaced = !conflicts.is_empty()
-                    && replaces
-                        .is_some_and(|replaces| conflicts.iter().all(|other| *other == replaces));
-                if only_replaced {
-                    // Putting it back cancels the transaction it replaces, and with that
-                    // one whatever was paid from its outputs since.
-                    let replaced = replaces.and_then(|replaces| any_tx(&state.aggregate, replaces));
-                    if let Some(descendant_txid) =
-                        replaced.and_then(|replaced| last_descendant(&state.aggregate, &replaced))
-                    {
-                        return Err(OnchainWalletError::TransactionHasDescendant {
-                            descendant_txid: descendant_txid.to_string(),
-                        });
-                    }
-                    Ok((tx, row, false))
-                } else {
-                    Err(OnchainWalletError::InputsAlreadySpent)
-                }
-            }
+            // Another transaction of the wallet spends one of its coins: sending it again
+            // would be a double spend of the wallet's own.
+            TxState::Conflicted { .. } => Err(OnchainWalletError::InputsAlreadySpent),
             // Dropped: its coins are free in the wallets, unless a prepared send holds one.
             TxState::Evicted if row.is_some() => {
                 check_parents(&view, &state.sends, &tx)?;

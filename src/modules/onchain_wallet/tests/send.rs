@@ -2316,8 +2316,8 @@ async fn a_refused_or_lost_fee_bump_leaves_the_original_in_place() {
     assert_eq!(balance(&wallet).await, after_send);
     assert!(listed(&wallet).await.contains(&original.to_string()));
     assert!(!listed(&wallet).await.contains(&txid(&lost).to_string()));
-    // The lost one is kept as dropped: it can be sent again, or the bump made anew.
-    assert_eq!(stored_rows(&wallet), "accepted:send:1,dropped:rbf:1");
+    // The lost one left the list, and the bump can be made anew.
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
 
     // And then it can.
     let result = wallet
@@ -4470,7 +4470,7 @@ async fn only_a_dropped_broadcast_can_be_dismissed() {
 }
 
 #[tokio::test]
-async fn a_lost_fee_bump_behind_its_original_is_looked_up_and_can_be_sent_again() {
+async fn a_lost_fee_bump_behind_its_listed_original_leaves_the_list_and_still_sets_the_fee() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
     let wallet = funded(dir.path(), &chain, &[100_000]).await;
@@ -4490,56 +4490,79 @@ async fn a_lost_fee_bump_behind_its_original_is_looked_up_and_can_be_sent_again(
             .unwrap(),
     );
     let lost_tx = chain.last_broadcast();
-
-    // A sync right after the send keeps the bump, and puts the original in front again:
-    // the server lists it.
-    wallet.clone().sync().await.unwrap();
     assert_eq!(stored_rows(&wallet), "accepted:send:1,unknown:rbf:1");
+
+    // The server lists the original: it is in front again, and the bump leaves the list.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+    assert_eq!(retired_rows(&wallet), 1);
     assert!(listed(&wallet).await.contains(&original.to_string()));
     assert!(!listed(&wallet).await.contains(&lost.to_string()));
-
-    // No history says what became of a transaction the wallets do not count, so the
-    // server is asked for it by its id.
-    chain.lookup_says_known.store(true, Ordering::SeqCst);
-    let lookups = chain.lookups.lock().unwrap().len();
-    wallet.set_eviction_grace_for_test(0);
-    wallet.clone().sync().await.unwrap();
-    assert!(chain.lookups.lock().unwrap()[lookups..].contains(&lost));
-    assert_eq!(stored_rows(&wallet), "accepted:send:1,unknown:rbf:1");
-    chain.lookup_says_known.store(false, Ordering::SeqCst);
-    wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "accepted:send:1,dropped:rbf:1");
-    // Once dropped it is not asked about again.
+    // It is not asked about, and cannot be sent again over the original.
     let lookups = chain.lookups.lock().unwrap().len();
     wallet.clone().sync().await.unwrap();
     assert_eq!(chain.lookups.lock().unwrap().len(), lookups);
-
-    // A node may have kept the bump, so another one has to pay more than it does. The
-    // same bump again is that transaction: the entry is what a retry uses.
-    assert_one_sat_per_vbyte_above(
-        named_rate(
-            wallet
-                .clone()
-                .bump_fee_by_rbf(original.to_string(), rate(12))
-                .await,
-        ),
-        rate_paid(&chain, &lost_tx),
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(lost.to_string())
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
     );
+
+    // A node may have kept the bump, so another one has to pay more than it does.
+    let floor = named_rate(
+        wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(12))
+            .await,
+    );
+    assert_one_sat_per_vbyte_above(floor, rate_paid(&chain, &lost_tx));
     assert_eq!(wallet.held_for_test(), (0, 0));
     assert_eq!(chain.broadcast_count(), 2);
-    let again = wallet
-        .clone()
-        .rebroadcast_transaction(lost.to_string())
-        .await
-        .unwrap();
-    assert_eq!(resent(&again), lost);
-    assert_eq!(chain.last_broadcast(), lost_tx);
-    assert_eq!(stored_rows(&wallet), "accepted:rbf:2");
-    assert!(listed(&wallet).await.contains(&lost.to_string()));
-    assert!(!listed(&wallet).await.contains(&original.to_string()));
-    wallet.clone().sync().await.unwrap();
-    assert_eq!(stored_rows(&wallet), "accepted:rbf:2");
+    accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), OnchainFeeRate { sat_per_kwu: floor })
+            .await
+            .unwrap(),
+    );
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
     assert!(!chain.has_tx(original));
+}
+
+#[tokio::test]
+async fn a_lost_fee_bump_that_a_server_lists_after_all_is_tracked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(12))
+            .await
+            .unwrap(),
+    );
+    let bump_tx = chain.last_broadcast();
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:send:1");
+
+    assert!(chain.relay(&bump_tx));
+    wallet.clone().sync().await.unwrap();
+    assert!(listed(&wallet).await.contains(&bump.to_string()));
+    // The next sync finds the original behind a listed transaction of its payment.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "accepted:rbf:1");
+    assert!(listed(&wallet).await.contains(&bump.to_string()));
+    assert!(!listed(&wallet).await.contains(&original.to_string()));
 }
 
 // ── Panics, holds and what a write carries ──────────────────────────────
