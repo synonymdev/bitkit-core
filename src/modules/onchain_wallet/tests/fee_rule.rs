@@ -534,7 +534,7 @@ async fn make(
             match (&quote, &sent) {
                 (Ok(_), Ok(_)) => {}
                 (Err(quoted), Err(error)) if quoted == error => {}
-                (_, Err(OnchainWalletError::InsufficientFunds)) if named.is_none() => {}
+                (Ok(_), Err(OnchainWalletError::InsufficientFunds)) if named.is_none() => {}
                 other => panic!("the quote and the send disagree: {other:?}"),
             }
             sent
