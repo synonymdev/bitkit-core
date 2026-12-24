@@ -1041,3 +1041,247 @@ async fn lost_versions_of_a_child_count_once_for_the_replacement_of_their_parent
     );
     prepared.cancel().await.unwrap();
 }
+
+/// A wallet with a small coin that a lost send at 40 sat/vB spent, and the other coins
+/// untouched. Returns the small coin.
+async fn with_a_small_coin_under_an_expensive_send(
+    dir: &std::path::Path,
+    chain: &Arc<FakeChain>,
+    others: &[u64],
+) -> (Arc<OnchainWallet>, OnchainOutPoint) {
+    let mut coins = vec![5_000];
+    coins.extend_from_slice(others);
+    let wallet = funded(dir, chain, &coins).await;
+    wallet.set_eviction_grace_for_test(0);
+    let small = spendable(&wallet)
+        .await
+        .iter()
+        .find(|coin| coin.value_sats == 5_000)
+        .map(outpoint)
+        .unwrap();
+    let lost = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(address_of(0x41), rate(40), Some(vec![small.clone()]))
+            .await
+            .unwrap(),
+    );
+    assert!(fee_of(chain, &chain.last_broadcast()) > 4_000);
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(lost);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(stored_rows(&wallet), "dropped:send_all:1");
+    (wallet, small)
+}
+
+#[tokio::test]
+async fn a_send_of_everything_leaves_a_coin_whose_rival_costs_more_than_it_brings() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, small) =
+        with_a_small_coin_under_an_expensive_send(dir.path(), &chain, &[1_000_000, 300_000]).await;
+
+    // With the small coin every node that kept the lost send would ask for more than
+    // 4,000 sats, at 41 sat/vB for the whole transaction. The coin holds 5,000. It is
+    // left where it is, as a coin is that holds less than its own input costs, and the
+    // rest goes out at the rate asked for.
+    let quote = wallet
+        .clone()
+        .quote_send_all(address_of(0x42), rate(1), None)
+        .await
+        .unwrap();
+    assert_eq!(quote.left_out_inputs, 1);
+    assert_eq!(quote.left_out_sats, 5_000);
+    assert!(quote.fee_sats < 200, "{quote:?}");
+    assert_eq!(quote.recipient_amount_sats, 1_300_000 - quote.fee_sats);
+    let prepared = wallet
+        .clone()
+        .prepare_send_all_to_address(address_of(0x42), rate(1), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs().len(), 2);
+    assert!(!prepared.inputs().contains(&small));
+    assert_eq!(prepared.left_out_inputs(), 1);
+    prepared.cancel().await.unwrap();
+
+    // Named alone it is the transaction's only coin: it brings what the rival leaves of
+    // it, and the call says what that takes.
+    let min = min_rate(
+        wallet
+            .clone()
+            .quote_send_all(address_of(0x42), rate(1), Some(vec![small.clone()]))
+            .await
+            .unwrap_err(),
+    );
+    assert!(min > 10_000, "{min}");
+    // Named with a large coin it is left out again, and counted.
+    let large = spendable(&wallet)
+        .await
+        .iter()
+        .find(|coin| coin.value_sats == 1_000_000)
+        .map(outpoint)
+        .unwrap();
+    let quote = wallet
+        .clone()
+        .quote_send_all(address_of(0x42), rate(1), Some(vec![small, large]))
+        .await
+        .unwrap();
+    assert_eq!((quote.left_out_inputs, quote.left_out_sats), (1, 5_000));
+}
+
+#[tokio::test]
+async fn a_send_of_everything_takes_a_coin_that_brings_more_than_its_rival_costs() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[400_000, 300_000, 5_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let coins = spendable(&wallet).await;
+    let of = |sats: u64| {
+        coins
+            .iter()
+            .find(|coin| coin.value_sats == sats)
+            .map(outpoint)
+    };
+    // A lost send at 10 sat/vB spent the small coin and a large one: the two are judged
+    // together, and together they bring far more than the lost send's fee.
+    let lost = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(
+                address_of(0x41),
+                rate(10),
+                Some(vec![of(5_000).unwrap(), of(300_000).unwrap()]),
+            )
+            .await
+            .unwrap(),
+    );
+    let lost_fee = fee_of(&chain, &chain.last_broadcast());
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(lost);
+    wallet.clone().sync().await.unwrap();
+
+    let min = min_rate(
+        wallet
+            .clone()
+            .quote_send_all(address_of(0x42), rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    let quote = wallet
+        .clone()
+        .quote_send_all(address_of(0x42), kwu(min), None)
+        .await
+        .unwrap();
+    assert_eq!(quote.left_out_inputs, 0);
+    // One coin more than the lost send had, at 1 sat/vB above its rate.
+    assert!(quote.fee_sats > lost_fee);
+    assert!(quote.fee_sats < 2 * lost_fee, "{quote:?} for {lost_fee}");
+}
+
+#[tokio::test]
+async fn a_payment_does_not_reach_for_a_coin_whose_rival_costs_more_than_it_brings() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, small) =
+        with_a_small_coin_under_an_expensive_send(dir.path(), &chain, &[100_000]).await;
+
+    // The other coin does not pay 101,000. The small one would make the payment a
+    // replacement at 41 sat/vB and bring nothing at that rate: the funds are short, and
+    // no rate is named that would not help.
+    let pay = |amount: u64, coins: Option<Vec<OnchainOutPoint>>| {
+        wallet
+            .clone()
+            .calculate_total_fee(address_of(0x43), amount, rate(1), coins)
+    };
+    assert_eq!(
+        wallet
+            .clone()
+            .prepare_send_to_address(address_of(0x43), 101_000, rate(1), None)
+            .await
+            .err(),
+        Some(OnchainWalletError::InsufficientFunds)
+    );
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(address_of(0x43), 101_000, rate(1), None)
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    // What the other coin pays goes out at the rate asked for.
+    assert!(pay(90_000, None).await.unwrap() < 200);
+    // Named, the small coin is spent as named: a replacement, at the rate that takes.
+    let min = min_rate(pay(500, Some(vec![small.clone()])).await.unwrap_err());
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(address_of(0x43), 500, kwu(min), Some(vec![small.clone()]))
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs(), vec![small]);
+    assert!(prepared.mining_fee_sats() > 4_000);
+    prepared.cancel().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_payment_adds_a_coin_when_its_coins_cannot_pay_what_their_rival_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[8_000, 4_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    // A send of everything at 19 sat/vB that the server loses.
+    let lost = accepted(
+        &wallet
+            .clone()
+            .send_all_to_address(recipient(), rate(19), None)
+            .await
+            .unwrap(),
+    );
+    let lost_tx = chain.last_broadcast();
+    let lost_fee = fee_of(&chain, &lost_tx);
+    assert!((3_200..3_500).contains(&lost_fee), "{lost_fee}");
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(lost);
+    wallet.clone().sync().await.unwrap();
+
+    // A payment of 4,800 to the same address has to spend a coin of it. The larger coin
+    // holds the amount, and not the amount with the lost send's fee on top: at no rate
+    // does it pay both. With the second coin the payment is made at 1 sat/vB above the
+    // lost send's 19, where the larger coin alone would have named 31 and then failed.
+    let min = min_rate(
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 4_800, rate(1), None)
+            .await
+            .unwrap_err(),
+    );
+    assert!(min < 5_200, "{min}");
+    let prepared = wallet
+        .clone()
+        .prepare_send_to_address(recipient(), 4_800, kwu(min), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.inputs().len(), 2);
+    let vsize = prepared.weight_units().div_ceil(4);
+    let lost_vsize = lost_tx.weight().to_wu().div_ceil(4);
+    let needed = (lost_fee + vsize).max((lost_fee * 1000 / lost_vsize + 1000) * vsize / 1000);
+    // The fee is worked out with signatures at their largest, a virtual byte more than
+    // the signed transaction has.
+    let per_vbyte = lost_fee / lost_vsize + 2;
+    assert!(
+        (needed..=needed + per_vbyte + 2).contains(&prepared.mining_fee_sats()),
+        "{} for {needed}",
+        prepared.mining_fee_sats(),
+    );
+    prepared.cancel().await.unwrap();
+    // One below is refused for the same rate.
+    assert_eq!(
+        min_rate(
+            wallet
+                .clone()
+                .calculate_total_fee(recipient(), 4_800, kwu(min - 1), None)
+                .await
+                .unwrap_err()
+        ),
+        min
+    );
+}

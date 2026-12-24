@@ -2,7 +2,9 @@
 //!
 //! The wallet never pays more than the rate it is asked for, and never hands out a
 //! replacement a node would refuse for its fee. When a replacement needs more than the
-//! rate asked for, the call fails with `ReplacementFeeTooLow` and the rate that does.
+//! rate asked for, the call fails with `ReplacementFeeTooLow` and the rate that does,
+//! which is the lowest that does: a rate between the two is refused the same way, and
+//! the transaction made at the rate named pays what a node asks and no more.
 //!
 //! Nothing here uses the code that builds a transaction or works out what a replacement
 //! costs. Fees are counted from the transactions the wallet handed to the server, and
@@ -73,6 +75,33 @@ struct Seen {
     replacements: usize,
     asked_again: usize,
     over_several: usize,
+    /// Calls that named coins.
+    named: usize,
+    /// Rates named that were checked from above.
+    bounded: usize,
+    /// Rates named that were not the lowest, or fees above what a node asks.
+    not_lowest: Vec<String>,
+}
+
+/// The size a node counts, and `fee` over it in sat per 1000 virtual bytes, rounded
+/// down, which is the number a node compares.
+fn vsize_of(weight: u64) -> u64 {
+    weight.div_ceil(4)
+}
+
+fn node_rate(fee: u64, vsize: u64) -> u64 {
+    fee * 1000 / vsize.max(1)
+}
+
+/// What a node asks of a replacement.
+struct Asked {
+    /// The most the transactions it takes out of a mempool pay together.
+    fees: u64,
+    /// The highest rate one that shares a coin with it reaches, alone or with a set of
+    /// the transactions spending from it that a mempool holds with it.
+    rate: u64,
+    /// The transactions it shares a coin with.
+    shared: Vec<usize>,
 }
 
 /// The most rivals the search below goes through: two to the power of it mempools.
@@ -123,7 +152,7 @@ impl Model {
     /// same coin and every transaction has its unconfirmed parents. `new` gets in only
     /// when its own parents are there. It takes out what shares a coin with it, and what
     /// spends from those.
-    fn asked_of(&self, chain: &FakeChain, new: &Transaction) -> (u64, Vec<usize>) {
+    fn asked_of(&self, chain: &FakeChain, new: &Transaction) -> Asked {
         let new_txid = new.compute_txid();
         let held: Vec<usize> = self
             .may_be_held(chain)
@@ -169,6 +198,7 @@ impl Model {
             }
         }
         let mut most = 0;
+        let mut rate = 0;
         'mempools: for mempool in 0u32..1 << held.len() {
             if mempool & needed != needed || mempool & direct == 0 {
                 continue;
@@ -183,8 +213,8 @@ impl Model {
             let mut out = mempool & direct;
             loop {
                 let mut more = out;
-                for i in 0..held.len() {
-                    if mempool & 1 << i != 0 && parents[i] & out != 0 {
+                for (i, spends) in parents.iter().enumerate() {
+                    if mempool & 1 << i != 0 && spends & out != 0 {
                         more |= 1 << i;
                     }
                 }
@@ -198,6 +228,45 @@ impl Model {
                 .map(|i| self.handed[held[i]].fee)
                 .sum();
             most = most.max(fees);
+            // The rate of each one it shares a coin with: a node before cluster mempool
+            // compares with that one alone, a node with it compares with the chunk that
+            // one is mined in, which is that one with transactions that spend from it.
+            for i in (0..held.len()).filter(|i| mempool & direct & 1 << i != 0) {
+                let mut below = 0u32;
+                loop {
+                    let mut more = below;
+                    for (j, spends) in parents.iter().enumerate() {
+                        if j != i && mempool & 1 << j != 0 && spends & (below | 1 << i) != 0 {
+                            more |= 1 << j;
+                        }
+                    }
+                    if more == below {
+                        break;
+                    }
+                    below = more;
+                }
+                let mut subset = below;
+                loop {
+                    let members: Vec<usize> =
+                        (0..held.len()).filter(|j| subset & 1 << j != 0).collect();
+                    if members.iter().all(|j| parents[*j] & below & !subset == 0) {
+                        let fee: u64 = members.iter().map(|j| self.handed[held[*j]].fee).sum();
+                        let vsize: u64 = members
+                            .iter()
+                            .map(|j| vsize_of(self.handed[held[*j]].tx.weight().to_wu()))
+                            .sum();
+                        let own = &self.handed[held[i]];
+                        rate = rate.max(node_rate(
+                            own.fee + fee,
+                            vsize_of(own.tx.weight().to_wu()) + vsize,
+                        ));
+                    }
+                    if subset == 0 {
+                        break;
+                    }
+                    subset = (subset - 1) & below;
+                }
+            }
         }
         let shared = held
             .iter()
@@ -205,11 +274,17 @@ impl Model {
             .filter(|(i, _)| direct & 1 << i != 0)
             .map(|(_, at)| *at)
             .collect();
-        (most, shared)
+        Asked {
+            fees: most,
+            rate,
+            shared,
+        }
     }
 
     /// Checks a transaction the wallet built at `asked` sat per 1000 weight units and
-    /// handed to the server, and records it.
+    /// handed to the server, and records it. `named` when the wallet named that rate as
+    /// the lowest: the fee is then no more than a node asks.
+    #[allow(clippy::too_many_arguments)]
     fn check(
         &mut self,
         chain: &FakeChain,
@@ -217,6 +292,7 @@ impl Model {
         asked: u64,
         kind: Kind,
         refused: bool,
+        named: bool,
         seen: &mut Seen,
         at: &str,
     ) {
@@ -254,24 +330,67 @@ impl Model {
 
         // A node that holds what it shares a coin with takes it: it pays for all it
         // takes out and for its own relay, at a rate above each one it shares a coin with.
-        let (asked_for, shared) = self.asked_of(chain, new);
-        if !shared.is_empty() {
+        let node = self.asked_of(chain, new);
+        if !node.shared.is_empty() {
             seen.replacements += 1;
-            if shared.len() > 1 {
+            if node.shared.len() > 1 {
                 seen.over_several += 1;
             }
             assert!(
-                fee >= asked_for + vsize,
-                "{at}: {fee} sats where a node asks {asked_for} and {vsize} for relay"
+                fee >= node.fees + vsize,
+                "{at}: {fee} sats where a node asks {} and {vsize} for relay",
+                node.fees
             );
-            for rival in shared {
-                let rival = &self.handed[rival];
-                assert!(
-                    u128::from(fee) * u128::from(rival.tx.weight().to_wu())
-                        > u128::from(rival.fee) * u128::from(weight),
-                    "{at}: the rate is not above the rate of {}",
-                    rival.tx.compute_txid()
-                );
+            assert!(
+                node_rate(fee, vsize) > node.rate,
+                "{at}: {fee} sats for {vsize} vbytes is not above {} per 1000",
+                node.rate
+            );
+        }
+        // The rate named is the lowest: at it the fee is what a node asks, 1 sat/vB
+        // above the rate to beat, and what the size before signing and the rounding of
+        // the rate add. A child pays for its parents on top, by design.
+        if named && kind != Kind::Child {
+            seen.bounded += 1;
+            let planned = vsize_of(weight + for_signatures);
+            let by_rate = ((node.rate + 1000) * planned).div_ceil(1000);
+            let most = (node.fees + planned).max(by_rate)
+                + (weight + for_signatures).div_ceil(1000)
+                + 2
+                + if kind == Kind::Payment && new.output.len() == 1 {
+                    546 + at_rate(172)
+                } else {
+                    0
+                };
+            if fee > most {
+                // With what a node may hold: fee, weight and coins of each, and a star
+                // on those that share a coin with the new one.
+                let short = |outpoint: &OutPoint| {
+                    format!("{}:{}", &outpoint.txid.to_string()[..6], outpoint.vout)
+                };
+                let held: Vec<String> = self
+                    .may_be_held(chain)
+                    .into_iter()
+                    .map(|at| {
+                        let handed = &self.handed[at];
+                        let mut coins: Vec<String> = inputs(&handed.tx).iter().map(short).collect();
+                        coins.sort();
+                        format!(
+                            "{}{} {} sats {} wu [{}]",
+                            if node.shared.contains(&at) { "*" } else { "" },
+                            &handed.tx.compute_txid().to_string()[..6],
+                            handed.fee,
+                            handed.tx.weight().to_wu(),
+                            coins.join(" ")
+                        )
+                    })
+                    .collect();
+                let mut coins: Vec<String> = inputs(new).iter().map(short).collect();
+                coins.sort();
+                seen.not_lowest.push(format!(
+                    "{at}: at the rate named, {asked}, pays {fee} for {weight} wu where a node asks {most} ({kind:?}, [{}]); held {held:#?}",
+                    coins.join(" ")
+                ));
             }
         }
         self.by_txid.insert(txid, self.handed.len());
@@ -295,10 +414,21 @@ fn refused(result: &OnchainSendResult) -> bool {
 /// One call an app makes, at one rate.
 #[derive(Clone)]
 enum Call {
-    Pay { to: String, amount: u64 },
-    Everything { to: String },
-    Bump { txid: String },
-    Child { txid: String },
+    Pay {
+        to: String,
+        amount: u64,
+        named: Option<Vec<OnchainOutPoint>>,
+    },
+    Everything {
+        to: String,
+        named: Option<Vec<OnchainOutPoint>>,
+    },
+    Bump {
+        txid: String,
+    },
+    Child {
+        txid: String,
+    },
 }
 
 async fn make(
@@ -310,14 +440,35 @@ async fn make(
     let wallet = wallet.clone();
     let rate = kwu(rate);
     match (call.clone(), prepared) {
-        (Call::Pay { to, amount }, false) => wallet.send_to_address(to, amount, rate, None).await,
-        (Call::Pay { to, amount }, true) => {
+        (Call::Pay { to, amount, named }, false) => {
+            let quote = wallet
+                .clone()
+                .calculate_total_fee(to.clone(), amount, rate, named.clone())
+                .await;
+            let sent = wallet
+                .send_to_address(to, amount, rate, named.clone())
+                .await;
+            // Every failure of the send is the failure of the quote, but for an amount
+            // the balance covers only without its fee, which is quoted as a send of
+            // everything.
+            match (&quote, &sent) {
+                (Ok(_), Ok(_)) => {}
+                (Err(quoted), Err(error)) if quoted == error => {}
+                (_, Err(OnchainWalletError::InsufficientFunds)) if named.is_none() => {}
+                other => panic!("the quote and the send disagree: {other:?}"),
+            }
+            sent
+        }
+        (Call::Pay { to, amount, named }, true) => {
             // The quote, the prepared transaction and the send say the same.
             let quote = wallet
                 .clone()
-                .calculate_total_fee(to.clone(), amount, rate, None)
+                .calculate_total_fee(to.clone(), amount, rate, named.clone())
                 .await;
-            match wallet.prepare_send_to_address(to, amount, rate, None).await {
+            match wallet
+                .prepare_send_to_address(to, amount, rate, named)
+                .await
+            {
                 Ok(prepared) => {
                     assert_eq!(quote, Ok(prepared.mining_fee_sats()));
                     prepared.broadcast().await
@@ -332,10 +483,15 @@ async fn make(
                 }
             }
         }
-        (Call::Everything { to }, false) => wallet.send_all_to_address(to, rate, None).await,
-        (Call::Everything { to }, true) => {
-            let quote = wallet.clone().quote_send_all(to.clone(), rate, None).await;
-            match wallet.prepare_send_all_to_address(to, rate, None).await {
+        (Call::Everything { to, named }, false) => {
+            wallet.send_all_to_address(to, rate, named).await
+        }
+        (Call::Everything { to, named }, true) => {
+            let quote = wallet
+                .clone()
+                .quote_send_all(to.clone(), rate, named.clone())
+                .await;
+            match wallet.prepare_send_all_to_address(to, rate, named).await {
                 Ok(prepared) => {
                     assert_eq!(
                         quote.map(|quote| quote.fee_sats),
@@ -368,7 +524,56 @@ async fn make(
     }
 }
 
+/// Whether the wallet would make `call` at `rate`, without making it.
+async fn quote(
+    wallet: &Arc<OnchainWallet>,
+    call: &Call,
+    rate: u64,
+) -> Result<(), OnchainWalletError> {
+    let wallet = wallet.clone();
+    let prepared = match call.clone() {
+        Call::Pay { to, amount, named } => {
+            return wallet
+                .calculate_total_fee(to, amount, kwu(rate), named)
+                .await
+                .map(|_| ())
+        }
+        Call::Everything { to, named } => {
+            return wallet
+                .quote_send_all(to, kwu(rate), named)
+                .await
+                .map(|_| ())
+        }
+        Call::Bump { txid } => wallet.prepare_bump_fee_by_rbf(txid, kwu(rate)).await?,
+        Call::Child { txid } => {
+            wallet
+                .prepare_accelerate_by_cpfp(txid, Some(kwu(rate)), None)
+                .await?
+        }
+    };
+    prepared.cancel().await
+}
+
+fn describe(call: &Call) -> String {
+    let count = |named: &Option<Vec<OnchainOutPoint>>| named.as_ref().map_or(0, Vec::len);
+    match call {
+        Call::Pay { amount, named, .. } => format!("pays {amount} from {} named", count(named)),
+        Call::Everything { named, .. } => format!("sends everything of {} named", count(named)),
+        Call::Bump { .. } => "bumps".into(),
+        Call::Child { .. } => "child".into(),
+    }
+}
+
 const RATES: [u64; 8] = [250, 253, 500, 1_250, 2_500, 7_500, 20_000, 60_000];
+
+/// Every second coin is a small one, which a rate makes worth less than its own input.
+fn coin_size(dice: &mut Dice, least: u64) -> u64 {
+    if dice.below(2) == 0 {
+        dice.between(least, 9_000)
+    } else {
+        dice.between(30_000, 2_000_000)
+    }
+}
 
 async fn history(seed: u64, steps: usize, seen: &mut Seen) {
     let mut dice = Dice(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
@@ -376,26 +581,21 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
     let chain = FakeChain::new();
     // Every second wallet holds coins of all four address types.
     let wallet = if seed % 2 == 0 {
-        let coins: Vec<u64> = (0..dice.between(3, 8))
-            .map(|_| dice.between(30_000, 2_000_000))
+        let coins: Vec<u64> = (0..dice.between(3, 12))
+            .map(|_| coin_size(&mut dice, 400))
             .collect();
         funded(dir.path(), &chain, &coins).await
     } else {
         let wallet = open_mixed(dir.path(), &chain);
-        for _ in 0..dice.between(3, 8) {
+        for _ in 0..dice.between(3, 12) {
             let address_type = [
                 OnchainAddressType::NativeSegwit,
                 OnchainAddressType::Taproot,
                 OnchainAddressType::NestedSegwit,
                 OnchainAddressType::Legacy,
             ][dice.below(4)];
-            fund_type(
-                &wallet,
-                &chain,
-                address_type,
-                dice.between(30_000, 2_000_000),
-            )
-            .await;
+            let sats = coin_size(&mut dice, 700);
+            fund_type(&wallet, &chain, address_type, sats).await;
         }
         wallet.clone().sync().await.unwrap();
         wallet
@@ -409,15 +609,37 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
         let rows = pending(&wallet).await;
         let any_row =
             |dice: &mut Dice| (!rows.is_empty()).then(|| rows[dice.below(rows.len())].txid.clone());
+        // One call in four names the coins it spends.
+        let coins_now = spendable(&wallet).await;
+        let pick = |dice: &mut Dice| -> Option<Vec<OnchainOutPoint>> {
+            if dice.below(4) != 0 || coins_now.is_empty() {
+                return None;
+            }
+            let mut picked: Vec<OnchainOutPoint> = coins_now
+                .iter()
+                .filter(|_| dice.below(3) == 0)
+                .map(outpoint)
+                .collect();
+            if picked.is_empty() {
+                picked.push(outpoint(&coins_now[dice.below(coins_now.len())]));
+            }
+            Some(picked)
+        };
         let call = match dice.below(100) {
             0..=34 => Some(Call::Pay {
                 to: recipients[dice.below(3)].clone(),
-                amount: dice.between(5_000, 400_000),
+                amount: if dice.below(3) == 0 {
+                    dice.between(600, 6_000)
+                } else {
+                    dice.between(5_000, 400_000)
+                },
+                named: pick(&mut dice),
             }),
-            35..=37 => Some(Call::Everything {
+            35..=39 => Some(Call::Everything {
                 to: recipients[dice.below(3)].clone(),
+                named: pick(&mut dice),
             }),
-            38..=57 => any_row(&mut dice).map(|txid| Call::Bump { txid }),
+            40..=57 => any_row(&mut dice).map(|txid| Call::Bump { txid }),
             58..=62 => any_row(&mut dice).map(|txid| Call::Child { txid }),
             63..=79 => {
                 // The server loses a transaction, and the wallet finds out.
@@ -479,12 +701,19 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
             Call::Pay { .. } => Kind::Payment,
             Call::Everything { .. } => Kind::Everything,
             Call::Child { .. } => Kind::Child,
-            Call::Bump { txid } => model
-                .kinds
-                .get(&txid.parse::<Txid>().unwrap())
-                .copied()
-                .unwrap_or(Kind::Payment),
+            // A bump of a send of everything can add coins and leave change too small.
+            Call::Bump { txid } => match model.kinds.get(&txid.parse::<Txid>().unwrap()) {
+                Some(Kind::Child) => Kind::Child,
+                _ => Kind::Payment,
+            },
         };
+        if matches!(
+            &call,
+            Call::Pay { named: Some(_), .. } | Call::Everything { named: Some(_), .. }
+        ) {
+            seen.named += 1;
+        }
+        let at = format!("{at} {}", describe(&call));
         let prepared = dice.below(3) == 0;
         let mut rate = RATES[dice.below(RATES.len())] + dice.between(0, 300);
         let mut again = false;
@@ -496,7 +725,7 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
                 Ok(result) => {
                     assert!(!handed.is_empty(), "{at}");
                     for tx in &handed {
-                        model.check(&chain, tx, rate, kind, refused(&result), seen, &at);
+                        model.check(&chain, tx, rate, kind, refused(&result), again, seen, &at);
                     }
                     break;
                 }
@@ -510,6 +739,30 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
                         !again,
                         "{at}: asked again at {rate}, named {min_sat_per_kwu}"
                     );
+                    // The rate named is the lowest: one below it is refused for the same
+                    // rate, and no rate on the way up to it is one the call is made at.
+                    let mut tried = rate + 1;
+                    let mut ladder = Vec::new();
+                    while tried < min_sat_per_kwu - 1 {
+                        ladder.push(tried);
+                        tried += tried / 8 + 1;
+                    }
+                    if min_sat_per_kwu > rate + 1 {
+                        ladder.push(min_sat_per_kwu - 1);
+                    }
+                    for tried in ladder {
+                        match quote(&wallet, &call, tried).await {
+                            Err(OnchainWalletError::ReplacementFeeTooLow {
+                                min_sat_per_kwu: there,
+                            }) if there == min_sat_per_kwu => {}
+                            other => {
+                                seen.not_lowest.push(format!(
+                                    "{at}: at {rate} named {min_sat_per_kwu}, at {tried}: {other:?}"
+                                ));
+                                break;
+                            }
+                        }
+                    }
                     again = true;
                     seen.asked_again += 1;
                     rate = min_sat_per_kwu;
@@ -536,6 +789,9 @@ async fn histories(seeds: std::ops::Range<u64>) {
     assert!(seen.replacements >= 40, "{seen:?}");
     assert!(seen.asked_again >= 15, "{seen:?}");
     assert!(seen.over_several >= 5, "{seen:?}");
+    assert!(seen.named >= 20, "{seen:?}");
+    assert!(seen.bounded >= 15, "{seen:?}");
+    assert!(seen.not_lowest.is_empty(), "{:#?}", seen.not_lowest);
 }
 
 #[tokio::test]
@@ -568,6 +824,7 @@ async fn no_call_pays_more_than_its_rate_or_less_than_a_node_asks_long() {
     for seed in from.parse::<u64>().unwrap()..to.parse().unwrap() {
         history(seed, 60, &mut seen).await;
     }
+    assert!(seen.not_lowest.is_empty(), "{:#?}", seen.not_lowest);
     // `FEE_RULE_SHOW=1` fails the run with what the histories reached.
     assert!(std::env::var("FEE_RULE_SHOW").is_err(), "{seen:?}");
 }

@@ -244,6 +244,12 @@ bump adds, of the parent's outputs a child spends, and of a send of everything. 
 wallet can deliver at that rate, and the coins it leaves stay in the balance;
 `quote_send_all` and a prepared send say how many they are and what they hold, so the app can
 explain the rest. When no coin is worth sending the call fails with `UneconomicalOutputs`.
+The same goes for coins that a transaction a server lost also spends (next section but
+one): spending them makes the new transaction a replacement, which has to pay that
+transaction's fee and beat its rate over its whole size. When that costs more than those
+coins bring, a send of everything leaves them out and counts them, and a payment does not
+reach for them. Coins that the same lost transactions connect are judged together. A send
+of everything that the address rule forces onto such a coin spends it whatever it costs.
 Outputs named in `utxos_to_spend` of a payment are spent as named. A send of everything that
 would be over 400,000 weight units fails with `TransactionTooLarge`: name a part of the
 outputs per send.
@@ -558,12 +564,22 @@ could hold of them:
 - A dismissed transaction counts like any other. The wallet forgot it; a node may not have.
 - A confirmed transaction, and one that lost to a confirmed transaction, no longer count.
 
-The fee is exact for payments with fee bumps, for sends that span several of them, and
-for a transaction with children and versions of those. Where stored transactions share
-coins crosswise (two sends that each took a coin of the other's payment, or children of
-different parents on one coin) it can name more than a node would ask, never less. The rate named is the
-lowest for the coins the call chose, so a payment with other coins to choose from may be
-possible at a lower rate with `utxos_to_spend`.
+A stored transaction that spends an unconfirmed coin's ancestor differently than the
+wallet does now cannot be in a mempool with the new transaction, and does not count.
+
+The fee is the most any mempool could hold, worked out exactly while no more than 12
+stored transactions are involved. Beyond that it is exact for payments with fee bumps, for
+sends that span several of them, and for a transaction with children and versions of
+those; where stored transactions share coins crosswise (two sends that each took a coin
+of the other's payment, or children of different parents on one coin) it can then name
+more than a node would ask, never less.
+
+The rate named is the lowest at which the call makes its transaction: coins drop out and
+change disappears as the rate goes up, so the wallet looks for it between the rate asked
+for and the first one that worked. A payment whose coins cannot pay what the transactions
+on them ask at any rate takes another coin. Among coins that lost transactions also spend,
+the ones that cost least to replace come first. With other coins to choose from, a lower
+rate may still be possible with `utxos_to_spend`.
 
 With `utxos_to_spend`, and in a send of everything that the rule does not force, the
 wallet does not check that a replacement adds no unconfirmed coin. A node that still
