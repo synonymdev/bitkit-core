@@ -181,12 +181,13 @@ fn a_contract_with_the_wallets_own_keys_passes_and_gives_the_records_lockup() {
 
 #[test]
 fn a_contract_that_differs_from_its_terms_is_refused() {
-    let cases: [(&str, Value, &str); 8] = [
+    let cases: [(&str, Value, &str); 9] = [
         ("quote_id", json!("other"), "not of one swap"),
         ("swap_id", json!("../x"), "not a UUID"),
         ("lock_profile", json!("taproot_boltz"), "P2WSH"),
         ("onchain_amount_sat", json!("1"), "quoted amount"),
         ("timeout_block_height", json!(TIMEOUT + 1), "lock is not"),
+        ("timeout_block_height", json!(500_000_000), "block height"),
         ("provider_pubkey", json!("02"), "compressed"),
         (
             "lock",
@@ -230,6 +231,40 @@ fn a_hold_invoice_that_differs_from_the_quote_is_refused() {
         swap.contract["invoice"] = json!(invoice);
         refused(swap.check(SEED), why);
     }
+    let swap = Swap::new();
+    let contract = kept(&swap.contract).to_string();
+    // An invoice that names no expiry lasts an hour from its timestamp.
+    let late = check_contract_at(&swap.record(), &contract, TIP, NOW_S + 3_500, SEED, None);
+    refused(late, "expired");
+}
+
+#[test]
+fn a_swap_that_pays_no_one_else_pays_the_wallet_alone() {
+    let swap = Swap::new();
+    let cost = check_quote(&swap.quote.to_string(), None, &address(2)).unwrap();
+    assert_eq!(cost.to_wallet_sat, swap.lockup() - cost.claim_fee_sat);
+    let outputs = Outputs::new(None, &address(2), Network::Regtest).unwrap();
+    let script = sample_script().unwrap();
+    let tx = outputs
+        .claim(OutPoint::null(), swap.lockup(), &script, 2, &swap.keys)
+        .unwrap();
+    assert_eq!(tx.output.len(), 1);
+}
+
+proptest::proptest! {
+    #[test]
+    fn a_lockup_sized_at_a_rate_pays_its_claim_at_that_rate(
+        amount_sat in DUST_SAT..=2_100_000_000_000_000,
+        rate in 0u64..=10_000,
+    ) {
+        let to = PubkySwapPayTo { amount_sat, ..pay_to() };
+        let lockup = lockup_sat(&to, &address(2), rate, Network::Regtest).unwrap();
+        let outputs = Outputs::new(Some((PAYEE, amount_sat)), &address(2), Network::Regtest).unwrap();
+        let script = sample_script().unwrap();
+        let (fee, rest) = outputs.split(&script, lockup, rate).unwrap();
+        proptest::prop_assert_eq!(fee, outputs.vsize(&script) * rate.max(1));
+        proptest::prop_assert_eq!(rest, DUST_SAT);
+    }
 }
 
 #[test]
@@ -254,7 +289,27 @@ fn a_quote_is_priced_and_a_wrong_or_costly_one_refused() {
     refused(changed("fee_rate_sat_vb", json!(u64::MAX)), "larger one");
     refused(changed("dir", json!("submarine")), "on-chain are supported");
     refused(changed("to", json!("btc-bitcoin-p2wpkh")), "mainnet");
-    refused(changed("to", json!("btc-moon-p2wpkh")), "delivers to");
+    for to in [
+        "btc-moon-p2wpkh",
+        "btc-test-p2wpkh",
+        "btc-regtest-",
+        "btc-regtest-p2wsh",
+    ] {
+        refused(changed("to", json!(to)), "delivers to");
+    }
+    for blocks in [0, 71, 289, u64::MAX] {
+        refused(
+            changed("htlc_timeout_blocks", json!(blocks)),
+            "out of bounds",
+        );
+    }
+    // 144 blocks leave a claim its 36 with 102 confirmations, and not with 103.
+    assert!(changed("required_confirmations", json!(102)).is_ok());
+    refused(
+        changed("required_confirmations", json!(103)),
+        "out of bounds",
+    );
+    refused(changed("required_confirmations", json!(0)), "out of bounds");
     let mut costly = swap.quote.clone();
     costly["service_fee_sat"] = json!("9000");
     costly["total_sat"] = json!((swap.lockup() + 9_300).to_string());
@@ -374,14 +429,18 @@ fn a_preimage_that_may_be_public_is_claimed_past_the_window() {
         txid: "aa".into(),
         tx_hex: String::new(),
         published: false,
-        seen: false,
+        other_claim: false,
+        unsent: vec!["bb".into()],
     };
     let own = json!({ "observed": { "claim_txid": "aa" } });
-    let unsent = standing(own.clone(), Default::default(), Some(&saved));
-    assert!(matches!(
-        step(unsent, 999, TIMEOUT - 6),
-        Next::Report(PubkySwapDispatchState::TooLate { .. })
-    ));
+    // So does one it signed before and replaced.
+    for own in [own.clone(), json!({ "observed": { "claim_txid": "bb" } })] {
+        let unsent = standing(own, Default::default(), Some(&saved));
+        assert!(matches!(
+            step(unsent, 999, TIMEOUT - 6),
+            Next::Report(PubkySwapDispatchState::TooLate { .. })
+        ));
+    }
     saved.published = true;
     let sent = standing(own, Default::default(), Some(&saved));
     assert!(matches!(step(sent, 0, TIMEOUT), Next::Claim { .. }));
@@ -392,6 +451,17 @@ fn a_returned_payment_or_a_doubtful_record_stops_a_first_claim() {
     let returned = standing(json!({ "failed_back": true }), Default::default(), None);
     let state = Next::Report(PubkySwapDispatchState::PaymentReturned);
     assert_eq!(step(returned, 999, TIP), state);
+    let failed = PubkySwapClaimFacts {
+        payment_failed: true,
+        ..Default::default()
+    };
+    assert_eq!(step(standing(json!({}), failed, None), 999, TIP), state);
+    let copies = PubkySwapClaimFacts {
+        record_in_doubt: true,
+        ..Default::default()
+    };
+    let ask = Next::Report(PubkySwapDispatchState::NeedsConfirmation);
+    assert_eq!(step(standing(json!({}), copies, None), 999, TIP), ask);
     for flag in ["uploaded", "recovered", "disputed"] {
         let doubt = standing(json!({ flag: true }), Default::default(), None);
         let ask = Next::Report(PubkySwapDispatchState::NeedsConfirmation);
@@ -490,63 +560,156 @@ fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
     url
 }
 
-#[test]
-#[serial_test::serial(pubky_swaps_store)]
-fn a_claim_goes_out_only_once_the_record_names_it() {
-    let base = std::env::temp_dir().join(format!("pubky-swaps-{}", uuid::Uuid::new_v4()));
-    store::init(base.to_str().unwrap()).unwrap();
-    let mut swap = Swap::new();
-    let chain = Arc::new(Mutex::new(Chain {
-        tip: TIP,
-        history: vec![(999, swap.funding(swap.lockup()))],
-        ..Default::default()
-    }));
-    let electrum_url = electrum_server(chain.clone());
-    let advance = |swap: &Swap, payout: u8| {
+/// A wallet with its own store and a loopback chain that holds the swap's lockup.
+struct Wallet {
+    base: PathBuf,
+    chain: Arc<Mutex<Chain>>,
+    electrum_url: String,
+}
+
+impl Wallet {
+    fn new(swap: &Swap) -> Self {
+        let base = std::env::temp_dir().join(format!("pubky-swaps-{}", uuid::Uuid::new_v4()));
+        store::init(base.to_str().unwrap()).unwrap();
+        let chain = Arc::new(Mutex::new(Chain {
+            tip: TIP,
+            history: vec![(999, swap.funding(swap.lockup()))],
+            ..Default::default()
+        }));
+        Self {
+            base,
+            electrum_url: electrum_server(chain.clone()),
+            chain,
+        }
+    }
+
+    fn chain(&self) -> std::sync::MutexGuard<'_, Chain> {
+        self.chain.lock().unwrap()
+    }
+
+    fn advance(
+        &self,
+        swap: &Swap,
+        payout: u8,
+        facts: PubkySwapClaimFacts,
+    ) -> PubkySwapDispatchState {
         advance_blocking(&AdvanceRequest {
             record: swap.record(),
-            facts: Default::default(),
+            facts,
             payee_address: Some(PAYEE.into()),
             payout_address: address(payout),
-            electrum_url: electrum_url.clone(),
+            electrum_url: self.electrum_url.clone(),
             mnemonic: SEED.into(),
             bip39_passphrase: None,
         })
         .unwrap()
-    };
-    let PubkySwapDispatchState::CommitClaim { txid } = advance(&swap, 2) else {
-        panic!("the first call only signs");
-    };
+    }
+
+    /// The txid the next call asks the app to record.
+    fn commits(&self, swap: &Swap, payout: u8) -> String {
+        match self.advance(swap, payout, Default::default()) {
+            PubkySwapDispatchState::CommitClaim { txid } => txid,
+            other => panic!("expected a claim to record, got {other:?}"),
+        }
+    }
+}
+
+impl Drop for Wallet {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_claim_goes_out_only_once_the_record_names_it() {
+    let mut swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    let advance = |swap: &Swap| wallet.advance(swap, 2, Default::default());
+    let txid = wallet.commits(&swap, 2);
     // Another address of the wallet doesn't change a claim the record may name already.
-    let commit = PubkySwapDispatchState::CommitClaim { txid: txid.clone() };
-    assert_eq!(advance(&swap, 5), commit);
-    assert!(chain.lock().unwrap().sent.is_empty());
+    assert_eq!(wallet.commits(&swap, 5), txid);
+    assert!(wallet.chain().sent.is_empty());
 
     swap.record["observed"] = json!({ "claim_txid": txid });
     // A refusal of the only attempt leaves the preimage private.
-    chain.lock().unwrap().refuse = true;
+    wallet.chain().refuse = true;
     let pending = PubkySwapDispatchState::ClaimPending { txid: txid.clone() };
-    assert_eq!(advance(&swap, 2), pending);
+    assert_eq!(advance(&swap), pending);
     let saved = SavedClaim::load(&swap.keys.payment_hash).unwrap().unwrap();
     assert!(!saved.published);
 
-    chain.lock().unwrap().refuse = false;
+    wallet.chain().refuse = false;
     let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid: txid.clone() };
-    assert_eq!(advance(&swap, 2), broadcast);
-    let claim: Transaction = deserialize_hex(&chain.lock().unwrap().sent[0]).unwrap();
+    assert_eq!(advance(&swap), broadcast);
+    let claim: Transaction = deserialize_hex(&wallet.chain().sent[0]).unwrap();
     assert_eq!(claim.compute_txid().to_string(), txid);
 
-    // Dropped from the mempool past the window, the same claim goes out again.
-    chain.lock().unwrap().tip = TIMEOUT + 1;
-    assert_eq!(advance(&swap, 2), broadcast);
-    assert_eq!(chain.lock().unwrap().sent.len(), 2);
-    chain.lock().unwrap().history.push((TIP as i32 + 1, claim));
+    // Dropped from the mempool past the window, the same claim goes out again, and a server that
+    // refuses it now doesn't make it private.
+    wallet.chain().tip = TIMEOUT + 1;
+    wallet.chain().refuse = true;
+    assert_eq!(advance(&swap), pending);
+    wallet.chain().refuse = false;
+    assert_eq!(advance(&swap), broadcast);
+    assert_eq!(wallet.chain().sent.len(), 2);
+    wallet.chain().history.push((TIP as i32 + 1, claim));
     let claimed = PubkySwapDispatchState::Claimed {
         txid,
         confirmations: 145,
     };
-    assert_eq!(advance(&swap, 2), claimed);
-    let _ = std::fs::remove_dir_all(base);
+    assert_eq!(advance(&swap), claimed);
+}
+
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_claim_goes_out_unrecorded_only_while_the_dispatch_is_unreachable() {
+    let swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    wallet.commits(&swap, 2);
+    let offline = PubkySwapClaimFacts {
+        dispatch_unreachable: true,
+        ..Default::default()
+    };
+    let state = wallet.advance(&swap, 2, offline);
+    assert!(matches!(
+        state,
+        PubkySwapDispatchState::ClaimBroadcast { .. }
+    ));
+    assert_eq!(wallet.chain().sent.len(), 1);
+}
+
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn another_devices_claim_counts_as_sent_after_this_one_replaces_it() {
+    let mut swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    wallet.chain().tip = TIMEOUT - 1;
+    swap.record["observed"] = json!({ "claim_txid": "aa".repeat(32) });
+    let txid = wallet.commits(&swap, 2);
+    swap.record["observed"] = json!({ "claim_txid": txid });
+    let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid };
+    assert_eq!(wallet.advance(&swap, 2, Default::default()), broadcast);
+}
+
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_replaced_lockup_gets_a_new_claim_and_keeps_the_window() {
+    let mut swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    let first = wallet.commits(&swap, 2);
+    swap.record["observed"] = json!({ "claim_txid": first });
+    let mut funding = swap.funding(swap.lockup());
+    funding.output[0].value = Amount::from_sat(701);
+    wallet.chain().history = vec![(999, funding)];
+    let second = wallet.commits(&swap, 2);
+    assert_ne!(first, second);
+    // The record still names the first, which was never sent.
+    wallet.chain().tip = TIMEOUT - 6;
+    let too_late = PubkySwapDispatchState::TooLate {
+        timeout_block_height: TIMEOUT,
+    };
+    assert_eq!(wallet.advance(&swap, 2, Default::default()), too_late);
 }
 
 #[test]

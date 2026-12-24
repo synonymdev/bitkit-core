@@ -124,7 +124,10 @@ fn identity_pubky(secret: &[u8; 32]) -> String {
 
 /// Trims like the Paykit Router's on-chain check, so an endpoint the router accepts parses here
 /// too.
-pub(super) fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, PubkySwapError> {
+pub(super) fn parse_address(
+    address: &str,
+    network: bitcoin::Network,
+) -> Result<Address, PubkySwapError> {
     Address::from_str(address.trim())
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))?
         .require_network(network)
@@ -610,7 +613,10 @@ pub(super) fn electrum(url: &str) -> Result<ElectrumClient, PubkySwapError> {
     electrum_with_retries(url, 1)
 }
 
-pub(super) fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumClient, PubkySwapError> {
+pub(super) fn electrum_with_retries(
+    url: &str,
+    retries: u8,
+) -> Result<ElectrumClient, PubkySwapError> {
     let config = ConfigBuilder::new()
         .timeout(Some(ELECTRUM_TIMEOUT))
         .retry(retries)
@@ -620,7 +626,7 @@ pub(super) fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumCl
 
 pub(super) fn chain_tip(electrum_url: &str) -> Result<u32, PubkySwapError> {
     let client = electrum(electrum_url)?;
-    Ok(client.block_headers_subscribe()?.height as u32)
+    u32::try_from(client.block_headers_subscribe()?.height).map_err(PubkySwapError::chain)
 }
 
 /// Commit to a routed quote. Returns the hold invoice the wallet pays over Lightning; nothing

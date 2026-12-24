@@ -27,7 +27,7 @@ use electrum_client::ElectrumApi;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use swap_common::onchain::{estimate_spend_fee, extract_preimage, spend_vsize};
-use swap_common::timelock::claim_start_is_safe;
+use swap_common::timelock::{claim_start_is_safe, CLAIM_ABORT_MARGIN};
 
 use super::client::{
     advancing_lock, chain_tip, electrum, electrum_with_retries, is_refusal, now_unix,
@@ -45,6 +45,12 @@ const DUST_SAT: u64 = 546;
 const TIMEOUT_TOLERANCE: u64 = 3;
 /// How far a hold invoice's final CLTV delta may exceed the quote's timeout (swap spec Section 5).
 const HOLD_SLACK_BLOCKS: u64 = 72;
+/// The blocks a quote may give its lockup (swap spec Section 5, Timeout and confirmation bounds).
+const TIMEOUT_BLOCKS: std::ops::RangeInclusive<u64> = 72..=288;
+/// The least blocks a claim has to confirm, from the lockup's confirmation to the abort margin.
+const CLAIM_BLOCKS: u64 = 36;
+/// From here on the script reads a timeout as a Unix time (BIP 65).
+const LOCK_TIME_THRESHOLD: u32 = 500_000_000;
 
 /// A new swap's public values, for the `swap.commit` body. The wallet derives the secrets again
 /// from its seed and `owner_ref`.
@@ -127,7 +133,7 @@ pub enum PubkySwapDispatchState {
     CommitClaim { txid: String },
     /// The record can't rule out another claim: ask the user, then set `user_confirmed`.
     NeedsConfirmation,
-    /// The claim was sent, but no server has it yet: call again.
+    /// The claim is due, but no server took it this time: call again.
     ClaimPending { txid: String },
     /// The claim is in the mempool.
     ClaimBroadcast { txid: String },
@@ -298,15 +304,20 @@ fn network_of(quote: &Quote) -> Result<Network, PubkySwapError> {
             "Only swaps from Lightning to on-chain are supported.",
         ));
     }
-    let network = quote.to.strip_prefix("btc-").and_then(|rest| {
-        let (network, _script) = rest.split_once('-')?;
-        Network::from_core_arg(match network {
-            "testnet" => "test",
-            other => other,
-        })
-        .ok()
-        .or((network == "bitcoin").then_some(Network::Bitcoin))
-    });
+    let network = match quote
+        .to
+        .strip_prefix("btc-")
+        .and_then(|r| r.split_once('-'))
+    {
+        Some((network, "p2tr" | "p2wpkh" | "p2sh" | "p2pkh")) => match network {
+            "bitcoin" => Some(Network::Bitcoin),
+            "testnet" => Some(Network::Testnet),
+            "signet" => Some(Network::Signet),
+            "regtest" => Some(Network::Regtest),
+            _ => None,
+        },
+        _ => None,
+    };
     match network {
         Some(Network::Bitcoin) => Err(mainnet()),
         Some(network) => Ok(network),
@@ -321,8 +332,9 @@ fn mainnet() -> PubkySwapError {
     PubkySwapError::invalid("Swap routes are not available on mainnet yet.")
 }
 
-/// Checks a quote's price: its total is its parts, and its fees are within the wallet's bound.
-fn check_price(quote: &Quote, network: Network) -> Result<(), PubkySwapError> {
+/// Checks a quote's terms: its total is its parts, its fees are within the wallet's bound, and its
+/// timeout leaves the claim time to confirm without holding the payment too long.
+fn check_terms(quote: &Quote, network: Network) -> Result<(), PubkySwapError> {
     let fees = quote
         .service_fee_sat
         .0
@@ -337,6 +349,14 @@ fn check_price(quote: &Quote, network: Network) -> Result<(), PubkySwapError> {
     if u128::from(fees) > max {
         return Err(PubkySwapError::validation(format!(
             "the quote's fees are {fees} sat, more than {max}"
+        )));
+    }
+    let blocks = quote.htlc_timeout_blocks;
+    let required = policy(network).effective_confirmations(quote.required_confirmations);
+    let needed = u64::from(required) + u64::from(CLAIM_ABORT_MARGIN) + CLAIM_BLOCKS;
+    if quote.required_confirmations == 0 || !TIMEOUT_BLOCKS.contains(&blocks) || blocks < needed {
+        return Err(PubkySwapError::validation(format!(
+            "the quote's timeout of {blocks} blocks with {required} confirmations is out of bounds"
         )));
     }
     Ok(())
@@ -530,7 +550,7 @@ pub fn check_quote(
 ) -> Result<PubkySwapDispatchCost, PubkySwapError> {
     let quote: Quote = serde_json::from_str(body).map_err(|e| invalid_json("quote", e))?;
     let network = network_of(&quote)?;
-    check_price(&quote, network)?;
+    check_terms(&quote, network)?;
     let payee = pay_to.map(|to| (to.address.as_str(), to.amount_sat));
     let outputs = Outputs::new(payee, payout_address, network)?;
     let script = sample_script()?;
@@ -589,6 +609,9 @@ fn derive_lockup(
     if contract.onchain_amount_sat != quote.amount_sat {
         return refuse("the contract's lockup is not the quoted amount");
     }
+    if contract.timeout_block_height >= LOCK_TIME_THRESHOLD {
+        return refuse("the contract's timeout is not a block height");
+    }
     let provider = PublicKey::from_str(&contract.provider_pubkey)
         .ok()
         .filter(|key| key.compressed)
@@ -629,7 +652,8 @@ fn check_invoice(
     if invoice.payment_hash().as_byte_array() != payment_hash {
         return refuse("locked to another payment hash");
     }
-    if invoice.amount_milli_satoshis() != quote.total_sat.0.checked_mul(1_000) {
+    let total_msat = quote.total_sat.0.checked_mul(1_000);
+    if total_msat.is_none() || invoice.amount_milli_satoshis() != total_msat {
         return refuse("asks for another amount than quoted");
     }
     if invoice.min_final_cltv_expiry_delta()
@@ -661,7 +685,7 @@ fn check_contract_at(
     let contract = unb64_json::<Body<Contract>>("contract", &kept.msg)?.body;
     let quote = record.quote()?;
     let network = network_of(&quote)?;
-    check_price(&quote, network)?;
+    check_terms(&quote, network)?;
     let commit = record.commit()?;
     let lockup = derive_lockup(&quote, &commit, &contract, network, mnemonic, passphrase)?;
     if uuid::Uuid::parse_str(&contract.swap_id).is_err() {
@@ -714,16 +738,21 @@ pub async fn check_contract(
     .await
 }
 
-/// This device's claim of a swap, kept so it is known after a crash whether it was ever sent.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// This device's claim of a swap, kept so it is known after a crash whether it was ever sent. Its
+/// transaction holds the preimage, so it has no `Debug`.
+#[derive(Serialize, Deserialize)]
 struct SavedClaim {
     txid: String,
     tx_hex: String,
     /// Set before this device first broadcasts a claim of the swap, and kept for a rebuilt one:
     /// the preimage may be public.
     published: bool,
-    /// A server took this transaction.
-    seen: bool,
+    /// The record named a claim this device doesn't know when this one was signed. It stays so once
+    /// this one's txid has replaced that in the record.
+    other_claim: bool,
+    /// The txids of claims this device signed before this one and never sent, one of which the
+    /// record may still name.
+    unsent: Vec<String>,
 }
 
 impl SavedClaim {
@@ -744,6 +773,11 @@ impl SavedClaim {
 
     fn save(&self, payment_hash: &[u8; 32]) -> Result<(), PubkySwapError> {
         store::write_atomic(&Self::path(payment_hash)?, &serde_json::to_vec(self)?)
+    }
+
+    /// Whether `txid` is a claim this device signed and knows it never sent.
+    fn never_sent(&self, txid: &String) -> bool {
+        !self.published && (self.txid == *txid || self.unsent.contains(txid))
     }
 
     fn spends(&self, outpoint: OutPoint) -> bool {
@@ -778,6 +812,8 @@ struct Terms<'a> {
 struct Standing {
     /// This device sent a claim: it never stops, and it waits for nothing.
     sent_here: bool,
+    /// The record names a claim this device doesn't know, or did when it signed its own.
+    other_claim: bool,
     /// The preimage may be public otherwise: the window no longer matters.
     preimage_public: bool,
     failed_back: bool,
@@ -890,13 +926,13 @@ fn standing_of(
     saved: Option<&SavedClaim>,
 ) -> Standing {
     let recorded = record.observed.as_ref().and_then(|o| o.claim_txid.as_ref());
-    // A txid in the record counts as sent, unless it is this device's and its store shows it never
-    // sent it.
-    let maybe_sent = recorded
-        .is_some_and(|txid| !saved.is_some_and(|saved| !saved.published && saved.txid == *txid));
+    // A txid in the record counts as sent, unless this device signed it and never sent it.
+    let other_claim = saved.is_some_and(|saved| saved.other_claim)
+        || recorded.is_some_and(|txid| !saved.is_some_and(|saved| saved.never_sent(txid)));
     Standing {
         sent_here: saved.is_some_and(|saved| saved.published),
-        preimage_public: maybe_sent || facts.payment_settled || facts.claim_may_be_lost,
+        other_claim,
+        preimage_public: other_claim || facts.payment_settled || facts.claim_may_be_lost,
         failed_back: facts.payment_failed || record.failed_back == Some(true),
         needs_confirmation: (record.in_doubt() || facts.record_in_doubt) && !facts.user_confirmed,
     }
@@ -924,23 +960,16 @@ fn publish(
         saved.save(payment_hash)?;
     }
     match sender.transaction_broadcast(&claim) {
-        Ok(_) => {
-            saved.seen = true;
-            saved.save(payment_hash)?;
-        }
+        Ok(_) => Ok(PubkySwapDispatchState::ClaimBroadcast { txid }),
         Err(e) => {
             log::warn!("pubky swaps: claim broadcast failed, retrying on the next advance: {e}");
             if first_attempt && is_refusal(&e) {
                 saved.published = false;
                 saved.save(payment_hash)?;
             }
+            Ok(PubkySwapDispatchState::ClaimPending { txid })
         }
     }
-    Ok(if saved.seen {
-        PubkySwapDispatchState::ClaimBroadcast { txid }
-    } else {
-        PubkySwapDispatchState::ClaimPending { txid }
-    })
 }
 
 /// What [`advance`] works on.
@@ -1000,21 +1029,27 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
 
     // A sent claim stays the same while its lockup does. So does an unsent one that still pays the
     // same payee: the record may name it already, and the app may pass a new address of its own.
-    let mut claim = match saved.filter(|saved| saved.spends(outpoint)) {
-        Some(saved) if saved.published => saved,
+    let mut claim = match saved {
+        Some(saved) if saved.published && saved.spends(outpoint) => saved,
         saved => {
             let payee = payee_of(&record, request.payee_address.as_deref())?;
             let outputs = Outputs::new(payee, &request.payout_address, network)?;
-            match saved.filter(|saved| saved.pays(outputs.payee.as_ref())) {
-                Some(saved) => saved,
-                None => {
+            match saved {
+                Some(saved) if saved.spends(outpoint) && saved.pays(outputs.payee.as_ref()) => {
+                    saved
+                }
+                saved => {
                     let rate = quote.fee_rate_sat_vb;
                     let tx = outputs.claim(outpoint, value, &lockup.script, rate, &lockup.keys)?;
                     let claim = SavedClaim {
                         txid: tx.compute_txid().to_string(),
                         tx_hex: serialize_hex(&tx),
                         published: standing.sent_here,
-                        seen: false,
+                        other_claim: standing.other_claim,
+                        unsent: saved.map_or_else(Vec::new, |mut saved| {
+                            saved.unsent.push(saved.txid);
+                            saved.unsent
+                        }),
                     };
                     claim.save(&payment_hash)?;
                     claim
