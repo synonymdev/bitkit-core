@@ -653,7 +653,8 @@ that one, so the bump must pay for it too, as the section above describes:
 `ReplacementFeeTooLow { min_sat_per_kwu }` gives the rate, and a bump at that rate pays
 that rate and no more. Thirty bumps of one payment each cost their own rate. The replacement keeps the payment
 outputs and takes the fee from the change. When the change does not reach, it adds the largest confirmed outputs that
-are worth their fee at the new rate, from any account, and what they leave becomes change,
+are worth their fee at the new rate, and at the rate the transactions on the original's
+coins ask when that is higher, from any account, and what they leave becomes change,
 also when the original had none. A transaction whose only output is the wallet's (a child
 made by `accelerate_by_cpfp`, a send of everything to an own address) pays the higher fee out
 of that output. A send of everything to someone else has nothing to take the fee from: with
