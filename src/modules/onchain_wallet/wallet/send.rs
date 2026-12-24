@@ -1297,7 +1297,8 @@ fn standing_on(view: &Counted<'_>, inputs: &[Coin]) -> Beside {
 /// goes to the fee, so the first rate found can be above one that works.
 ///
 /// The wallet never pays more than the rate it was asked for: the caller gets
-/// `ReplacementFeeTooLow` with this rate, and asks again.
+/// `ReplacementFeeTooLow` with this rate, and asks again. When the draft fails for another
+/// reason at the rate it named, that reason is the answer: no rate would have helped.
 fn at_asked_rate(
     rate: FeeRate,
     draft: impl Fn(FeeRate) -> Result<Draft, OnchainWalletError>,
@@ -1312,12 +1313,7 @@ fn at_asked_rate(
     let too_high = OnchainWalletError::FeeRateTooHigh {
         max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
     };
-    let too_low = |rate: u64| {
-        matches!(
-            draft(FeeRate::from_sat_per_kwu(rate)),
-            Err(OnchainWalletError::ReplacementFeeTooLow { .. })
-        )
-    };
+    let made = |rate: u64| draft(FeeRate::from_sat_per_kwu(rate)).is_ok();
     for _ in 0..MAX_RATE_ROUNDS {
         if min > MAX_FEE_RATE_SAT_PER_KWU {
             return Err(too_high);
@@ -1326,22 +1322,21 @@ fn at_asked_rate(
             Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
                 min = min_sat_per_kwu.max(min.saturating_add(1));
             }
-            // Made at this rate, or refused for another reason, which the caller learns
-            // when it asks at this rate.
-            _ => break,
+            Ok(_) => break,
+            Err(other) => return Err(other),
         }
     }
     if min > MAX_FEE_RATE_SAT_PER_KWU {
         return Err(too_high);
     }
-    // Too low at `below`, not at `min`: halved until they are one apart.
+    // Not made at `below`, made at `min`: halved until they are one apart.
     let mut below = rate.to_sat_per_kwu();
     while min.saturating_sub(below) > 1 {
         let middle = below + (min - below) / 2;
-        if too_low(middle) {
-            below = middle;
-        } else {
+        if made(middle) {
             min = middle;
+        } else {
+            below = middle;
         }
     }
     Err(OnchainWalletError::ReplacementFeeTooLow {

@@ -541,7 +541,9 @@ highest. Then every call fails with
 `calculate_send_all_fee`, the prepared and direct sends, `bump_fee_by_rbf`,
 `accelerate_by_cpfp` (for a second child where a first one was lost) and their prepared
 forms. Nothing is built or held. Show the user that rate and ask again with it; at that
-rate the call does not fail for its fee again. A minimum above 1,250,000 sat/kwu is
+rate the call does not fail for its fee again. When the transaction cannot be made at
+the rate it would need, for its funds say, the call fails with that reason and names no
+rate. A minimum above 1,250,000 sat/kwu is
 `FeeRateTooHigh`.
 
 What a node can ask is worked out from the stored transactions, as the most any mempool
