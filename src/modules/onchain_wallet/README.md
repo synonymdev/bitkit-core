@@ -628,7 +628,8 @@ prepared bump whose original got such a transaction before `broadcast` fails the
 unless a destination is given.
 
 A child spends the parent's outputs that are the wallet's and hold more than their input
-costs at the child's rate. When none does, the call fails with `UneconomicalOutputs`.
+costs at the child's rate. When none does, or when what they hold after the child's fee
+is below the dust limit, the call fails with `UneconomicalOutputs`.
 
 `calculate_cpfp_fee_rate` counts the child, sized for the destination it will pay to, the
 parent, and the parent's unconfirmed ancestors whose fees the wallet knows, which are its own

@@ -752,6 +752,34 @@ async fn a_child_leaves_out_the_outputs_that_cost_more_than_they_hold() {
         Err(OnchainWalletError::UneconomicalOutputs)
     );
     assert_eq!(wallet.held_for_test(), (0, 0));
+
+    // An output worth its own input that leaves dust after the child's fee: the funds
+    // are not short of an amount, there is nothing worth sending.
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    let address = wallet.clone().new_address().await.unwrap();
+    let parent = chain.receive_outputs(&address, &[600]);
+    wallet.clone().sync().await.unwrap();
+    for sat_per_vbyte in [3, 4, 6, 9] {
+        assert_eq!(
+            wallet
+                .clone()
+                .prepare_accelerate_by_cpfp(parent.to_string(), Some(rate(sat_per_vbyte)), None)
+                .await
+                .err(),
+            Some(OnchainWalletError::UneconomicalOutputs),
+            "at {sat_per_vbyte} sat/vB"
+        );
+    }
+    // At a rate that leaves an output the child is made.
+    let prepared = wallet
+        .clone()
+        .prepare_accelerate_by_cpfp(parent.to_string(), Some(rate(1)), None)
+        .await
+        .unwrap();
+    prepared.cancel().await.unwrap();
 }
 
 // ── Dropped transactions whose parent is gone ───────────────────────────

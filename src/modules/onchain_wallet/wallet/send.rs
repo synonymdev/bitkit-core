@@ -2731,8 +2731,10 @@ impl OnchainWallet {
                 (script, Some((account, index)))
             }
         };
+        // Each output is worth its own input, and together they may still leave less
+        // than an output can hold after the child's fee.
         let plan = build::plan(&inputs, &[], Remainder::Required(&remainder), 0, rate)
-            .map_err(|_| OnchainWalletError::InsufficientFunds)?;
+            .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
         let replaced_fee =
             Self::fee_to_beat(&rivals(state, &view, None), &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
