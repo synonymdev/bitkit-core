@@ -4065,16 +4065,27 @@ impl OnchainWallet {
     fn dismiss_blocking(&self, txid: Txid) -> Result<(), OnchainWalletError> {
         let min_age = self.unknown_dismiss_age_secs.load(Ordering::Acquire);
         self.with_state(|state| {
-            // The transactions of the payment it took the place of go with it: the app
-            // lists none of them, so this is the only way it can give them up.
+            // The transactions of the payment it took the place of go with it when the
+            // app lists none of them, so this is the only way it can give them up: the
+            // retired ones, and a tracked one that lost to a transaction in a block and
+            // waits for that block to be deep. One in a block itself stays: it is the
+            // payment, and a settling pass would track it again at once.
             let mut writes = vec![BroadcastWrite::Dismiss(txid)];
             if let Some(row) = state.sends.version(&txid) {
+                let unlisted = |other: &Txid, tracked: bool| {
+                    !tracked
+                        || state
+                            .sends
+                            .broadcasts
+                            .get(other)
+                            .is_some_and(|row| row.conflicted && !row.confirmed)
+                };
                 writes.extend(
                     state
                         .sends
                         .replaced_in_payment(row)
                         .into_iter()
-                        .filter(|(_, tracked)| !*tracked)
+                        .filter(|(other, tracked)| unlisted(other, *tracked))
                         .map(|(other, _)| BroadcastWrite::Dismiss(other)),
                 );
             }
