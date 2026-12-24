@@ -157,7 +157,8 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                     }
                     12 => {
                         if let Some(row) = any_row {
-                            chain.drop_tx(row.txid.parse().unwrap());
+                            // Another task may have confirmed it since the rows were read.
+                            chain.drop_unconfirmed(row.txid.parse().unwrap());
                         }
                     }
                     13 => {
@@ -297,7 +298,17 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                     input.previous_output.txid.to_string(),
                     input.previous_output.vout
                 )),
-                "a spent coin is offered"
+                "a spent coin is offered: {} confirmed={} at the server={} row {} of {} inputs, loaded {:?}",
+                &tx.txid[..6],
+                tx.is_confirmed,
+                chain.has_tx(full.compute_txid()),
+                wallet.store_for_test().query_for_test(&format!(
+                    "SELECT COALESCE(group_concat(state || ':' || kind), 'no row')
+                     FROM broadcasts WHERE txid = '{}'",
+                    tx.txid
+                )),
+                full.input.len(),
+                wallet.loaded_accounts_for_test()
             );
         }
     }
@@ -339,9 +350,35 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
         for full in &all {
             let txid = full.compute_txid();
             if chain.has_tx(txid) && !listed_ids.contains(&txid.to_string()) {
+                // With its stored row, and what else spends its coins: whether the
+                // server has that one, whether it is listed, and its row.
+                let row_of = |txid: Txid| {
+                    wallet.store_for_test().query_for_test(&format!(
+                        "SELECT COALESCE(group_concat(state || ':' || kind), 'no row')
+                         FROM broadcasts WHERE txid = '{txid}'"
+                    ))
+                };
+                let rivals: Vec<String> = all
+                    .iter()
+                    .filter(|other| other.compute_txid() != txid)
+                    .filter(|other| !inputs(other).is_disjoint(&inputs(full)))
+                    .map(|other| {
+                        let other = other.compute_txid();
+                        format!(
+                            "{} server={} listed={} {}",
+                            &other.to_string()[..6],
+                            chain.has_tx(other),
+                            listed_ids.contains(&other.to_string()),
+                            row_of(other)
+                        )
+                    })
+                    .collect();
                 odd.push(format!(
-                    "at the server, not listed: {}",
-                    &txid.to_string()[..6]
+                    "at the server, not listed: {} {} confirmed={} inputs={} beside {rivals:?}",
+                    &txid.to_string()[..6],
+                    row_of(txid),
+                    chain.is_confirmed(txid),
+                    full.input.len(),
                 ));
             }
         }

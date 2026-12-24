@@ -377,6 +377,32 @@ impl FakeChain {
         }
     }
 
+    /// [`Self::drop_tx`] for a transaction that is in no block, with nothing in a block
+    /// that spends from it: a server does not lose a confirmed one without a reorg.
+    pub(super) fn drop_unconfirmed(&self, txid: Txid) {
+        let mut txs = self.txs.lock().unwrap();
+        let Some(position) = txs.live(&txid) else {
+            return;
+        };
+        let mut queue = vec![position];
+        let mut seen = HashSet::new();
+        while let Some(at) = queue.pop() {
+            if !seen.insert(at) {
+                continue;
+            }
+            let (tx, txid, confirmed) = txs.list[at].clone();
+            if confirmed.is_some() {
+                return;
+            }
+            for vout in 0..tx.output.len() {
+                if let Some(child) = txs.spends.get(&OutPoint::new(txid, vout as u32)) {
+                    queue.push(*child);
+                }
+            }
+        }
+        txs.drop_with_descendants(position);
+    }
+
     /// Puts a transaction into the server's mempool without a broadcast from the wallet.
     pub(super) fn add_tx(&self, tx: Transaction) -> Txid {
         let txid = tx.compute_txid();
