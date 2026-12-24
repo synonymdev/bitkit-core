@@ -35,7 +35,7 @@ use OnchainBroadcastRejection as Rejection;
 
 // ── What the histories reach ────────────────────────────────────────────
 
-const NAMES: [&str; 35] = [
+const NAMES: [&str; 37] = [
     "histories",
     "steps",
     "new_payment_ok",
@@ -71,8 +71,10 @@ const NAMES: [&str; 35] = [
     "audits",
     "settled_addresses_quoted",
     "max_versions_of_one_payment",
+    "partly_answered_syncs",
+    "synced_again_at_once",
 ];
-static COUNTS: [AtomicU64; 35] = [const { AtomicU64::new(0) }; 35];
+static COUNTS: [AtomicU64; 37] = [const { AtomicU64::new(0) }; 37];
 
 fn count(name: &str) {
     count_by(name, 1);
@@ -381,8 +383,8 @@ impl Model {
     }
 
     /// The app dismissed `txid`. The other transactions of its payment on its coins
-    /// that the app does not list go with it, later ones too, except one the wallet knew to be in a
-    /// block (`confirmed`): that one is the payment, whatever the app gave up. One a
+    /// that the app does not list go with it, later ones too, except one the wallet knew
+    /// to be in a block (`confirmed`): that one is the payment, whatever the app gave up. One a
     /// block confirmed since the wallet's last sync goes too: the wallet cannot know.
     fn dismiss(&mut self, txid: Txid, listed: &HashSet<String>, confirmed: &HashSet<String>) {
         let Some(at) = self.by_txid.get(&txid).copied() else {
@@ -472,6 +474,9 @@ struct Options {
     /// history in three starts with it away. Off for the kept seeds, whose histories
     /// would not be the ones that found something otherwise.
     away: bool,
+    /// Some syncs get an answer to only their first lookups, and some are followed by
+    /// another within the minute. Off for the kept seeds, like `away`.
+    rough: bool,
 }
 
 struct Run {
@@ -481,6 +486,8 @@ struct Run {
     /// How many times the server was changed.
     server: u32,
     dice: Dice,
+    /// Decides the rough syncs, apart from what the history does.
+    rough: Dice,
     dir: tempfile::TempDir,
     chain: Arc<FakeChain>,
     wallet: Arc<OnchainWallet>,
@@ -871,10 +878,27 @@ impl Run {
         if counted {
             self.wallet.age_misses_for_test(60);
         }
+        // Not the syncs a check waits on: those have to be answered in full.
+        let rough = self.options.rough
+            && counted
+            && !matches!(note, "audit" | "insist" | "loaded")
+            && self.rough.one_in(3);
+        let answered = rough.then(|| self.rough.below(4));
+        *self.chain.lookups_before_failure.lock().unwrap() = answered;
+        self.chain.lookups.lock().unwrap().clear();
         let before: HashSet<String> = listed(&self.wallet).await.into_iter().collect();
         let synced = self.wallet.clone().sync().await;
+        *self.chain.lookups_before_failure.lock().unwrap() = None;
+        let asked = self.chain.lookups.lock().unwrap().len();
+        let partial = answered.is_some_and(|answered| asked > answered);
         self.log
             .push(format!("   {note} sync -> {}", synced.is_ok()));
+        if partial {
+            count("partly_answered_syncs");
+            self.log.push(format!(
+                "     only {answered:?} of its lookups were answered"
+            ));
+        }
         // A sync brings no transaction into the wallet that the server does not have: one
         // that counts again because its replacement was dropped is taken out in the same
         // sync. While a send waits for its answer, that send's transaction may come in.
@@ -896,10 +920,51 @@ impl Run {
         }
         self.see_list().await;
         self.model.update_liveness(&self.chain);
-        if synced.is_ok() && counted {
+        // One that did not hear of every transaction is no chance to know of a loss.
+        if synced.is_ok() && counted && !partial {
             self.model.on_counted_sync(&self.chain);
+            if self.options.rough && self.broken.is_none() && self.rough.one_in(4) {
+                self.sync_again_at_once(note).await;
+            }
         }
         synced.is_ok()
+    }
+
+    /// A second sync within the minute, with nothing changed at the server, is no second
+    /// miss: it drops nothing but what spends from a transaction the server lacks, which
+    /// goes out with that one.
+    async fn sync_again_at_once(&mut self, note: &str) {
+        let dropped = |rows: Vec<OnchainPendingBroadcast>| -> HashSet<String> {
+            rows.into_iter()
+                .filter(|row| row.state == OnchainBroadcastState::Dropped)
+                .map(|row| row.txid)
+                .collect()
+        };
+        let before = dropped(self.see_list().await);
+        if self.wallet.clone().sync().await.is_err() {
+            return;
+        }
+        count("synced_again_at_once");
+        let after = dropped(self.see_list().await);
+        for txid in after.difference(&before) {
+            let parsed: Txid = txid.parse().unwrap();
+            let orphan = self.model.by_txid.get(&parsed).is_some_and(|at| {
+                inputs(&self.model.handed[*at].tx)
+                    .iter()
+                    .map(|spent| spent.txid)
+                    .any(|parent| {
+                        self.model.by_txid.contains_key(&parent)
+                            && !self.chain.has_tx(parent)
+                            && !self.chain.is_confirmed(parent)
+                    })
+            });
+            if !orphan {
+                self.broken = Some(format!(
+                    "SYNC: a second sync right after the {note} sync dropped {}",
+                    short(&parsed)
+                ));
+            }
+        }
     }
 
     /// A bump's outcome: it spends every coin of its original and joins its payments.
@@ -1043,10 +1108,6 @@ impl Run {
                 ));
             }
         }
-        if away {
-            count("away_audits");
-            return Ok(());
-        }
         let listed: HashMap<String, OnchainBroadcastState> = rows
             .iter()
             .map(|row| (row.txid.clone(), row.state))
@@ -1056,9 +1117,10 @@ impl Run {
             let txid = handed.tx.compute_txid();
             let id = txid.to_string();
             if self.chain.is_confirmed(txid) {
-                if !transactions
-                    .iter()
-                    .any(|tx| tx.txid == id && tx.is_confirmed)
+                if !away
+                    && !transactions
+                        .iter()
+                        .any(|tx| tx.txid == id && tx.is_confirmed)
                 {
                     return Err(format!(
                         "AUDIT: {} is confirmed and the wallet does not list it confirmed",
@@ -1074,13 +1136,16 @@ impl Run {
                         listed.get(&id)
                     ));
                 }
-                if !transactions.iter().any(|tx| tx.txid == id) {
+                if !away && !transactions.iter().any(|tx| tx.txid == id) {
                     return Err(format!(
                         "AUDIT: the server has {} in its mempool and list_transactions lacks it",
                         short(&txid)
                     ));
                 }
             }
+        }
+        if away {
+            count("away_audits");
         }
         Ok(())
     }
@@ -1827,6 +1892,7 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
         broken: None,
         server: 0,
         dice,
+        rough: Dice(seed.wrapping_mul(0xD1B5_4A32_D192_ED03) | 1),
         dir,
         chain,
         wallet,
@@ -1935,6 +2001,7 @@ const PROMISED: Options = Options {
     steps: 70,
     audit: true,
     away: true,
+    rough: true,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1974,6 +2041,8 @@ async fn no_history_pays_a_payment_twice_3() {
         ("server_changed", 20),
         ("awaited_rebroadcast_ok", 5),
         ("settled_addresses_quoted", 20),
+        ("partly_answered_syncs", 20),
+        ("synced_again_at_once", 20),
     ] {
         assert!(reached_of(name) >= least, "{name}: {}", reached());
     }
@@ -1996,6 +2065,7 @@ async fn no_history_pays_a_payment_twice_3() {
 async fn the_histories_that_found_something_hold() {
     let as_found = Options {
         away: false,
+        rough: false,
         ..PROMISED
     };
     for seed in [
@@ -2003,7 +2073,11 @@ async fn the_histories_that_found_something_hold() {
     ] {
         histories(seed, 1, as_found).await;
     }
-    histories(720_044, 1, PROMISED).await;
+    let as_found = Options {
+        rough: false,
+        ..PROMISED
+    };
+    histories(720_044, 1, as_found).await;
 }
 
 /// More histories, for a run after a change to how payments are guarded:

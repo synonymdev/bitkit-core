@@ -587,10 +587,21 @@ async fn regtest_a_reorg_unconfirms_a_payment_until_it_is_mined_again() {
     );
     assert_eq!(rpc("getrawmempool", json!([])).await, json!([txid]));
 
-    let (balance, transactions) = sync_until_listed(&wallet, "the reorg", |balance, _| {
-        balance.confirmed_sats == 0 && balance.untrusted_pending_sats == 200_000
-    })
-    .await;
+    // electrs can answer from the second-to-last block before it has the last one.
+    let started = Instant::now();
+    let (balance, transactions) = loop {
+        let seen = sync_until_listed(&wallet, "the reorg", |balance, _| {
+            balance.confirmed_sats == 0 && balance.untrusted_pending_sats == 200_000
+        })
+        .await;
+        if wallet.clone().status().await.unwrap().tip_height == old_height + 1 {
+            break seen;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "timed out waiting for the new tip"
+        );
+    };
     assert_eq!(balance.total_sats, 200_000);
     assert_eq!(transactions.len(), 1);
     assert!(!transactions[0].is_confirmed);
