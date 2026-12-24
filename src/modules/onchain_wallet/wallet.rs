@@ -263,6 +263,9 @@ pub struct OnchainWallet {
     lookup_turn: AtomicU64,
     #[cfg(test)]
     panic_in_dispatch: AtomicBool,
+    /// Where tests put the change, `u64::MAX` for anywhere.
+    #[cfg(test)]
+    change_place_for_test: AtomicU64,
 }
 
 fn map_load_error(error: LoadWithPersistError<OnchainWalletError>) -> OnchainWalletError {
@@ -619,6 +622,8 @@ impl OnchainWallet {
             lookup_turn: AtomicU64::new(0),
             #[cfg(test)]
             panic_in_dispatch: AtomicBool::new(false),
+            #[cfg(test)]
+            change_place_for_test: AtomicU64::new(u64::MAX),
         };
         wallet.reconcile_broadcasts();
         Ok(wallet)
