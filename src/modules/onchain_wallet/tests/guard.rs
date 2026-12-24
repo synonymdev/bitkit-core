@@ -2,6 +2,7 @@
 //! a coin with every transaction of a payment to it that may still confirm.
 //! `payments.rs` checks the same rule on random histories.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use bitcoin::{OutPoint, Transaction, Txid};
@@ -1239,4 +1240,185 @@ async fn a_send_after_a_dismissed_one_came_back_and_was_dropped_again_shares_a_c
     let third_tx = chain.last_broadcast();
     assert!(shares_a_coin(&first_tx, &third_tx));
     assert!(shares_a_coin(&second_tx, &third_tx));
+}
+
+// ── A sync with only some of its lookups answered ───────────────────────
+
+/// An original the server lost and two fee bumps of it that never arrived, in a wallet
+/// with `fillers` other lost sends. `spare` is a confirmed coin none of them spends.
+struct BehindTwoBumps {
+    _dir: tempfile::TempDir,
+    chain: Arc<FakeChain>,
+    wallet: Arc<OnchainWallet>,
+    original: Txid,
+    bumps: [Txid; 2],
+    spare: OnchainOutPoint,
+}
+
+async fn behind_two_lost_bumps(extra: u64, fillers: usize) -> BehindTwoBumps {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut coins = vec![100_000, 100_000];
+    coins.extend(std::iter::repeat_n(30_000, fillers));
+    let wallet = funded(dir.path(), &chain, &coins).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let large: Vec<OnchainWalletUtxo> = spendable(&wallet)
+        .await
+        .into_iter()
+        .filter(|coin| coin.value_sats == 100_000)
+        .collect();
+    let original = accepted(
+        &wallet
+            .clone()
+            .send_to_address(
+                recipient(),
+                40_000 + extra,
+                rate(1),
+                Some(vec![outpoint(&large[0])]),
+            )
+            .await
+            .unwrap(),
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Lose, FakeBroadcast::Lose]);
+    let first = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.to_string(), rate(3))
+            .await
+            .unwrap(),
+    );
+    let second = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(first.to_string(), rate(6))
+            .await
+            .unwrap(),
+    );
+    let small: Vec<OnchainWalletUtxo> = spendable(&wallet)
+        .await
+        .into_iter()
+        .filter(|coin| coin.value_sats == 30_000)
+        .collect();
+    assert_eq!(small.len(), fillers);
+    for (index, coin) in small.iter().enumerate() {
+        chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+        wallet
+            .clone()
+            .send_all_to_address(
+                address_of(u8::try_from(index).unwrap() + 20),
+                rate(1),
+                Some(vec![outpoint(coin)]),
+            )
+            .await
+            .unwrap();
+    }
+    // The server's mempool loses the original: a restart, a full mempool.
+    chain.drop_tx(original);
+    BehindTwoBumps {
+        _dir: dir,
+        chain,
+        wallet,
+        original,
+        bumps: [first, second],
+        spare: outpoint(&large[1]),
+    }
+}
+
+impl BehindTwoBumps {
+    /// No server has a transaction of the payment and none is in a block: it is not
+    /// listed as accepted, and a second payment to the address from another coin, which
+    /// could confirm beside a fee bump some node kept, is refused.
+    async fn assert_not_settled(&self) {
+        let rows = pending(&self.wallet).await;
+        for txid in [self.original, self.bumps[0], self.bumps[1]] {
+            assert_eq!(
+                state_of(&rows, txid),
+                Some(OnchainBroadcastState::Dropped),
+                "{rows:?}"
+            );
+            assert!(!listed(&self.wallet).await.contains(&txid.to_string()));
+        }
+        let quote = self
+            .wallet
+            .clone()
+            .calculate_total_fee(recipient(), 20_000, rate(1), Some(vec![self.spare.clone()]))
+            .await;
+        assert!(
+            matches!(
+                quote,
+                Err(OnchainWalletError::DroppedBroadcastPaysAddress { .. })
+            ),
+            "{quote:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_original_behind_two_lost_bumps_is_dropped_by_a_sync_whose_connection_fails_midway() {
+    for extra in 0..60 {
+        let case = behind_two_lost_bumps(extra, 0).await;
+        // The lookups go in txid order: the last bump has to be asked about first.
+        if case.bumps[1] > case.original || case.bumps[1] > case.bumps[0] {
+            continue;
+        }
+        case.wallet.clone().sync().await.unwrap();
+        // A minute later the first lookup is answered, then the connection fails.
+        case.wallet.age_misses_for_test(60);
+        *case.chain.lookups_before_failure.lock().unwrap() = Some(1);
+        case.chain.lookups.lock().unwrap().clear();
+        case.wallet.clone().sync().await.unwrap();
+        *case.chain.lookups_before_failure.lock().unwrap() = None;
+        // The second lookup is the one that failed.
+        let asked = case.chain.lookups.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert_eq!(asked.first(), Some(&case.bumps[1]));
+        case.assert_not_settled().await;
+        return;
+    }
+    panic!("no amount gave the order");
+}
+
+#[tokio::test]
+async fn an_original_behind_two_lost_bumps_is_dropped_by_a_sync_that_asks_about_some() {
+    use super::super::wallet::send_for_test::MAX_LOOKUPS_PER_SYNC;
+    // Twice what one sync asks about, so every other sync asks about the same half.
+    let fillers = 2 * MAX_LOOKUPS_PER_SYNC - 3;
+    for extra in 0..60 {
+        let case = behind_two_lost_bumps(extra, fillers).await;
+        let asked = |chain: &FakeChain| -> HashSet<Txid> {
+            std::mem::take(&mut *chain.lookups.lock().unwrap())
+                .into_iter()
+                .collect()
+        };
+        asked(&case.chain);
+        case.wallet.clone().sync().await.unwrap();
+        let mut half = asked(&case.chain);
+        assert_eq!(half.len(), MAX_LOOKUPS_PER_SYNC);
+        // The last bump in one half, the original and the first bump in the other.
+        let behind = [case.original, case.bumps[0]];
+        if half.contains(&case.bumps[1]) == behind.iter().any(|txid| half.contains(txid))
+            || half.contains(&behind[0]) != half.contains(&behind[1])
+        {
+            continue;
+        }
+        if !half.contains(&case.bumps[1]) {
+            // The half with the last bump first.
+            case.wallet.clone().sync().await.unwrap();
+            half = asked(&case.chain);
+        }
+        assert!(half.contains(&case.bumps[1]));
+        // The other half, then a minute later the half with the last bump again: it is
+        // dropped, and nothing is asked about what it stood in front of.
+        case.wallet.clone().sync().await.unwrap();
+        case.wallet.age_misses_for_test(60);
+        asked(&case.chain);
+        case.wallet.clone().sync().await.unwrap();
+        let last = asked(&case.chain);
+        assert!(last.contains(&case.bumps[1]));
+        assert!(!last.contains(&behind[0]) && !last.contains(&behind[1]));
+        case.assert_not_settled().await;
+        return;
+    }
+    panic!("no amount gave the order");
 }

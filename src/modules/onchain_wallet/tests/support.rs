@@ -98,6 +98,8 @@ pub(super) struct FakeChain {
     pub lookup_says_known: AtomicBool,
     /// Makes lookups answer without saying, as for a history too long to judge by.
     pub lookup_cannot_tell: AtomicBool,
+    /// The connection fails once this many more lookups were answered.
+    pub lookups_before_failure: Mutex<Option<usize>>,
 }
 
 pub(super) const PREVOUT_SATS: u64 = 1_000_000;
@@ -173,6 +175,7 @@ impl FakeChain {
         Arc::new_cyclic(|me| Self {
             me: me.clone(),
             lookup_cannot_tell: AtomicBool::new(false),
+            lookups_before_failure: Mutex::new(None),
             blocks: Mutex::new(vec![genesis_block(Network::Regtest).block_hash()]),
             txs: Mutex::new(Txs::default()),
             calls: Mutex::new(Vec::new()),
@@ -721,6 +724,14 @@ impl ChainSource for FakeChain {
         }
         if self.lookup_cannot_tell.load(Ordering::SeqCst) {
             return Ok(None);
+        }
+        if let Some(left) = self.lookups_before_failure.lock().unwrap().as_mut() {
+            if *left == 0 {
+                return Err(OnchainWalletError::SyncFailed {
+                    reason: "the request timed out".into(),
+                });
+            }
+            *left -= 1;
         }
         if self.lookup_says_known.load(Ordering::SeqCst) {
             return Ok(Some(true));
