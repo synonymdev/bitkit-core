@@ -1291,100 +1291,48 @@ fn standing_on(view: &Counted<'_>, inputs: &[Coin]) -> Beside {
     beside
 }
 
-/// The lowest rate at which `draft` lays a transaction out, when at `rate` the rivals on
-/// its coins ask for more: a draft answers that with the rate it would have needed, and
-/// at that rate it can come out with other coins or without change, and need a little
-/// more or less. Asked again here until the rate named is one the draft is made at.
+/// `draft` at `rate`, or `ReplacementFeeTooLow` with a rate at which it lays a transaction
+/// out when at `rate` the rivals on its coins ask for more. A draft answers that with
+/// the rate it would have needed. At that rate it can come out with other coins or
+/// without change, and need a little more, so it is asked again at each rate a refusal
+/// names until it is made at one.
 ///
-/// That rate is not always the lowest. Which coins a draft takes depends on the rate: at
-/// a higher one a small coin drops out as not worth its fee and takes its rival with it,
-/// change too small to make goes to the fee, and a set of coins that pays what its rivals
-/// ask at one rate no longer holds the amount at the next. So the rates on a ladder of
-/// eighths between the rate asked for and the one found are tried too, each with the
-/// rates its refusals name, and then the rates between the lowest that worked and the
-/// step below it. A rate at which the draft is made only in a window narrower than a
-/// step of the ladder can be missed.
+/// The rate named is one the draft was made at. It is not always the lowest such rate:
+/// which coins a draft takes depends on the rate, and a rate below the one a refusal
+/// names can work with other coins. After [`MAX_RATE_ROUNDS`] refusals the last rate
+/// tried is named, and the caller that asks again at it goes on from there.
 ///
 /// The wallet never pays more than the rate it was asked for: the caller gets
 /// `ReplacementFeeTooLow` with this rate, and asks again. When the draft fails for another
-/// reason at the rate it named, that reason is the answer: no rate would have helped.
+/// reason at a rate it named, that reason is the answer: no rate would have helped.
 fn at_asked_rate(
     rate: FeeRate,
     draft: impl Fn(FeeRate) -> Result<Draft, OnchainWalletError>,
 ) -> Result<Draft, OnchainWalletError> {
-    let first = draft(rate);
-    let Err(OnchainWalletError::ReplacementFeeTooLow {
-        min_sat_per_kwu: named,
-    }) = first
-    else {
-        return first;
-    };
-    let made = |rate: u64| draft(FeeRate::from_sat_per_kwu(rate)).is_ok();
-    // From `at` up through the rates the refusals name, below `ceiling`: the rate
-    // reached, and whether the draft is made at it.
-    let follow = |mut at: u64, ceiling: u64| -> Result<(u64, bool), OnchainWalletError> {
-        for _ in 0..MAX_RATE_ROUNDS {
-            if at >= ceiling {
-                break;
-            }
-            match draft(FeeRate::from_sat_per_kwu(at)) {
-                Ok(_) => return Ok((at, true)),
-                Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
-                    at = min_sat_per_kwu.max(at.saturating_add(1));
-                }
-                Err(other) => return Err(other),
-            }
+    let mut at = rate.to_sat_per_kwu();
+    let mut made = draft(rate);
+    for _ in 0..MAX_RATE_ROUNDS {
+        let Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) = made else {
+            break;
+        };
+        at = min_sat_per_kwu.max(at.saturating_add(1));
+        if at > MAX_FEE_RATE_SAT_PER_KWU {
+            return Err(OnchainWalletError::FeeRateTooHigh {
+                max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
+            });
         }
-        Ok((at, false))
-    };
-    let (mut best, found) = follow(named, MAX_FEE_RATE_SAT_PER_KWU.saturating_add(1))?;
-    if best > MAX_FEE_RATE_SAT_PER_KWU {
-        return Err(OnchainWalletError::FeeRateTooHigh {
-            max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
-        });
+        made = draft(FeeRate::from_sat_per_kwu(at));
     }
-    if !found {
-        return Err(OnchainWalletError::ReplacementFeeTooLow {
-            min_sat_per_kwu: best,
-        });
-    }
-    // The ladder is the same whatever rate was asked for, so a call asked again at a
-    // rate on the way up looks at the same rates above it.
-    let asked = rate.to_sat_per_kwu();
-    let mut below = asked;
-    let mut step = MIN_FEE_RATE_SAT_PER_KWU;
-    while step < best {
-        if step > asked {
-            match draft(FeeRate::from_sat_per_kwu(step)) {
-                Ok(_) => {
-                    best = step;
-                    break;
-                }
-                Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
-                    let hint = min_sat_per_kwu.max(step.saturating_add(1));
-                    if let Ok((at, true)) = follow(hint, best) {
-                        best = at;
-                    }
-                    below = step;
-                }
-                // Not made at this rate for another reason: a rate above it may do.
-                Err(_) => below = step,
-            }
+    match made {
+        Ok(_) | Err(OnchainWalletError::ReplacementFeeTooLow { .. })
+            if at != rate.to_sat_per_kwu() =>
+        {
+            Err(OnchainWalletError::ReplacementFeeTooLow {
+                min_sat_per_kwu: at,
+            })
         }
-        step = step.saturating_add(step / 8).saturating_add(1);
+        made => made,
     }
-    // Not made at `below`, made at `best`: halved until they are one apart.
-    while best.saturating_sub(below) > 1 {
-        let middle = below + (best - below) / 2;
-        if made(middle) {
-            best = middle;
-        } else {
-            below = middle;
-        }
-    }
-    Err(OnchainWalletError::ReplacementFeeTooLow {
-        min_sat_per_kwu: best,
-    })
 }
 
 /// The height of the account that is furthest along.
@@ -1927,8 +1875,8 @@ impl OnchainWallet {
         false
     }
 
-    /// [`Self::draft_payment_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
-    /// lowest rate it can be made at.
+    /// [`Self::draft_payment_at`] at the rate asked for, or `ReplacementFeeTooLow` with a
+    /// rate it is made at.
     fn draft_payment(
         &self,
         state: &WalletState,
@@ -2369,8 +2317,8 @@ impl OnchainWallet {
         })
     }
 
-    /// [`Self::draft_drain_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
-    /// lowest rate it can be made at.
+    /// [`Self::draft_drain_at`] at the rate asked for, or `ReplacementFeeTooLow` with a
+    /// rate it is made at.
     fn draft_drain(
         &self,
         state: &WalletState,
@@ -2574,7 +2522,7 @@ impl OnchainWallet {
     }
 
     /// [`Self::draft_replacement_at`] at the rate asked for, or `ReplacementFeeTooLow` with
-    /// the lowest rate it can be made at.
+    /// a rate it is made at.
     fn draft_replacement(
         &self,
         state: &WalletState,
@@ -2753,8 +2701,8 @@ impl OnchainWallet {
         coins
     }
 
-    /// [`Self::draft_child_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
-    /// lowest rate it can be made at: an earlier child of the same parent that a sync
+    /// [`Self::draft_child_at`] at the rate asked for, or `ReplacementFeeTooLow` with a
+    /// rate it is made at: an earlier child of the same parent that a sync
     /// dropped is a transaction on the same coins.
     fn draft_child(
         &self,

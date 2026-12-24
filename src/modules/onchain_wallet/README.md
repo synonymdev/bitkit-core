@@ -600,8 +600,8 @@ could hold of them:
   made by `accelerate_by_cpfp`: a node drops those with it. Of those that share a coin,
   the versions of one child say, a node holds one, and the best paid counts.
 - The rate to beat is the highest rate a transaction on the same coin reaches, alone or
-  together with a set of the stored transactions that spend from it in which each has
-  its parents. Bitcoin Core before cluster mempool compares with the rate of each
+  together with a set of the stored transactions that spend from it. Bitcoin Core before
+  cluster mempool compares with the rate of each
   transaction that shares a coin with the new one, and with cluster mempool with the
   rate of the chunk it would be mined in; this is never below either. The rate of a
   child alone is not a rate to beat: after a parent at 1 sat/vB and a child at 100 are
@@ -613,19 +613,21 @@ could hold of them:
 A stored transaction that spends an unconfirmed coin's ancestor differently than the
 wallet does now cannot be in a mempool with the new transaction, and does not count.
 
-The fee is the most any mempool could hold, worked out exactly while no more than 12
-stored transactions are involved. Beyond that it is exact for payments with fee bumps, for
-sends that span several of them, and for a transaction with children and versions of
-those; where stored transactions share coins crosswise (two sends that each took a coin
-of the other's payment, or children of different parents on one coin) it can then name
-more than a node would ask, never less.
+Both are what a node could ask or more, never less. The fee is exact for payments with fee
+bumps, for sends that span several of them, and for a transaction with children and
+versions of those. Where stored transactions share coins crosswise (two sends that each
+took a coin of the other's payment, or children of different parents on one coin) it can
+be above what a node would ask. The rate is exact for a transaction with any number of
+children, and can be above what a node would ask where children have children of their
+own.
 
-The rate named is the lowest the wallet finds at which the call makes its transaction.
-Which coins a call takes depends on the rate: coins drop out and change disappears as the
-rate goes up. So the wallet tries the rates on a ladder of eighths between the rate asked
-for and the first one that worked, and then the rates around the lowest of them. A rate
-that works only in a window narrower than a step of that ladder can be missed. A payment whose coins cannot pay what the transactions
-on them ask at any rate takes another coin. In step 4 the coins that bring most after
+The rate named is one at which the call makes its transaction: the wallet asks itself
+again at each rate a refusal names until the transaction is made. It is not always the
+lowest such rate. Which coins a call takes depends on the rate: coins drop out and change
+disappears as the rate goes up, and a rate below the one named can work with other coins.
+In the random histories of `tests/fee_rule.rs` a fee at a rate the wallet named was
+never more than twice what a node asks. A payment whose coins cannot pay what the
+transactions on them ask at any rate takes another coin. In step 4 the coins that bring most after
 their own fee come first, whether a lost transaction spends them or not, so the payment
 takes as few coins as pay it. With other coins to choose from, a lower rate may still be
 possible with `utxos_to_spend`.
@@ -842,11 +844,12 @@ STRESS_ROUNDS=12 cargo test --lib random_calls_from_several_tasks_keep_the_walle
 `tests/fee_rule.rs` checks the fee rule of "Replacing what a node may still hold" the same
 way, on wallets of one and of four address types: no transaction pays more than its rate
 (plus change too small to make), and each pays what a node could ask of it, found by trying
-every mempool a node can have, with none of the code that builds a transaction. A rate
-the wallet names must be the lowest: at it the fee is what that node asks and no more,
-where the wallet works the fee out exactly (up to 12 stored transactions around the new
-one), and the same rate is named from every rate below it. Histories have small coins
-and named coins. More histories:
+every mempool a node can have, with none of the code that builds a transaction. That node
+asks for the fees of what it drops and the relay of the new transaction, for a rate
+1 sat/vB above each transaction that shares a coin with it, and for no unconfirmed coin
+that those did not spend from. At a rate the wallet names the fee is at most twice what
+that node asks, and the rate at most twice a lower one at which the call is made.
+Histories have small coins and named coins. More histories:
 
 ```bash
 FEE_RULE_SEEDS=1000..1400 cargo test --lib no_call_pays_more_than_its_rate_or_less_than_a_node_asks_long -- --ignored
