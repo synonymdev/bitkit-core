@@ -373,7 +373,7 @@ fn plan(dice: &mut Dice) -> FakeBroadcast {
 fn no_bug(what: &str, error: &OnchainWalletError) -> Result<(), String> {
     match error {
         OnchainWalletError::Internal { .. }
-        | OnchainWalletError::SigningFailed { .. }
+        | OnchainWalletError::SigningFailed
         | OnchainWalletError::TransactionVerificationFailed { .. } => {
             Err(format!("{what}: bug-class error: {error:?}"))
         }

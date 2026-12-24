@@ -134,7 +134,7 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                             }
                         }
                     }
-                    9 | 10 | 11 => {
+                    9..=11 => {
                         if let Err(e) = wallet.clone().sync().await {
                             note("sync", e);
                         }

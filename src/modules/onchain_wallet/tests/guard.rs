@@ -1024,14 +1024,31 @@ async fn a_refusal_never_names_a_transaction_the_server_lists() {
     // The server gets payment two back from another node: that payment is settled.
     assert!(chain.relay(&two_tx));
     wallet.clone().sync().await.unwrap();
+    // A fee bump of it never arrives. It stays listed as dropped, an entry of a payment
+    // that is settled.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let lost_bump = txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(two.to_string(), rate(8))
+            .await
+            .unwrap(),
+    );
+    spaced_syncs(&wallet, 2).await;
+    let rows = pending(&wallet).await;
+    assert_eq!(state_of(&rows, two), Some(OnchainBroadcastState::Accepted));
+    assert_eq!(
+        state_of(&rows, lost_bump),
+        Some(OnchainBroadcastState::Dropped)
+    );
     // A follow-up of payment one alone, lost as well.
     let follow = accepted(&pay(&wallet, 20_000).await.unwrap());
     chain.drop_tx(follow);
     wallet.clone().sync().await.unwrap();
 
     // A payment from named coins that leaves out a coin of the joint follow-up. The
-    // refusal names a transaction the app can act on, not payment two, which a server
-    // lists and which cannot be dismissed, sent again or needs anything.
+    // refusal names a transaction of the payment that is open: not payment two, which a
+    // server lists, and not its lost fee bump, whose dismissal would free nothing.
     let mut refusals = 0;
     for _ in 0..6 {
         let rows = pending(&wallet).await;
@@ -1044,6 +1061,7 @@ async fn a_refusal_never_names_a_transaction_the_server_lists() {
         };
         refusals += 1;
         assert_ne!(txid, two.to_string());
+        assert_ne!(txid, lost_bump.to_string());
         let state = rows
             .iter()
             .find(|row| row.txid == txid)
