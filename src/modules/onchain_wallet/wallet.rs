@@ -13,7 +13,7 @@ use bitcoin::{Address, Network, Transaction, Txid};
 
 use super::descriptors::{account_descriptors, derive_account_xpub_string, Seed};
 use super::electrum::{
-    connect_electrum, needs_reconnect, validate_server_url, ChainSource, Connector,
+    connect_electrum, needs_reconnect, validate_server_url, ChainSource, Connector, Listing,
     DEFAULT_STOP_GAP, MAX_STOP_GAP,
 };
 use super::errors::OnchainWalletError;
@@ -800,6 +800,7 @@ impl OnchainWallet {
             let account = OnchainWalletAccount::account_zero(address_type);
             self.load_into(state, account)?;
             state.monitored.push(address_type);
+            self.settle_after_load(state);
             Ok(())
         })
     }
@@ -890,6 +891,7 @@ impl OnchainWallet {
             if !state.monitored.contains(&old_primary) {
                 state.monitored.push(old_primary);
             }
+            self.settle_after_load(state);
             Ok(())
         })
     }
@@ -904,6 +906,7 @@ impl OnchainWallet {
             if !state.derived_accounts.contains(&account) {
                 state.derived_accounts.push(account);
             }
+            self.settle_after_load(state);
             Ok(())
         })
     }
@@ -1217,9 +1220,19 @@ impl OnchainWallet {
     /// write is repeated with the next one.
     fn reconcile_broadcasts(&self) {
         let reconciled = self.with_state(|state| {
-            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+            self.settle_after_load(state);
+            Ok(())
         });
         if let Err(error) = reconciled {
+            log::debug!("onchain wallet: reconcile failure: {error}");
+        }
+    }
+
+    /// Brings the stored broadcasts and the wallets in line after an account was loaded:
+    /// its stored data is from when it was unloaded, and the broadcasts were settled
+    /// without it since. A failed write is repeated with the next one.
+    fn settle_after_load(&self, state: &mut WalletState) {
+        if let Err(error) = self.settle_loaded(state) {
             log::warn!("onchain wallet: stored broadcasts were not reconciled");
             log::debug!("onchain wallet: reconcile failure: {error}");
         }
@@ -1417,10 +1430,12 @@ impl OnchainWallet {
         // A history the sync read without a transaction this wallet broadcast is not enough
         // to drop it: the server is asked again, for the history of one script of the
         // transaction, still with no lock held. The same goes for one the wallets do not
-        // count, like a fee bump whose answer was lost: no request of theirs covers it.
+        // count, like a fee bump whose answer was lost, and for one no loaded account
+        // knows, sent from an account that was unloaded since: no request of theirs
+        // covers it.
         // A lookup by txid would not do: servers answer those from a cache that keeps
         // transactions which left the mempool.
-        let mut listed: HashMap<Txid, Option<bool>> = HashMap::new();
+        let mut listed: HashMap<Txid, Option<Listing>> = HashMap::new();
         let mut to_ask: Vec<Txid> = Vec::new();
         for (_, _, update, _) in &fetched {
             to_ask.extend(update.tx_update.evicted_ats.iter().map(|(txid, _)| *txid));
@@ -1480,7 +1495,7 @@ impl OnchainWallet {
             // What the server has, and the height it is at, before any of it is applied.
             let mut seen: HashSet<Txid> = listed
                 .iter()
-                .filter(|(_, answer)| **answer == Some(true))
+                .filter(|(_, answer)| answer.is_some_and(Listing::is_listed))
                 .map(|(txid, _)| *txid)
                 .collect();
             let mut tip = 0u32;
@@ -1528,7 +1543,9 @@ impl OnchainWallet {
             // one write. When it fails everything stays applied in memory and staged, and
             // the next write stores it; no account is marked synced, so nothing is skipped
             // after a restart.
-            match self.settle_broadcasts(state, &observed, &lost, Some(&counted_before)) {
+            let settled =
+                self.settle_broadcasts(state, &observed, &lost, &listed, Some(&counted_before));
+            match settled {
                 Ok(()) => {
                     for synced in &synced_accounts {
                         if let Some(meta) = state.meta.get_mut(&synced.account) {

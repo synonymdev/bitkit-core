@@ -448,9 +448,36 @@ while it is pending, it counts for its payment, and it can be bumped. A dismissa
 write to the store failed did not happen: the call returns the error and the entry is
 still listed.
 
-When a wallet opens it takes no transaction out of its accounts. Only a sync does, and
-only one the wallets came to count again in that same sync because its replacement was
-dropped.
+When a wallet opens it takes no transaction out of its accounts.
+Only a sync does, and only one the wallets came to count again in that same sync because
+its replacement was dropped.
+
+**Transactions of an account that is not loaded.** Taking an address type off the
+monitored ones, removing an account, or opening the wallet without it leaves the entries
+of its transactions in the list. No loaded account knows such a transaction then, so no
+wallet says where it stands, and a sync asks the server instead, for the history of one of
+the transaction's output scripts:
+
+- listed in the mempool: the entry is `Accepted`;
+- in a block: it leaves the list, and is deleted when the block is six deep;
+- missing in two syncs, as for any transaction: `Dropped`.
+
+A dropped one is asked about again in every sync, and is `Accepted` again when the server
+has it. `rebroadcast_transaction` sends the stored transaction again whatever the wallet
+knows of its coins, and `dismiss_dropped_broadcast` takes a dropped entry. A fee bump needs
+the account's keys: `bump_fee_by_rbf` fails with `TransactionNotFound` until the account is
+loaded again. A new send to the address such an entry pays cannot share a coin with it, and
+fails with `UnsettledBroadcastPaysAddress` or `DroppedBroadcastPaysAddress` until the entry
+is settled, sent again or dismissed. A server that cannot say (the history of the script is
+too long) leaves the entry as it is; `rebroadcast_transaction` is what is left then.
+
+When the account is loaded again, its stored data is from the time it was unloaded, and
+nothing is taken out of it before a sync. A transaction whose entry was dropped since
+is pending in it again and its entry is `Unknown`; the next sync that misses it drops it,
+without waiting for a second one, and its coins are the wallet's again. One that
+confirmed is found in its block by the next sync. One case is not put right until that sync: a refusal that arrives after the account
+was unloaded deletes the entry, and the account still shows the refused transaction when
+it is loaded again.
 
 ### One payment, paid once
 

@@ -19,7 +19,7 @@ use bitcoin::{
 };
 
 use super::super::descriptors::Seed;
-use super::super::electrum::{BroadcastReply, Broadcaster, ChainSource, Connector};
+use super::super::electrum::{BroadcastReply, Broadcaster, ChainSource, Connector, Listing};
 use super::super::errors::OnchainWalletError;
 use super::super::types::{OnchainAddressType, OnchainBroadcastRejection, OnchainWalletConfig};
 use super::super::wallet::OnchainWallet;
@@ -682,7 +682,7 @@ impl ChainSource for FakeChain {
         &self,
         txid: Txid,
         script: &Script,
-    ) -> Result<Option<bool>, OnchainWalletError> {
+    ) -> Result<Option<Listing>, OnchainWalletError> {
         self.lookups.lock().unwrap().push(txid);
         if let Some(error) = self.lookup_failure.lock().unwrap().clone() {
             return Err(error);
@@ -691,13 +691,17 @@ impl ChainSource for FakeChain {
             return Ok(None);
         }
         if self.lookup_says_known.load(Ordering::SeqCst) {
-            return Ok(Some(true));
+            return Ok(Some(Listing::Pending));
         }
         let txs = self.txs.lock().unwrap();
         let listed = Self::history(&txs, script)
             .into_iter()
-            .any(|position| txs.list[position].1 == txid);
-        Ok(Some(listed))
+            .find(|position| txs.list[*position].1 == txid)
+            .map(|position| match txs.list[position].2 {
+                Some(height) => Listing::Confirmed { height },
+                None => Listing::Pending,
+            });
+        Ok(Some(listed.unwrap_or(Listing::Missing)))
     }
 
     fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError> {
