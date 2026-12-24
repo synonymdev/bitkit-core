@@ -89,25 +89,6 @@ pub(super) enum Remainder<'a> {
     Required(&'a ScriptBuf),
 }
 
-/// The fee a transaction must pay at least.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct FeeRule {
-    pub rate: FeeRate,
-    /// The fee of the transaction this one replaces. A replacement pays that, plus
-    /// 1 sat/vB for its own relay (BIP 125 rules 3 and 4).
-    pub replaced_fee: Option<u64>,
-}
-
-impl FeeRule {
-    pub(super) fn fee_for(&self, weight: u64) -> u64 {
-        let by_rate = fee_at(self.rate, weight);
-        match self.replaced_fee {
-            Some(replaced) => by_rate.max(replaced.saturating_add(weight.div_ceil(4))),
-            None => by_rate,
-        }
-    }
-}
-
 /// A transaction laid out and not yet signed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Plan {
@@ -125,13 +106,15 @@ pub(super) struct Plan {
 pub(super) struct Short;
 
 /// Lays out a transaction that spends all of `inputs`, pays `payments` in their order and
-/// puts the remainder at position `remainder_at` among the outputs.
+/// puts the remainder at position `remainder_at` among the outputs. The fee is what
+/// `rate` gives for the signed weight and nothing more, except change too small for an
+/// output, which goes to the miner.
 pub(super) fn plan(
     inputs: &[Coin],
     payments: &[TxOut],
     remainder: Remainder<'_>,
     remainder_at: usize,
-    rule: FeeRule,
+    rate: FeeRate,
 ) -> Result<Plan, Short> {
     if inputs.is_empty() {
         return Err(Short);
@@ -159,7 +142,7 @@ pub(super) fn plan(
         },
     );
     let weight = signed_weight(inputs, &outputs);
-    let fee = rule.fee_for(weight);
+    let fee = fee_at(rate, weight);
     let left = paid
         .checked_add(fee)
         .and_then(|needed| available.checked_sub(needed));
@@ -181,7 +164,7 @@ pub(super) fn plan(
     // No change: what is left over the fee goes to the miner. It is less than a change
     // output's dust limit plus the fee of having one.
     let weight = signed_weight(inputs, payments);
-    let needed = paid.checked_add(rule.fee_for(weight)).ok_or(Short)?;
+    let needed = paid.checked_add(fee_at(rate, weight)).ok_or(Short)?;
     if available < needed {
         return Err(Short);
     }
@@ -234,11 +217,8 @@ mod tests {
         }
     }
 
-    fn at(sat_per_kwu: u64) -> FeeRule {
-        FeeRule {
-            rate: FeeRate::from_sat_per_kwu(sat_per_kwu),
-            replaced_fee: None,
-        }
+    fn at(sat_per_kwu: u64) -> FeeRate {
+        FeeRate::from_sat_per_kwu(sat_per_kwu)
     }
 
     #[test]
@@ -366,36 +346,6 @@ mod tests {
         assert_eq!(
             super::plan(&[], &[], Remainder::Required(&destination), 0, at(250)),
             Err(Short)
-        );
-    }
-
-    #[test]
-    fn a_replacement_pays_for_its_own_relay_on_top_of_what_it_replaces() {
-        let inputs = [coin(0, 100_000)];
-        let change = script(3);
-        let weight = signed_weight(&inputs, &[payment(0), payment(0)]);
-        // By rate alone the fee would be under the replaced one.
-        let rule = FeeRule {
-            rate: FeeRate::from_sat_per_kwu(500),
-            replaced_fee: Some(5_000),
-        };
-        let plan = super::plan(
-            &inputs,
-            &[payment(40_000)],
-            Remainder::Change(&change),
-            1,
-            rule,
-        )
-        .unwrap();
-        assert_eq!(plan.fee, 5_000 + weight.div_ceil(4));
-        // A high rate decides on its own.
-        let rule = FeeRule {
-            rate: FeeRate::from_sat_per_kwu(50_000),
-            replaced_fee: Some(5_000),
-        };
-        assert_eq!(
-            rule.fee_for(weight),
-            fee_at(FeeRate::from_sat_per_kwu(50_000), weight)
         );
     }
 

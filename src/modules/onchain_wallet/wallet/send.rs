@@ -34,8 +34,9 @@ use super::super::types::{
     OnchainFeeRate, OnchainOutPoint, OnchainPendingBroadcast, OnchainRebroadcastResult,
     OnchainSendAllQuote, OnchainSendResult, OnchainWalletAccount, OnchainWalletUtxo,
 };
-use super::build::{self, Coin, FeeRule, Plan, Remainder, Short};
+use super::build::{self, Coin, Plan, Remainder, Short};
 use super::coins::{CoinClass, Counted};
+use super::rivals::{rate_of, Rivals};
 use super::select::{self, Candidate};
 use super::{
     now_secs, output_total, transaction_fee, Aggregate, OnchainWallet, WalletState,
@@ -76,6 +77,8 @@ pub(super) const MAX_LOOKUPS_PER_SYNC: usize = 20;
 const MAX_UNCOUNTED_ANCESTORS: usize = 64;
 /// How many unconfirmed ancestors of a parent a CPFP rate looks at. Nodes relay at most 25.
 const MAX_PACKAGE_ANCESTORS: usize = 25;
+/// How often a replacement's minimum rate is worked out again before it is named.
+const MAX_RATE_ROUNDS: usize = 16;
 const MAX_FEE_TARGETS: usize = 32;
 /// The longest confirmation target bitcoind estimates for.
 const MAX_FEE_TARGET_BLOCKS: u32 = 1008;
@@ -724,15 +727,6 @@ fn fee_rate(rate: OnchainFeeRate) -> Result<FeeRate, OnchainWalletError> {
     Ok(FeeRate::from_sat_per_kwu(rate.sat_per_kwu))
 }
 
-/// The rate `fee` pays for `weight` units, rounded down. `weight` of a transaction is never
-/// zero; a zero is answered with zero.
-fn rate_of(fee: u64, weight: u64) -> u64 {
-    if weight == 0 {
-        return 0;
-    }
-    u64::try_from(u128::from(fee) * 1000 / u128::from(weight)).unwrap_or(u64::MAX)
-}
-
 fn parse_txid(txid: &str) -> Result<Txid, OnchainWalletError> {
     txid.trim()
         .parse()
@@ -918,7 +912,8 @@ struct Draft {
     /// The transaction this one replaces.
     replaces: Option<Txid>,
     /// The fees of the transactions a node may hold that spend one of the inputs: the one
-    /// this replaces, and any other this wallet handed out. The fee is laid out on top.
+    /// this replaces, and any other this wallet handed out. The fee at `rate` covers them
+    /// and the transaction's own relay, or there is no draft.
     replaced_fee: Option<u64>,
     /// The inputs no other transaction spends yet, which are held for this one.
     held: Vec<OutPoint>,
@@ -1076,11 +1071,9 @@ fn verify_built(
     // The fee was set for signatures of the largest size; real ones are a little smaller.
     let rate = u128::from(expect.rate.to_sat_per_kwu());
     let padded = u128::from(weight) + 16 * tx.input.len() as u128 + 16;
-    let mut ceiling = (rate * padded).div_ceil(1000);
-    if let Some(replaced_fee) = expect.replaced_fee {
-        ceiling = ceiling.max(u128::from(replaced_fee) + padded.div_ceil(4));
-    }
-    ceiling += 2;
+    // A replacement has no other ceiling: when what it replaces asks for more than the
+    // rate gives, it is not built.
+    let mut ceiling = (rate * padded).div_ceil(1000) + 2;
     if remainder.is_none() {
         // Change too small for an output went to the miner: less than the smallest
         // output the script may have plus the fee of that output, its value, the length
@@ -1218,135 +1211,63 @@ impl<'a, 'b> Chain<'a, 'b> {
     }
 }
 
-/// A stored transaction that a node may still hold.
-struct Rival {
-    fee: u64,
-    sat_per_kwu: u64,
-    inputs: Vec<OutPoint>,
-}
-
-/// The transactions this wallet handed out that are not in a block, by the coins they
-/// spend. A node that kept one takes a transaction spending one of its coins only as a
-/// replacement of it: at a higher rate, and paying its fee on top.
-struct Rivals {
-    rows: Vec<Rival>,
-    by_coin: HashMap<OutPoint, Vec<usize>>,
-}
-
-impl Rivals {
-    /// More rivals than this on one transaction's coins are summed: the exact search
-    /// below takes too long, and the sum is never too little.
-    const MAX_SEARCHED: usize = 12;
-
-    /// `also` is a transaction without a stored row, with its fee: one being replaced
-    /// that this wallet did not broadcast.
-    fn new(state: &WalletState, also: Option<(&Transaction, u64)>) -> Self {
-        let stored = state
+/// The transactions this wallet handed out that a node may still hold: every stored one
+/// that is not in a block and did not lose to one that is. A dismissed one counts too: the
+/// wallet gave it up, a node that kept it did not. `also` is a transaction without a
+/// stored row, with its fee: one being replaced that this wallet did not broadcast.
+fn rivals(state: &WalletState, also: Option<(&Transaction, u64)>) -> Rivals {
+    Rivals::new(
+        state
             .sends
             .broadcasts
             .values()
             .chain(state.sends.retired.values().map(|retired| &retired.row))
-            .filter(|row| !row.confirmed)
-            .map(|row| (row.tx.as_ref(), row.fee_sats));
-        let mut seen: HashSet<Txid> = HashSet::new();
-        let mut rows = Vec::new();
-        for (tx, fee) in stored.chain(also) {
-            if !seen.insert(tx.compute_txid()) {
-                continue;
-            }
-            rows.push(Rival {
-                fee,
-                sat_per_kwu: rate_of(fee, tx.weight().to_wu()),
-                inputs: tx.input.iter().map(|input| input.previous_output).collect(),
-            });
-        }
-        // In one order, whatever order the maps give them in.
-        rows.sort_by(|a, b| a.inputs.cmp(&b.inputs).then(a.fee.cmp(&b.fee)));
-        let mut by_coin: HashMap<OutPoint, Vec<usize>> = HashMap::new();
-        for (index, rival) in rows.iter().enumerate() {
-            for outpoint in &rival.inputs {
-                by_coin.entry(*outpoint).or_default().push(index);
-            }
-        }
-        Self { rows, by_coin }
-    }
+            .filter(|row| !row.confirmed && !row.conflicted)
+            .map(|row| (row.tx.as_ref(), row.fee_sats))
+            .chain(also),
+    )
+}
 
-    /// What a transaction spending `inputs` has to beat: the most the rivals among them
-    /// that a node can hold together pay, and the highest rate of any.
-    ///
-    /// Two rivals that share a coin are never in one mempool, so of each such group only
-    /// one counts: the fee is the largest sum over rivals that do not conflict.
-    fn against(&self, inputs: impl Iterator<Item = OutPoint>) -> Option<(u64, u64)> {
-        if self.rows.is_empty() {
-            return None;
+/// The lowest rate at which `draft` lays a transaction out, when at `rate` the rivals on
+/// its coins ask for more: a draft answers that with the rate it would have needed, and
+/// at that rate it can come out with other coins or without change, and need a little
+/// more. Asked again here until the rate named is one the draft is made at.
+///
+/// The wallet never pays more than the rate it was asked for: the caller gets
+/// `ReplacementFeeTooLow` with this rate, and asks again.
+fn at_asked_rate(
+    rate: FeeRate,
+    draft: impl Fn(FeeRate) -> Result<Draft, OnchainWalletError>,
+) -> Result<Draft, OnchainWalletError> {
+    let first = draft(rate);
+    let Err(OnchainWalletError::ReplacementFeeTooLow {
+        min_sat_per_kwu: mut min,
+    }) = first
+    else {
+        return first;
+    };
+    let too_high = OnchainWalletError::FeeRateTooHigh {
+        max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
+    };
+    for _ in 0..MAX_RATE_ROUNDS {
+        if min > MAX_FEE_RATE_SAT_PER_KWU {
+            return Err(too_high);
         }
-        let mut found: Vec<usize> = inputs
-            .filter_map(|outpoint| self.by_coin.get(&outpoint))
-            .flatten()
-            .copied()
-            .collect();
-        found.sort_unstable();
-        found.dedup();
-        let rivals: Vec<&Rival> = found.iter().filter_map(|at| self.rows.get(*at)).collect();
-        let top = rivals.iter().map(|rival| rival.sat_per_kwu).max()?;
-        let sum = |picked: &mut dyn Iterator<Item = &&Rival>| {
-            picked.fold(0u64, |sum, rival| sum.saturating_add(rival.fee))
-        };
-        if rivals.len() > Self::MAX_SEARCHED {
-            return Some((sum(&mut rivals.iter()), top));
-        }
-        let conflicts: Vec<u32> = rivals
-            .iter()
-            .map(|rival| {
-                rivals
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, other)| {
-                        other
-                            .inputs
-                            .iter()
-                            .any(|outpoint| rival.inputs.contains(outpoint))
-                    })
-                    .fold(0u32, |mask, (at, _)| mask | (1 << at))
-            })
-            .collect();
-        let mut most = 0u64;
-        for set in 1u32..(1 << rivals.len()) {
-            let picked = |at: &usize| set & (1 << *at) != 0;
-            let apart = (0..rivals.len())
-                .filter(picked)
-                .all(|at| conflicts[at] & set == 1 << at);
-            if apart {
-                let members: Vec<&Rival> = (0..rivals.len())
-                    .filter(picked)
-                    .map(|at| rivals[at])
-                    .collect();
-                most = most.max(sum(&mut members.iter()));
+        match draft(FeeRate::from_sat_per_kwu(min)) {
+            Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
+                min = min_sat_per_kwu.max(min.saturating_add(1));
             }
-        }
-        Some((most, top))
-    }
-
-    /// The fee rule of a transaction that spends `inputs` at `rate`. With a rival among
-    /// them the rate is raised above the rival's, as nodes ask of a replacement.
-    fn rule(&self, inputs: &[Coin], rate: FeeRate) -> FeeRule {
-        match self.against(inputs.iter().map(|coin| coin.outpoint)) {
-            None => FeeRule {
-                rate,
-                replaced_fee: None,
-            },
-            Some((fee, top)) => FeeRule {
-                rate: rate.max(FeeRate::from_sat_per_kwu(Self::min_rate(top))),
-                replaced_fee: Some(fee),
-            },
+            // Made at this rate, or refused for another reason, which the caller learns
+            // when it asks at this rate.
+            _ => break,
         }
     }
-
-    /// As BDK and the relay rules: at least 1 sat/vB above what is paid now.
-    fn min_rate(top: u64) -> u64 {
-        top.saturating_add(MIN_FEE_RATE_SAT_PER_KWU)
-            .saturating_add(1)
+    if min > MAX_FEE_RATE_SAT_PER_KWU {
+        return Err(too_high);
     }
+    Err(OnchainWalletError::ReplacementFeeTooLow {
+        min_sat_per_kwu: min,
+    })
 }
 
 /// The height of the account that is furthest along.
@@ -1698,17 +1619,64 @@ impl OnchainWallet {
         Ok((forced, unsettled.payments))
     }
 
-    /// Lays out a payment of `amount_sats` to `recipient`: from the chosen coins exactly
-    /// when given, else from the coins worth spending that make it cheapest.
-    ///
-    /// Confirmed coins pay first. The wallet's own unconfirmed change is added only when
-    /// they do not reach, and unconfirmed coins of others after that, when the wallet
-    /// spends those at all: a payment from an unconfirmed coin waits for the transaction
-    /// the coin comes from. Among the coins of one such step two sets are laid out and the
-    /// one with the lower fee is taken: the coins that bring most after their own fee, as
-    /// few as pay the amount, and the set Branch and Bound finds that pays it with nothing
-    /// left for change, when there is one. Nothing is drawn at random, so the same wallet
-    /// and request give the same coins and fee, in a quote and in a send.
+    /// `tx` of the coin at `txid` and the unconfirmed transactions before it, for what a
+    /// payment from the coin waits behind. One whose fee the wallet cannot tell stands
+    /// alone and pays nothing.
+    fn waits_behind(state: &WalletState, txid: Txid) -> Vec<Ancestor> {
+        let Some(tx) = any_tx(&state.aggregate, txid) else {
+            return Vec::new();
+        };
+        match transaction_fee(&state.aggregate, &tx) {
+            Some(fee) => Self::ancestors(state, &tx, fee),
+            None => vec![Ancestor {
+                txid,
+                fee: 0,
+                weight: tx.weight().to_wu(),
+                parents: Vec::new(),
+            }],
+        }
+    }
+
+    /// What it would cost to bring the unconfirmed transactions before `inputs` to `rate`:
+    /// nothing when a miner takes them at that rate as they are. The payment does not pay
+    /// this. It is what a payment from these coins is behind one from confirmed coins.
+    fn lift_cost(behind: &HashMap<Txid, Vec<Ancestor>>, inputs: &[Coin], rate: FeeRate) -> u64 {
+        let mut seen: HashSet<Txid> = HashSet::new();
+        let mut before: Vec<Ancestor> = Vec::new();
+        for coin in inputs {
+            for ancestor in behind.get(&coin.outpoint.txid).into_iter().flatten() {
+                if seen.insert(ancestor.txid) {
+                    before.push(ancestor.clone());
+                }
+            }
+        }
+        if before.is_empty() {
+            return 0;
+        }
+        let (fee, weight) = left_to_lift(&before, rate.to_sat_per_kwu());
+        build::fee_at(rate, weight).saturating_sub(fee)
+    }
+
+    /// The fee the transactions a node may hold on `inputs` ask a replacement to pay at
+    /// least, for the check of the signed transaction. `ReplacementFeeTooLow` with the rate
+    /// that would do when `plan`, laid out at `rate`, pays less than they ask.
+    fn fee_to_beat(
+        rivals: &Rivals,
+        inputs: &[Coin],
+        rate: FeeRate,
+        plan: &Plan,
+    ) -> Result<Option<u64>, OnchainWalletError> {
+        let outpoints = || inputs.iter().map(|coin| coin.outpoint);
+        if let Some(min_sat_per_kwu) =
+            rivals.short_of(outpoints(), rate.to_sat_per_kwu(), plan.fee, plan.weight)
+        {
+            return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
+        }
+        Ok(rivals.floor(outpoints()).map(|floor| floor.fee))
+    }
+
+    /// [`Self::draft_payment_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
+    /// lowest rate it can be made at.
     fn draft_payment(
         &self,
         state: &WalletState,
@@ -1717,6 +1685,56 @@ impl OnchainWallet {
         rate: FeeRate,
         chosen: Option<&[OutPoint]>,
     ) -> Result<Draft, OnchainWalletError> {
+        at_asked_rate(rate, |rate| {
+            self.draft_payment_at(state, recipient, amount_sats, rate, chosen)
+        })
+    }
+
+    /// Lays out a payment of `amount_sats` to `recipient`: from the chosen coins exactly
+    /// when given, else from the coins worth spending that make it cheapest.
+    ///
+    /// The coins are offered in steps, and the first step that pays is taken:
+    ///
+    /// 1. Confirmed coins, and the wallet's own unconfirmed change when the unconfirmed
+    ///    transactions before it already pay the rate asked for: a miner takes those as
+    ///    soon as it would take the payment. Change of a transaction whose broadcast has
+    ///    no known outcome, or that the last sync missed, is left for step 2.
+    /// 2. The rest of the wallet's own unconfirmed change with them. This is compared with
+    ///    step 1 when both pay: the fee of each, plus what it would cost to bring the
+    ///    transactions before the change to the rate, and the cheaper is taken.
+    /// 3. Unconfirmed coins of others, when the wallet spends those at all.
+    /// 4. Confirmed coins that a transaction this wallet handed out earlier also spends,
+    ///    one a sync dropped or the app dismissed. A node that kept that one asks the
+    ///    payment to replace it, so these come last, and only with confirmed coins: nodes
+    ///    do not let a replacement add unconfirmed ones.
+    ///
+    /// A payment to an address of an unsettled payment has to spend a coin of it, and
+    /// adds confirmed coins only, as in step 4.
+    ///
+    /// In a step two sets are laid out and the one with the lower fee is taken: the coins
+    /// that bring most after their own fee, as few as pay the amount, and the set Branch
+    /// and Bound finds that pays it with nothing left for change, when there is one.
+    /// Nothing is drawn at random, so the same wallet and request give the same coins and
+    /// fee, in a quote and in a send.
+    ///
+    /// The fee is what `rate` gives. When the coins have a transaction on them that asks
+    /// for more, the answer is `ReplacementFeeTooLow` with the rate that would do.
+    fn draft_payment_at(
+        &self,
+        state: &WalletState,
+        recipient: &ScriptBuf,
+        amount_sats: u64,
+        rate: FeeRate,
+        chosen: Option<&[OutPoint]>,
+    ) -> Result<Draft, OnchainWalletError> {
+        struct Offer {
+            class: CoinClass,
+            /// A transaction this wallet handed out spends it.
+            contested: bool,
+            /// Unconfirmed change with transactions before it that pay less than the rate.
+            waits: bool,
+            candidate: Candidate,
+        }
         let classed = self.spendable_classed(state);
         let spendable: Vec<(OnchainWalletAccount, LocalOutput)> = classed
             .iter()
@@ -1727,19 +1745,17 @@ impl OnchainWallet {
             script_pubkey: recipient.clone(),
         }];
         let (change_script, account, index) = self.next_change(state);
-        let rivals = Rivals::new(state, None);
+        let rivals = rivals(state, None);
         // Where the change sits says nothing about which output it is.
         let change_at = usize::from(rand::random::<bool>());
         let layout = |inputs: &[Coin]| {
-            let rule = rivals.rule(inputs, rate);
             build::plan(
                 inputs,
                 &payments,
                 Remainder::Change(&change_script),
                 change_at,
-                rule,
+                rate,
             )
-            .map(|plan| (plan, rule))
         };
         let view = Counted::new(&state.aggregate);
 
@@ -1749,7 +1765,7 @@ impl OnchainWallet {
             std::slice::from_ref(recipient),
             chosen,
         )?;
-        let (inputs, (plan, rule)) = match chosen {
+        let (inputs, plan) = match chosen {
             Some(chosen) => {
                 let inputs = Self::chosen_coins(state, &spendable, chosen)?;
                 Chain::new(&view).take_all(&inputs)?;
@@ -1764,48 +1780,73 @@ impl OnchainWallet {
                     .map(|(account, output)| Self::coin(state, *account, output))
                     .collect();
                 Chain::new(&view).take_all(&forced)?;
-                let mut worth: Vec<(u8, Candidate)> = classed
-                    .iter()
-                    .filter(|(_, output, _)| !must_spend.contains(&output.outpoint))
-                    .map(|(account, output, class)| {
-                        let step = match class {
-                            CoinClass::Confirmed | CoinClass::Immature => 0,
-                            CoinClass::TrustedPending => 1,
-                            CoinClass::UntrustedPending => 2,
-                        };
-                        let candidate = Candidate {
-                            coin: Self::coin(state, *account, output),
-                            output: output.clone(),
-                        };
-                        (step, candidate)
-                    })
-                    .filter(|(_, candidate)| candidate.coin.is_economical(rate))
-                    .collect();
-                // In one order whatever order the wallets list them in.
-                worth.sort_by_key(|(_, candidate)| candidate.coin.outpoint);
-
-                let mut found = None;
-                // Whether a coin was passed over for the unconfirmed chain before it.
-                let mut chain_full = false;
-                for step in 0..=2u8 {
-                    if step > 0 && !worth.iter().any(|(at, _)| *at == step) {
+                let mut behind: HashMap<Txid, Vec<Ancestor>> = HashMap::new();
+                let mut offers: Vec<Offer> = Vec::new();
+                for (account, output, class) in &classed {
+                    if must_spend.contains(&output.outpoint) {
                         continue;
                     }
-                    let pool: Vec<Candidate> = worth
-                        .iter()
-                        .filter(|(at, _)| *at <= step)
-                        .map(|(_, candidate)| candidate.clone())
-                        .collect();
-                    let mut best: Vec<&Coin> =
-                        pool.iter().map(|candidate| &candidate.coin).collect();
-                    best.sort_by_key(|coin| {
-                        (std::cmp::Reverse(coin.effective_value(rate)), coin.outpoint)
+                    let coin = Self::coin(state, *account, output);
+                    if !coin.is_economical(rate) {
+                        continue;
+                    }
+                    let waits = *class == CoinClass::TrustedPending && {
+                        let txid = coin.outpoint.txid;
+                        let before = behind
+                            .entry(txid)
+                            .or_insert_with(|| Self::waits_behind(state, txid));
+                        // A transaction of this wallet that no server is known to have,
+                        // or that the last sync missed, is not one to build on first.
+                        let unsure =
+                            state.sends.missed.contains_key(&txid)
+                                || state.sends.broadcasts.get(&txid).is_some_and(|row| {
+                                    row.state != OnchainBroadcastState::Accepted
+                                });
+                        unsure || left_to_lift(before, rate.to_sat_per_kwu()).1 > 0
+                    };
+                    offers.push(Offer {
+                        class: *class,
+                        contested: rivals.spends(&coin.outpoint),
+                        waits,
+                        candidate: Candidate {
+                            coin,
+                            output: output.clone(),
+                        },
                     });
-                    let mut best = best.into_iter();
+                }
+                // In one order whatever order the wallets list them in.
+                offers.sort_by_key(|offer| offer.candidate.coin.outpoint);
+
+                // One that nodes relay before one they do not, then the lower fee with
+                // what the coins wait behind, then the fewer inputs.
+                let cost = |(inputs, plan): &(Vec<Coin>, Plan)| {
+                    (
+                        plan.weight > MAX_STANDARD_TX_WEIGHT,
+                        plan.fee
+                            .saturating_add(Self::lift_cost(&behind, inputs, rate)),
+                        inputs.len(),
+                    )
+                };
+                // The best set among `pool`, or whether coins that would have covered the
+                // amount were passed over for the unconfirmed chain before them.
+                let pay_from = |pool: Vec<&Offer>| -> Result<(Vec<Coin>, Plan), bool> {
+                    let mut order = pool.clone();
+                    order.sort_by_key(|offer| {
+                        let coin = &offer.candidate.coin;
+                        (
+                            offer.contested,
+                            std::cmp::Reverse(coin.effective_value(rate)),
+                            coin.outpoint,
+                        )
+                    });
+                    let mut order = order.into_iter();
                     let mut chain = Chain::new(&view);
-                    chain.take_all(&forced)?;
+                    if chain.take_all(&forced).is_err() {
+                        return Err(true);
+                    }
                     let mut inputs = forced.clone();
                     let mut value = inputs.iter().map(Coin::value).fold(0, u64::saturating_add);
+                    let mut passed_over = 0u64;
                     let by_value = loop {
                         // No layout pays more than its inputs hold.
                         if value >= amount_sats {
@@ -1813,25 +1854,35 @@ impl OnchainWallet {
                                 break Some((inputs, plan));
                             }
                         }
-                        match best.next() {
-                            Some(coin) if !chain.take(coin.outpoint.txid) => chain_full = true,
-                            Some(coin) => {
-                                value = value.saturating_add(coin.value());
-                                inputs.push(coin.clone());
+                        match order.next() {
+                            Some(offer) => {
+                                let coin = &offer.candidate.coin;
+                                if chain.take(coin.outpoint.txid) {
+                                    value = value.saturating_add(coin.value());
+                                    inputs.push(coin.clone());
+                                } else {
+                                    passed_over = passed_over.saturating_add(coin.value());
+                                }
                             }
                             None => break None,
                         }
                     };
-                    // A forced coin is not one Branch and Bound may leave out.
+                    // A forced coin is not one Branch and Bound may leave out, and it is
+                    // not offered a coin that would make the payment a replacement.
+                    let free: Vec<Candidate> = pool
+                        .iter()
+                        .filter(|offer| !offer.contested)
+                        .map(|offer| offer.candidate.clone())
+                        .collect();
                     let matched = forced
                         .is_empty()
                         .then(|| {
-                            select::exact_match(&pool, amount_sats, recipient, &change_script, rate)
+                            select::exact_match(&free, amount_sats, recipient, &change_script, rate)
                         })
                         .flatten()
                         .and_then(|picked| {
                             let picked: HashSet<OutPoint> = picked.into_iter().collect();
-                            let inputs: Vec<Coin> = pool
+                            let inputs: Vec<Coin> = free
                                 .iter()
                                 .filter(|candidate| picked.contains(&candidate.coin.outpoint))
                                 .map(|candidate| candidate.coin.clone())
@@ -1839,20 +1890,54 @@ impl OnchainWallet {
                             Chain::new(&view).take_all(&inputs).ok()?;
                             layout(&inputs).ok().map(|plan| (inputs, plan))
                         });
-                    // One that nodes relay before one they do not, then the lower fee,
-                    // then the fewer inputs, then the coins that bring most.
-                    let cost = |(inputs, (plan, _)): &(Vec<Coin>, (Plan, FeeRule))| {
-                        (plan.weight > MAX_STANDARD_TX_WEIGHT, plan.fee, inputs.len())
-                    };
-                    found = match (by_value, matched) {
+                    let found = match (by_value, matched) {
                         (Some(by_value), Some(matched)) if cost(&matched) < cost(&by_value) => {
                             Some(matched)
                         }
                         (Some(by_value), _) => Some(by_value),
                         (None, matched) => matched,
                     };
-                    if found.is_some() {
-                        break;
+                    found.ok_or(passed_over > 0 && value.saturating_add(passed_over) >= amount_sats)
+                };
+                let confirmed = |offer: &Offer| offer.class == CoinClass::Confirmed;
+                let own =
+                    |offer: &Offer| confirmed(offer) || offer.class == CoinClass::TrustedPending;
+                let pool = |keep: &dyn Fn(&Offer) -> bool| -> Vec<&Offer> {
+                    offers.iter().filter(|offer| keep(offer)).collect()
+                };
+                let mut chain_full = false;
+                let mut found: Option<(Vec<Coin>, Plan)> = None;
+                if forced.is_empty() {
+                    match pay_from(pool(&|offer| {
+                        !offer.contested && own(offer) && !offer.waits
+                    })) {
+                        Ok(set) => found = Some(set),
+                        Err(by_chain) => chain_full |= by_chain,
+                    }
+                    if offers.iter().any(|offer| !offer.contested && offer.waits) {
+                        match pay_from(pool(&|offer| !offer.contested && own(offer))) {
+                            Ok(set) => {
+                                if found.as_ref().is_none_or(|first| cost(&set) < cost(first)) {
+                                    found = Some(set);
+                                }
+                            }
+                            Err(by_chain) => chain_full |= by_chain,
+                        }
+                    }
+                    if found.is_none() && offers.iter().any(|offer| !offer.contested && !own(offer))
+                    {
+                        match pay_from(pool(&|offer| !offer.contested)) {
+                            Ok(set) => found = Some(set),
+                            Err(by_chain) => chain_full |= by_chain,
+                        }
+                    }
+                }
+                if found.is_none()
+                    && (!forced.is_empty() || offers.iter().any(|offer| offer.contested))
+                {
+                    match pay_from(pool(&confirmed)) {
+                        Ok(set) => found = Some(set),
+                        Err(by_chain) => chain_full |= by_chain,
                     }
                 }
                 match found {
@@ -1864,6 +1949,7 @@ impl OnchainWallet {
                 }
             }
         };
+        let replaced_fee = Self::fee_to_beat(&rivals, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         let change = plan.remainder.map(|_| (account, index));
         Ok(Draft {
@@ -1873,19 +1959,18 @@ impl OnchainWallet {
             remainder: change_script,
             remainder_required: false,
             remainder_ours: true,
-            rate: rule.rate,
+            rate,
             kind: OnchainBroadcastKind::Send,
             replaces: None,
-            replaced_fee: rule.replaced_fee,
+            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
         })
     }
 
-    /// Lays out a send of everything to `destination`: every spendable coin, or the chosen
-    /// ones, that brings more than its own fee at `rate`. The others are left where they
-    /// are and counted in the draft.
+    /// [`Self::draft_drain_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
+    /// lowest rate it can be made at.
     fn draft_drain(
         &self,
         state: &WalletState,
@@ -1893,7 +1978,32 @@ impl OnchainWallet {
         rate: FeeRate,
         chosen: Option<&[OutPoint]>,
     ) -> Result<Draft, OnchainWalletError> {
-        let spendable = self.spendable_coins(state);
+        at_asked_rate(rate, |rate| {
+            self.draft_drain_at(state, destination, rate, chosen)
+        })
+    }
+
+    /// Lays out a send of everything to `destination`: every spendable coin, or the chosen
+    /// ones, that brings more than its own fee at `rate`. The others are left where they
+    /// are and counted in the draft. A send to an address of an unsettled payment replaces
+    /// that payment, and takes confirmed coins only beside the coin of it.
+    fn draft_drain_at(
+        &self,
+        state: &WalletState,
+        destination: &ScriptBuf,
+        rate: FeeRate,
+        chosen: Option<&[OutPoint]>,
+    ) -> Result<Draft, OnchainWalletError> {
+        let classed = self.spendable_classed(state);
+        let unconfirmed: HashSet<OutPoint> = classed
+            .iter()
+            .filter(|(_, _, class)| *class != CoinClass::Confirmed)
+            .map(|(_, output, _)| output.outpoint)
+            .collect();
+        let spendable: Vec<(OnchainWalletAccount, LocalOutput)> = classed
+            .into_iter()
+            .map(|(account, output, _)| (account, output))
+            .collect();
         let mut coins: Vec<Coin> = match chosen {
             Some(chosen) => Self::chosen_coins(state, &spendable, chosen)?,
             None => spendable
@@ -1918,11 +2028,14 @@ impl OnchainWallet {
             .into_iter()
             .partition(|coin| must_spend.contains(&coin.outpoint));
         chain.take_all(&forced)?;
+        // Nodes do not let a replacement add unconfirmed coins.
+        let confirmed_only = !forced.is_empty() && chosen.is_none();
         let mut inputs = forced;
         let mut left: Vec<Coin> = Vec::new();
         let mut behind_a_full_chain = false;
         for coin in others {
-            if !coin.is_economical(rate) {
+            if !coin.is_economical(rate) || (confirmed_only && unconfirmed.contains(&coin.outpoint))
+            {
                 left.push(coin);
             } else if chain.take(coin.outpoint.txid) {
                 inputs.push(coin);
@@ -1943,9 +2056,9 @@ impl OnchainWallet {
             count: u32::try_from(left.len()).unwrap_or(u32::MAX),
             sats: left.iter().map(Coin::value).fold(0, u64::saturating_add),
         };
-        let rule = Rivals::new(state, None).rule(&inputs, rate);
-        let plan = build::plan(&inputs, &[], Remainder::Required(destination), 0, rule)
+        let plan = build::plan(&inputs, &[], Remainder::Required(destination), 0, rate)
             .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
+        let replaced_fee = Self::fee_to_beat(&rivals(state, None), &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -1954,10 +2067,10 @@ impl OnchainWallet {
             remainder: destination.clone(),
             remainder_required: true,
             remainder_ours: false,
-            rate: rule.rate,
+            rate,
             kind: OnchainBroadcastKind::SendAll,
             replaces: None,
-            replaced_fee: rule.replaced_fee,
+            replaced_fee,
             held,
             change: None,
             left_out,
@@ -2052,11 +2165,22 @@ impl OnchainWallet {
         })
     }
 
+    /// [`Self::draft_replacement_at`] at the rate asked for, or `ReplacementFeeTooLow` with
+    /// the lowest rate it can be made at.
+    fn draft_replacement(
+        &self,
+        state: &WalletState,
+        txid: Txid,
+        rate: FeeRate,
+    ) -> Result<Draft, OnchainWalletError> {
+        at_asked_rate(rate, |rate| self.draft_replacement_at(state, txid, rate))
+    }
+
     /// Lays out the replacement of the pending transaction `txid` at `rate`: the same
     /// inputs and payments, the fee taken from its change. When that does not reach, the
     /// largest confirmed coins worth spending at `rate` are added, and a change output is
     /// made for what they leave when the original had none.
-    fn draft_replacement(
+    fn draft_replacement_at(
         &self,
         state: &WalletState,
         txid: Txid,
@@ -2095,11 +2219,12 @@ impl OnchainWallet {
         // A node may hold another transaction this wallet handed out that spends one of
         // these coins: an earlier bump that a sync dropped, say. The replacement has to
         // beat the best paid of them, or that node refuses it.
-        let rivals = Rivals::new(state, Some((&original, original_fee)));
-        let (_, replaced_rate) = rivals.against(original_inputs.iter().copied()).unwrap_or((
-            original_fee,
-            rate_of(original_fee, original.weight().to_wu()),
-        ));
+        let rivals = rivals(state, Some((&original, original_fee)));
+        let replaced_rate = rivals
+            .floor(original_inputs.iter().copied())
+            .map_or(rate_of(original_fee, original.weight().to_wu()), |floor| {
+                floor.top_sat_per_kwu
+            });
         let min_sat_per_kwu = Rivals::min_rate(replaced_rate);
         if rate.to_sat_per_kwu() < min_sat_per_kwu {
             return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
@@ -2130,23 +2255,27 @@ impl OnchainWallet {
             .map(|(account, output)| Self::coin(state, *account, output))
             .filter(|coin| coin.is_economical(rate))
             .collect();
-        spare.sort_by_key(|coin| (std::cmp::Reverse(coin.value()), coin.outpoint));
+        // One that another stored transaction spends would make that one a rival too.
+        spare.sort_by_key(|coin| {
+            (
+                rivals.spends(&coin.outpoint),
+                std::cmp::Reverse(coin.value()),
+                coin.outpoint,
+            )
+        });
         // Without an output to take the fee from and without a coin to add, the
         // transaction has nothing a bump could use. With coins that did not reach, it is
         // the funds that are short.
         let nothing_to_add = spare.is_empty();
         let mut spare = spare.into_iter();
-        let (plan, rule) = loop {
+        let plan = loop {
             let remainder = if payments.is_empty() {
                 Remainder::Required(&remainder)
             } else {
                 Remainder::Change(&remainder)
             };
-            // Worked out for the coins as they are now: an added coin can be one that
-            // another dropped transaction of this wallet spends.
-            let rule = rivals.rule(&inputs, rate);
-            match build::plan(&inputs, &payments, remainder, remainder_at, rule) {
-                Ok(plan) => break (plan, rule),
+            match build::plan(&inputs, &payments, remainder, remainder_at, rate) {
+                Ok(plan) => break plan,
                 Err(Short) => match spare.next() {
                     Some(coin) => {
                         held.push(coin.outpoint);
@@ -2159,6 +2288,9 @@ impl OnchainWallet {
                 },
             }
         };
+        // Worked out for the coins as they are now: an added coin can be one that another
+        // dropped transaction of this wallet spends.
+        let replaced_fee = Self::fee_to_beat(&rivals, &inputs, rate, &plan)?;
         if plan.remainder.is_none() {
             change = None;
         }
@@ -2169,10 +2301,10 @@ impl OnchainWallet {
             plan,
             remainder,
             remainder_ours: true,
-            rate: rule.rate,
+            rate,
             kind: OnchainBroadcastKind::FeeBump,
             replaces: Some(txid),
-            replaced_fee: rule.replaced_fee,
+            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
@@ -2201,9 +2333,24 @@ impl OnchainWallet {
         coins
     }
 
+    /// [`Self::draft_child_at`] at the rate asked for, or `ReplacementFeeTooLow` with the
+    /// lowest rate it can be made at: an earlier child of the same parent that a sync
+    /// dropped is a transaction on the same coins.
+    fn draft_child(
+        &self,
+        state: &WalletState,
+        parent: Txid,
+        rate: FeeRate,
+        destination: Option<&ScriptBuf>,
+    ) -> Result<Draft, OnchainWalletError> {
+        at_asked_rate(rate, |rate| {
+            self.draft_child_at(state, parent, rate, destination)
+        })
+    }
+
     /// Lays out a child that spends this wallet's outputs of the pending transaction
     /// `parent` into one output, at `rate` for the child itself.
-    fn draft_child(
+    fn draft_child_at(
         &self,
         state: &WalletState,
         parent: Txid,
@@ -2246,17 +2393,9 @@ impl OnchainWallet {
                 (script, Some((account, index)))
             }
         };
-        let plan = build::plan(
-            &inputs,
-            &[],
-            Remainder::Required(&remainder),
-            0,
-            FeeRule {
-                rate,
-                replaced_fee: None,
-            },
-        )
-        .map_err(|_| OnchainWalletError::InsufficientFunds)?;
+        let plan = build::plan(&inputs, &[], Remainder::Required(&remainder), 0, rate)
+            .map_err(|_| OnchainWalletError::InsufficientFunds)?;
+        let replaced_fee = Self::fee_to_beat(&rivals(state, None), &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -2268,7 +2407,7 @@ impl OnchainWallet {
             rate,
             kind: OnchainBroadcastKind::Cpfp,
             replaces: None,
-            replaced_fee: None,
+            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
@@ -2444,12 +2583,8 @@ impl OnchainWallet {
                 // The outputs are each worth spending, and may still not pay for the
                 // child's own output on top: a rate the child cannot be built at is not
                 // an answer.
-                let rule = FeeRule {
-                    rate,
-                    replaced_fee: None,
-                };
                 let remainder = Remainder::Required(&output[0].script_pubkey);
-                return match build::plan(&inputs, &[], remainder, 0, rule) {
+                return match build::plan(&inputs, &[], remainder, 0, rate) {
                     Ok(_) => Ok(OnchainFeeRate { sat_per_kwu }),
                     Err(Short) => Err(OnchainWalletError::UneconomicalOutputs),
                 };
@@ -2682,8 +2817,12 @@ impl OnchainWallet {
                     .filter(|original| tx_state(&view, original) == TxState::Pending);
                 match pending {
                     Some(original) => {
-                        if has_counted_spender(&view, replaces, original.output.len()) {
-                            return Err(OnchainWalletError::TransactionNotReplaceable);
+                        // A payment made from its change since the bump was prepared, say.
+                        if let Some(descendant_txid) = last_descendant(&state.aggregate, &original)
+                        {
+                            return Err(OnchainWalletError::TransactionHasDescendant {
+                                descendant_txid: descendant_txid.to_string(),
+                            });
                         }
                         original
                             .input

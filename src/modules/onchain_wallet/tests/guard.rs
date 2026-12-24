@@ -22,10 +22,12 @@ async fn pay(
     wallet: &Arc<OnchainWallet>,
     sats: u64,
 ) -> Result<OnchainSendResult, OnchainWalletError> {
-    wallet
-        .clone()
-        .send_to_address(recipient(), sats, rate(1), None)
-        .await
+    at_the_rate_named(rate(1), |rate| {
+        wallet
+            .clone()
+            .send_to_address(recipient(), sats, rate, None)
+    })
+    .await
 }
 
 fn named(coins: &[OutPoint]) -> Option<Vec<OnchainOutPoint>> {
@@ -64,7 +66,7 @@ async fn a_follow_up_whose_answer_is_awaited_does_not_free_the_address() {
     let first = tokio::spawn(
         wallet
             .clone()
-            .send_to_address(recipient(), 30_000, rate(1), None),
+            .send_to_address(recipient(), 30_000, rate(10), None),
     );
     wait_for(started).await;
     let first_tx = chain.last_broadcast();
@@ -353,11 +355,13 @@ async fn a_dropped_payment_whose_coin_another_send_took_holds_its_address_until_
     // A payment to someone else takes the dropped one's coin, and confirms.
     let coin: Vec<OutPoint> = inputs(&lost).into_iter().collect();
     let other = accepted(
-        &wallet
-            .clone()
-            .send_to_address(address_of(7), 20_000, rate(1), named(&coin))
-            .await
-            .unwrap(),
+        &at_the_rate_named(rate(1), |rate| {
+            wallet
+                .clone()
+                .send_to_address(address_of(7), 20_000, rate, named(&coin))
+        })
+        .await
+        .unwrap(),
     );
     let height = chain.confirm(other);
     wallet.clone().sync().await.unwrap();
@@ -373,11 +377,13 @@ async fn a_dropped_payment_whose_coin_another_send_took_holds_its_address_until_
         let (wallet, lost) = with_a_dropped_send(dir.path(), &chain, &[100_000, 100_000]).await;
         let coin: Vec<OutPoint> = inputs(&lost).into_iter().collect();
         let other = accepted(
-            &wallet
-                .clone()
-                .send_to_address(address_of(7), 20_000, rate(1), named(&coin))
-                .await
-                .unwrap(),
+            &at_the_rate_named(rate(1), |rate| {
+                wallet
+                    .clone()
+                    .send_to_address(address_of(7), 20_000, rate, named(&coin))
+            })
+            .await
+            .unwrap(),
         );
         chain.confirm(other);
         wallet.clone().sync().await.unwrap();
@@ -407,11 +413,13 @@ async fn a_dropped_payment_whose_coin_was_spent_six_blocks_deep_holds_nothing() 
     let (wallet, lost) = with_a_dropped_send(dir.path(), &chain, &[100_000, 100_000]).await;
     let coin: Vec<OutPoint> = inputs(&lost).into_iter().collect();
     let other = accepted(
-        &wallet
-            .clone()
-            .send_to_address(address_of(7), 20_000, rate(1), named(&coin))
-            .await
-            .unwrap(),
+        &at_the_rate_named(rate(1), |rate| {
+            wallet
+                .clone()
+                .send_to_address(address_of(7), 20_000, rate, named(&coin))
+        })
+        .await
+        .unwrap(),
     );
     chain.confirm(other);
     for _ in 0..5 {
@@ -582,11 +590,13 @@ async fn a_lost_fee_bump_does_not_bring_back_the_transaction_it_replaced() {
         }
 
         // The address is guarded: a new payment spends the coin of all the versions.
-        let prepared = wallet
-            .clone()
-            .prepare_send_to_address(recipient(), 20_000, rate(1), None)
-            .await
-            .unwrap();
+        let prepared = at_the_rate_named(rate(1), |rate| {
+            wallet
+                .clone()
+                .prepare_send_to_address(recipient(), 20_000, rate, None)
+        })
+        .await
+        .unwrap();
         let spends: Vec<OutPoint> = prepared
             .inputs()
             .iter()
