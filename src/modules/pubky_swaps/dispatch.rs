@@ -1035,7 +1035,12 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
             let payee = payee_of(&record, request.payee_address.as_deref())?;
             let outputs = Outputs::new(payee, &request.payout_address, network)?;
             match saved {
-                Some(saved) if saved.spends(outpoint) && saved.pays(outputs.payee.as_ref()) => {
+                Some(mut saved) if saved.spends(outpoint) && saved.pays(outputs.payee.as_ref()) => {
+                    // Kept before the app writes this claim's txid over the other one's.
+                    if standing.other_claim && !saved.other_claim {
+                        saved.other_claim = true;
+                        saved.save(&payment_hash)?;
+                    }
                     saved
                 }
                 saved => {

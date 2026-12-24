@@ -233,6 +233,24 @@ fn a_hold_invoice_that_differs_from_the_quote_is_refused() {
     }
     let swap = Swap::new();
     let contract = kept(&swap.contract).to_string();
+    // A total no invoice can ask for matches none, one without an amount included.
+    let key = bitcoin::secp256k1::SecretKey::from_slice(&[8; 32]).unwrap();
+    let open = lightning_invoice::InvoiceBuilder::new(Currency::Regtest)
+        .description("swap".into())
+        .payment_hash(bitcoin::hashes::sha256::Hash::from_byte_array(hash))
+        .payment_secret(lightning_invoice::PaymentSecret([3; 32]))
+        .duration_since_epoch(std::time::Duration::from_secs(NOW_S))
+        .min_final_cltv_expiry_delta(216)
+        .build_signed(|hash| Secp256k1::new().sign_ecdsa_recoverable(hash, &key))
+        .unwrap()
+        .to_string();
+    let mut quote = swap.quote.clone();
+    for total in [total, u64::MAX] {
+        quote["total_sat"] = json!(total.to_string());
+        let quote: Quote = serde_json::from_value(quote.clone()).unwrap();
+        let checked = check_invoice(&open, &quote, Network::Regtest, &hash, NOW_S);
+        refused(checked, "another amount");
+    }
     // An invoice that names no expiry lasts an hour from its timestamp.
     let late = check_contract_at(&swap.record(), &contract, TIP, NOW_S + 3_500, SEED, None);
     refused(late, "expired");
@@ -682,14 +700,20 @@ fn a_claim_goes_out_unrecorded_only_while_the_dispatch_is_unreachable() {
 #[test]
 #[serial_test::serial(pubky_swaps_store)]
 fn another_devices_claim_counts_as_sent_after_this_one_replaces_it() {
-    let mut swap = Swap::new();
-    let wallet = Wallet::new(&swap);
-    wallet.chain().tip = TIMEOUT - 1;
-    swap.record["observed"] = json!({ "claim_txid": "aa".repeat(32) });
-    let txid = wallet.commits(&swap, 2);
-    swap.record["observed"] = json!({ "claim_txid": txid });
-    let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid };
-    assert_eq!(wallet.advance(&swap, 2, Default::default()), broadcast);
+    // Also where this device had signed its own before the other's showed up.
+    for signed_before in [false, true] {
+        let mut swap = Swap::new();
+        let wallet = Wallet::new(&swap);
+        if signed_before {
+            wallet.commits(&swap, 2);
+        }
+        wallet.chain().tip = TIMEOUT - 1;
+        swap.record["observed"] = json!({ "claim_txid": "aa".repeat(32) });
+        let txid = wallet.commits(&swap, 2);
+        swap.record["observed"] = json!({ "claim_txid": txid });
+        let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid };
+        assert_eq!(wallet.advance(&swap, 2, Default::default()), broadcast);
+    }
 }
 
 #[test]
