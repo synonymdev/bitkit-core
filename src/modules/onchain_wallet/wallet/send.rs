@@ -55,9 +55,14 @@ pub(super) const DEFAULT_PREPARED_TTL_SECS: u64 = 600;
 /// How long after a broadcast a server's "not in my history" is not believed: its index may
 /// be behind its mempool.
 pub(super) const DEFAULT_EVICTION_GRACE_SECS: u64 = 30;
-/// How many syncs in a row must find the server without a tracked transaction before it
-/// is dropped.
+/// How many syncs must find the server without a tracked transaction before it
+/// is dropped. They need not follow each other, and the second counts only after
+/// [`MISS_GAP_SECS`] or a new block.
 pub(super) const DEFAULT_MISSES_BEFORE_DROP: u32 = 2;
+/// How far apart two syncs that miss a transaction have to be for the second to drop it,
+/// unless a block came in between. A server that was restarted has its mempool back by
+/// then, or has a new block to show for the time.
+const MISS_GAP_SECS: u64 = 60;
 /// How long a broadcast with no known outcome must be untouched before it can be
 /// dismissed: two weeks, after which nodes drop an unconfirmed transaction by default.
 pub(super) const DEFAULT_UNKNOWN_DISMISS_AGE_SECS: u64 = 14 * 24 * 60 * 60;
@@ -108,9 +113,9 @@ pub(super) struct SendBook {
     /// fee bump replaced, one the app dismissed. The change address of each stays taken,
     /// and one that was not dismissed still counts as a version of its payment.
     retired: HashMap<Txid, RetiredRow>,
-    /// The tracked transactions the last sync found the server without. A sync drops one
-    /// only when the sync before it missed it too.
-    missed: HashSet<Txid>,
+    /// The tracked transactions a sync found the server without, each with when that was.
+    /// A sync drops one only when an earlier sync missed it too, long enough before.
+    missed: HashMap<Txid, Miss>,
     /// Row changes a failed write left behind. They go out with the next write, in order.
     unwritten: Vec<BroadcastWrite>,
     /// How many broadcasts are handing each transaction to a server right now. A count,
@@ -120,6 +125,14 @@ pub(super) struct SendBook {
     unreported: Vec<SendEffect>,
     #[cfg(test)]
     reported_for_test: Vec<SendEffect>,
+}
+
+/// The first sync that found the server without a tracked transaction.
+#[derive(Debug, Clone, Copy)]
+struct Miss {
+    at: u64,
+    /// The height of the chain then.
+    tip: u32,
 }
 
 /// [`SendBook::mark`].
@@ -171,7 +184,7 @@ impl SendBook {
                 .into_iter()
                 .map(|retired| (retired.row.txid, retired))
                 .collect(),
-            missed: HashSet::new(),
+            missed: HashMap::new(),
             unwritten: Vec::new(),
             in_flight: HashMap::new(),
             unreported: Vec::new(),
@@ -219,6 +232,17 @@ impl SendBook {
         self.retired = mark.retired;
         self.unwritten.truncate(mark.unwritten);
         self.unreported.truncate(mark.unreported);
+    }
+
+    /// The retired transactions the wallets count as pending: ones a server listed again
+    /// after they were replaced or dismissed.
+    pub(super) fn retired_counted(&self, aggregate: &Aggregate) -> HashSet<Txid> {
+        let view = Counted::new(aggregate);
+        self.retired
+            .keys()
+            .filter(|txid| view.is_pending(txid))
+            .copied()
+            .collect()
     }
 
     /// The stored row of `txid`, tracked or retired.
@@ -2596,6 +2620,17 @@ impl OnchainWallet {
         Ok(())
     }
 
+    /// [`Self::commit`] of row changes the caller reports as failed when the write fails:
+    /// the rows in memory are put back, so the wallet does not act on what the caller was
+    /// told did not happen.
+    fn commit_or_rewind(
+        state: &mut WalletState,
+        writes: Vec<BroadcastWrite>,
+    ) -> Result<(), OnchainWalletError> {
+        let mark = state.sends.mark();
+        Self::commit(state, writes, Vec::new()).inspect_err(|_| state.sends.rewind(mark))
+    }
+
     /// The effects whose change sets are stored now. Nothing listens yet.
     fn reported(state: &mut WalletState) {
         let effects = std::mem::take(&mut state.sends.unreported);
@@ -3404,7 +3439,7 @@ impl OnchainWallet {
                 // A transaction of a payment that the app does not list, named by
                 // `DroppedBroadcastPaysAddress` when the payment has none it lists.
                 return match state.sends.retired.get(&txid) {
-                    Some(retired) if !retired.dismissed => Self::commit(state, writes, Vec::new()),
+                    Some(retired) if !retired.dismissed => Self::commit_or_rewind(state, writes),
                     _ => Err(OnchainWalletError::TransactionNotFound),
                 };
             };
@@ -3413,7 +3448,7 @@ impl OnchainWallet {
             }
             match row.state {
                 // A node that kept it can still get it mined.
-                OnchainBroadcastState::Dropped => Self::commit(state, writes, Vec::new()),
+                OnchainBroadcastState::Dropped => Self::commit_or_rewind(state, writes),
                 // No server ever said what became of it, and nodes have dropped it by now
                 // unless one was told to keep it. The wallets stop counting it.
                 OnchainBroadcastState::Unknown
@@ -3496,17 +3531,39 @@ impl OnchainWallet {
         lost
     }
 
-    /// Of the transactions a sync found the server without, the ones the sync before it
-    /// missed too. One sync is not enough to drop a payment and free its coins: a server
-    /// that was just restarted has an empty mempool for a moment.
-    pub(super) fn lost_twice(&self, state: &mut WalletState, lost: HashSet<Txid>) -> HashSet<Txid> {
+    /// Of the transactions a sync found the server without, the ones an earlier sync missed
+    /// too, at least [`MISS_GAP_SECS`] before or before the block that is the tip now. One
+    /// sync is not enough to drop a payment and free its coins, and neither are two right
+    /// after each other: a server that was just restarted has an empty mempool for a
+    /// moment. `seen` are the transactions this sync found the server with, and `tip` is
+    /// the height the sync brings.
+    ///
+    /// A miss is kept until the transaction is seen again or dropped. A sync that did not
+    /// ask about it, because it asks about a few per sync, says nothing either way.
+    pub(super) fn lost_twice(
+        &self,
+        state: &mut WalletState,
+        lost: HashSet<Txid>,
+        seen: &HashSet<Txid>,
+        tip: u32,
+    ) -> HashSet<Txid> {
         let needed = self.misses_before_drop.load(Ordering::Acquire);
-        let twice = lost
-            .iter()
-            .filter(|txid| needed <= 1 || state.sends.missed.contains(*txid))
-            .copied()
-            .collect();
-        state.sends.missed = lost;
+        let now = now_secs();
+        let tip = tip.max(tip_height(&state.aggregate));
+        let missed = &mut state.sends.missed;
+        missed.retain(|txid, _| !seen.contains(txid));
+        let mut twice = HashSet::new();
+        for txid in lost {
+            let again = missed
+                .get(&txid)
+                .is_some_and(|miss| now.saturating_sub(miss.at) >= MISS_GAP_SECS || tip > miss.tip);
+            if needed <= 1 || again {
+                missed.remove(&txid);
+                twice.insert(txid);
+            } else {
+                missed.entry(txid).or_insert(Miss { at: now, tip });
+            }
+        }
         twice
     }
 
@@ -3530,13 +3587,17 @@ impl OnchainWallet {
     ///   row and its signed transaction stay, for a rebroadcast or a fee bump.
     /// - Replaced by a fee bump the server took: the row is retired.
     /// - Retired, and counted again: a wallet falls back to a replaced transaction when
-    ///   its replacement is dropped. Listed by the server, it is tracked again; if not, it
-    ///   is taken out of every account, in this pass.
+    ///   its replacement is dropped. Listed by the server, it is tracked again, a dismissed
+    ///   one too. One that came back in this pass without the server listing it is taken
+    ///   out of every account. `counted_before` are the retired transactions the wallets
+    ///   counted before the pass, which stay: `None` when the pass dropped nothing, as
+    ///   when a wallet is opened.
     pub(super) fn settle_broadcasts(
         &self,
         state: &mut WalletState,
         observed: &HashSet<Txid>,
         lost: &HashSet<Txid>,
+        counted_before: Option<&HashSet<Txid>>,
     ) -> Result<(), OnchainWalletError> {
         let last_seen = |state: &WalletState, txid: Txid| {
             state
@@ -3551,6 +3612,9 @@ impl OnchainWallet {
         // Each eviction can bring back the one before it: a bump of a bump falls back to
         // the first bump, then to the original.
         let evict_fallen_back = |state: &mut WalletState| {
+            let Some(counted_before) = counted_before else {
+                return;
+            };
             // One that a counted child keeps in the wallets stays counted, and is not
             // tried twice.
             let mut tried: HashSet<Txid> = HashSet::new();
@@ -3562,6 +3626,7 @@ impl OnchainWallet {
                         .retired
                         .keys()
                         .filter(|txid| view.is_pending(txid) && !observed.contains(*txid))
+                        .filter(|txid| !counted_before.contains(*txid))
                         .filter(|txid| !tried.contains(*txid))
                         .copied()
                         .collect();
@@ -3714,8 +3779,9 @@ impl OnchainWallet {
                     let height = view.confirmed_height(&row.txid).unwrap_or(tip);
                     if deep(height) {
                         writes.push(BroadcastWrite::Delete(row.txid));
-                    } else if !retired.dismissed {
-                        // It confirmed after all, and is the payment now.
+                    } else {
+                        // It confirmed after all, and is the payment now. A dismissed
+                        // one is tracked again with it.
                         let mut next = row.clone();
                         next.confirmed = true;
                         writes.push(BroadcastWrite::Put(next));
@@ -3725,7 +3791,8 @@ impl OnchainWallet {
                     writes.push(BroadcastWrite::Delete(row.txid));
                 }
                 // The server lists it again: the payment has a transaction in the network.
-                TxState::Pending if !retired.dismissed && observed.contains(&row.txid) => {
+                // A dismissed one is tracked again: the app gave it up, the network did not.
+                TxState::Pending if observed.contains(&row.txid) => {
                     writes.push(BroadcastWrite::Put(row.clone()));
                 }
                 _ => {}
@@ -4055,6 +4122,17 @@ impl OnchainWallet {
     }
 
     #[cfg(test)]
+    /// Makes the misses the syncs recorded `secs` older, as if that time had passed.
+    pub(in super::super) fn age_misses_for_test(&self, secs: u64) {
+        self.with_state(|state| {
+            for miss in state.sends.missed.values_mut() {
+                miss.at = miss.at.saturating_sub(secs);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
     pub(in super::super) fn set_misses_before_drop_for_test(&self, misses: u32) {
         self.misses_before_drop.store(misses, Ordering::Release);
     }
@@ -4062,8 +4140,10 @@ impl OnchainWallet {
     /// What a sync does to the stored broadcasts once its updates are applied.
     #[cfg(test)]
     pub(in super::super) fn settle_for_test(&self) {
-        self.with_state(|state| self.settle_broadcasts(state, &HashSet::new(), &HashSet::new()))
-            .unwrap();
+        self.with_state(|state| {
+            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+        })
+        .unwrap();
     }
 
     /// Makes the next broadcast panic before it does anything.

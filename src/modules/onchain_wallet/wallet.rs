@@ -30,6 +30,7 @@ use crate::onchain::Network as CoreNetwork;
 
 mod build;
 mod coins;
+mod rivals;
 mod select;
 mod send;
 
@@ -251,7 +252,8 @@ pub struct OnchainWallet {
     prepared_ttl_secs: AtomicU64,
     /// Seconds after a broadcast in which a sync does not drop the transaction.
     eviction_grace_secs: AtomicU64,
-    /// How many syncs in a row must miss a tracked transaction before it is dropped.
+    /// How many syncs must miss a tracked transaction before it is dropped, the second
+    /// one a minute after the first or with a new block: see `lost_twice`.
     misses_before_drop: AtomicU32,
     unknown_dismiss_age_secs: AtomicU64,
     /// Prepared sends whose objects were freed, until a call forgets them.
@@ -1209,8 +1211,9 @@ impl OnchainWallet {
     /// Brings the stored broadcasts in line with the wallets as they were loaded. A failed
     /// write is repeated with the next one.
     fn reconcile_broadcasts(&self) {
-        let reconciled = self
-            .with_state(|state| self.settle_broadcasts(state, &HashSet::new(), &HashSet::new()));
+        let reconciled = self.with_state(|state| {
+            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+        });
         if let Err(error) = reconciled {
             log::warn!("onchain wallet: stored broadcasts were not reconciled");
             log::debug!("onchain wallet: reconcile failure: {error}");
@@ -1469,7 +1472,22 @@ impl OnchainWallet {
                 .map(|(txid, _)| *txid)
                 .collect();
             let lost = self.lost_by_server(state, &tracked, &listed, &gone);
-            let lost = self.lost_twice(state, lost);
+            // What the server has, and the height it is at, before any of it is applied.
+            let mut seen: HashSet<Txid> = listed
+                .iter()
+                .filter(|(_, answer)| **answer == Some(true))
+                .map(|(txid, _)| *txid)
+                .collect();
+            let mut tip = 0u32;
+            for (_, _, update, _) in &fetched {
+                seen.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
+                seen.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
+                if let Some(chain) = &update.chain {
+                    tip = tip.max(chain.height());
+                }
+            }
+            let lost = self.lost_twice(state, lost, &seen, tip);
+            let counted_before = state.sends.retired_counted(&state.aggregate);
             // What the server said of a transaction before this wallet replaced it, or
             // sent another in its place, is out of date.
             let outdated = Self::outdated_by_sends(state, &tracked, &fetched);
@@ -1505,7 +1523,7 @@ impl OnchainWallet {
             // one write. When it fails everything stays applied in memory and staged, and
             // the next write stores it; no account is marked synced, so nothing is skipped
             // after a restart.
-            match self.settle_broadcasts(state, &observed, &lost) {
+            match self.settle_broadcasts(state, &observed, &lost, Some(&counted_before)) {
                 Ok(()) => {
                     for synced in &synced_accounts {
                         if let Some(meta) = state.meta.get_mut(&synced.account) {
