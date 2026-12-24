@@ -2060,7 +2060,9 @@ async fn no_history_pays_a_payment_twice_3() {
 /// - 320035: an account kept a transaction that had lost to a block only another
 ///   account knew of, and with it the dropped transactions it spends from;
 /// - 300265, 301057, 300826, 311067: other shapes of these;
-/// - 720044: a payment of a type that was turned off, in a block, was listed as dropped.
+/// - 720044: a payment of a type that was turned off, in a block, was listed as dropped;
+/// - 604033: a lost payment stayed accepted while a later child of it waited for its own
+///   second miss.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_histories_that_found_something_hold() {
     let as_found = Options {
@@ -2078,6 +2080,7 @@ async fn the_histories_that_found_something_hold() {
         ..PROMISED
     };
     histories(720_044, 1, as_found).await;
+    histories(604_033, 1, PROMISED).await;
 }
 
 /// More histories, for a run after a change to how payments are guarded:
