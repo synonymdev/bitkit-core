@@ -1198,3 +1198,49 @@ async fn a_dismissal_leaves_the_earlier_version_that_is_in_a_block() {
             .unwrap(),
     );
 }
+
+#[tokio::test]
+async fn a_send_after_a_dismissed_one_came_back_and_was_dropped_again_shares_a_coin_with_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 60_000, 70_000, 80_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+
+    // The first never arrives, is dropped and dismissed.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let first = txid(&pay(&wallet, 20_000).await.unwrap());
+    let first_tx = chain.last_broadcast();
+    spaced_syncs(&wallet, 2).await;
+    assert_eq!(
+        state_of(&pending(&wallet).await, first),
+        Some(OnchainBroadcastState::Dropped)
+    );
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(first.to_string())
+        .await
+        .unwrap();
+
+    // The second, made while the first is dismissed, is dropped too.
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let second = txid(&pay(&wallet, 20_000).await.unwrap());
+    let second_tx = chain.last_broadcast();
+    spaced_syncs(&wallet, 2).await;
+    assert_eq!(
+        state_of(&pending(&wallet).await, second),
+        Some(OnchainBroadcastState::Dropped)
+    );
+
+    // A server lists the dismissed one again, and then loses it again.
+    assert!(chain.relay(&first_tx));
+    wallet.clone().sync().await.unwrap();
+    chain.drop_tx(first);
+    spaced_syncs(&wallet, 2).await;
+
+    chain.plan_broadcasts(&[FakeBroadcast::Accept]);
+    accepted(&pay(&wallet, 20_000).await.unwrap());
+    let third_tx = chain.last_broadcast();
+    assert!(shares_a_coin(&first_tx, &third_tx));
+    assert!(shares_a_coin(&second_tx, &third_tx));
+}

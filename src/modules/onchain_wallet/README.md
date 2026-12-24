@@ -459,41 +459,24 @@ is out of that account too.
 A transaction that is dropped, dismissed or refused goes out of every loaded account. An
 account can hold a transaction that its own syncs never ask about: one that spends an
 output of a transaction of its own, or one that stands behind another transaction, pending
-or in a block. Such a transaction is taken out with the others, also when the account was
-not loaded at the time: every sync takes out of each account what another account has
-dropped. Left in, it would count again once the transaction in front of it is dropped or
+or in a block. Such a transaction is taken out with the others. Left in, it would count again once the transaction in front of it is dropped or
 its block is reorganised away, with no server having it. With a transaction go the ones
 that spend from it and that the wallet as a whole does not count, like one that lost to a
 block which only another account knows of: an account counts a transaction for as long as
 it counts one that spends from it. A child the wallet does count stays and keeps its
 parent, as while its broadcast is on its way.
 
-**Transactions of an account that is not loaded.** Taking an address type off the
+**Transactions of an account the app took away.** Taking an address type off the
 monitored ones, removing an account, or opening the wallet without it leaves the entries
-of its transactions in the list. No loaded account knows such a transaction then, so no
-wallet says where it stands, and a sync asks the server instead, for the history of one of
-the transaction's output scripts:
-
-- listed in the mempool: the entry is `Accepted`;
-- in a block: it leaves the list, and is deleted when the block is six deep;
-- missing in two syncs, as for any transaction: `Dropped`.
-
-A dropped one is asked about again in every sync, and is `Accepted` again when the server
-has it. `rebroadcast_transaction` sends the stored transaction again whatever the wallet
-knows of its coins, and `dismiss_dropped_broadcast` takes a dropped entry. A fee bump needs
-the account's keys: `bump_fee_by_rbf` fails with `TransactionNotFound` until the account is
-loaded again. A new send to the address such an entry pays cannot share a coin with it, and
-fails with `UnsettledBroadcastPaysAddress` or `DroppedBroadcastPaysAddress` until the entry
-is settled, sent again or dismissed. A server that cannot say (the history of the script is
-too long) leaves the entry as it is; `rebroadcast_transaction` is what is left then.
-
-When the account is loaded again, its stored data is from the time it was unloaded, and
-nothing is taken out of it before a sync. A transaction whose entry was dropped since
-is pending in it again and its entry is `Unknown`; the next sync that misses it drops it,
-without waiting for a second one, and its coins are the wallet's again. One that
-confirmed is found in its block by the next sync. One case is not put right until that
-sync: a refusal that arrives after the account was unloaded deletes the entry, and the
-account still shows the refused transaction when it is loaded again.
+of its transactions in the list. While an entry spends from such an account or pays it,
+the account stays loaded and hidden: it is synced, and its entries are settled, sent again
+(`rebroadcast_transaction`) and bumped (`bump_fee_by_rbf`) like any other. Nothing else
+shows it: balances, coins, coin choice, addresses, transaction lists and sync results
+leave it out, and a call that names it fails with `AccountNotRegistered`. A new send to
+the address such an entry pays cannot share a coin with it, and fails with
+`UnsettledBroadcastPaysAddress` or `DroppedBroadcastPaysAddress` until the entry is
+settled, sent again or dismissed. Adding the type or account again shows it as it is, and
+it is unloaded after the sync that finds no entry needing it.
 
 ### One payment, paid once
 
