@@ -850,3 +850,32 @@ async fn the_app_sees_nothing_of_a_hidden_account() {
         assert_eq!(wallet.loaded_accounts_for_test(), 1);
     }
 }
+
+/// A send that was prepared from coins of a type and broadcast after the type was taken
+/// off: the account is kept for it, so the server's answer is found like any other.
+#[tokio::test]
+async fn a_send_prepared_before_its_type_was_removed_is_settled_by_the_server() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = two_types(dir.path(), &chain).await;
+    let prepared = wallet
+        .clone()
+        .prepare_send_all_to_address(recipient(), rate(2), Some(taproot_coins(&wallet).await))
+        .await
+        .unwrap();
+    remove_taproot(&wallet).await;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(wallet.loaded_accounts_for_test(), 2);
+    let sent = accepted(&prepared.broadcast().await.unwrap());
+    for _ in 0..3 {
+        spaced_sync(&wallet).await;
+        assert_eq!(
+            state_of(&pending(&wallet).await, sent),
+            Some(OnchainBroadcastState::Accepted)
+        );
+    }
+    assert_eq!(balance(&wallet).await.total_sats, OWN);
+    chain.confirm(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(state_of(&pending(&wallet).await, sent), None);
+}
