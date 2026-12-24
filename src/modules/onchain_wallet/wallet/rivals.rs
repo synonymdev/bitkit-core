@@ -819,6 +819,22 @@ mod tests {
     }
 
     #[test]
+    fn a_child_that_shares_a_coin_with_the_new_transaction_too_counts_once() {
+        // A send, and a child of it that also spends a coin of its own. A new
+        // transaction on both coins pushes out both: the child is a rival itself, and
+        // is not counted a second time under its parent.
+        let parent = tx(&[coin(0)], 1);
+        let child = tx(&[OutPoint::new(parent.compute_txid(), 0), coin(1)], 2);
+        let grandchild = tx(&[OutPoint::new(child.compute_txid(), 0)], 3);
+        let stored = [(parent, 1_000), (child, 2_000), (grandchild, 450)];
+        let spent = [coin(0), coin(1)];
+        assert_eq!(floor_fee(&stored, &spent), Some(3_450));
+        assert_eq!(floor_fee_of_many(&stored, &spent), Some(3_450));
+        // On the child's own coin alone, the parent stays.
+        assert_eq!(floor_fee_of_many(&stored, &[coin(1)]), Some(2_450));
+    }
+
+    #[test]
     fn a_transaction_that_spends_from_two_rivals_counts_once() {
         // Two sends on their own coins, and a payment from the change of both with a
         // child of its own.
