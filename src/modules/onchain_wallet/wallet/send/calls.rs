@@ -113,12 +113,17 @@ impl OnchainWallet {
                     if amount_sats > spendable {
                         return Err(OnchainWalletError::InsufficientFunds);
                     }
-                    let draft = self.draft_drain(state, &recipient, rate, None)?;
-                    draft.check_weight()?;
-                    if amount_sats <= draft.recipient_amount() {
-                        return Err(OnchainWalletError::InsufficientFunds);
+                    // A send of everything that cannot be made is not the payment's
+                    // failure: the payment failed for its funds.
+                    match self.draft_drain(state, &recipient, rate, None) {
+                        Ok(draft)
+                            if draft.check_weight().is_ok()
+                                && amount_sats > draft.recipient_amount() =>
+                        {
+                            Ok(draft.plan.fee)
+                        }
+                        _ => Err(OnchainWalletError::InsufficientFunds),
                     }
-                    Ok(draft.plan.fee)
                 }
                 other => other,
             }
