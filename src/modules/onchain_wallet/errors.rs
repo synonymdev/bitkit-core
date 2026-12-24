@@ -150,10 +150,13 @@ pub enum OnchainWalletError {
     #[error("The coins are worth less than the fee of sending them")]
     UneconomicalOutputs,
     /// The transaction would spend a coin that a transaction this wallet handed out
-    /// earlier spends too, and a node that kept that one takes the new one only at
-    /// `min_sat_per_kwu` or more. From every call that builds or quotes a transaction,
-    /// not only from a fee bump. The wallet never pays more than the rate it is asked
-    /// for: ask again with this rate.
+    /// earlier spends too, and a node that kept that one takes the new one only at a
+    /// higher rate than the one asked for. `min_sat_per_kwu` is a rate at which the call
+    /// makes its transaction: what a node could ask or more, not always the lowest such
+    /// rate, and in a wallet with many such transactions one at which the call names a
+    /// higher rate again. From every call that builds or quotes a transaction, not only
+    /// from a fee bump. The wallet never pays more than the rate it is asked for: ask
+    /// again with this rate.
     #[error("The replacement needs a fee rate of at least {min_sat_per_kwu} sat/kwu")]
     ReplacementFeeTooLow { min_sat_per_kwu: u64 },
     /// The transaction has no change output to take the higher fee from and the wallet has

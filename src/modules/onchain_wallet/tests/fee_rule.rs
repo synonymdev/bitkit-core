@@ -2,9 +2,9 @@
 //!
 //! The wallet never pays more than the rate it is asked for, and never hands out a
 //! replacement a node would refuse for its fee. When a replacement needs more than the
-//! rate asked for, the call fails with `ReplacementFeeTooLow` and the rate that does,
-//! which is the lowest that does: a rate between the two is refused the same way, and
-//! the transaction made at the rate named pays what a node asks and no more.
+//! rate asked for, the call fails with `ReplacementFeeTooLow` and a rate at which it
+//! makes the transaction. That rate is not always the lowest one: the transaction made
+//! at it pays what a node asks or more, and never more than [`MOST_ABOVE`] times that.
 //!
 //! Nothing here uses the code that builds a transaction or works out what a replacement
 //! costs. Fees are counted from the transactions the wallet handed to the server, and
@@ -447,9 +447,9 @@ impl Model {
                 self.shown(chain, new, &node.shared)
             );
         }
-        // The rate named is the lowest: at it the fee is what a node asks, 1 sat/vB
-        // above the rate to beat, and what the size before signing and the rounding of
-        // the rate add. A child pays for its parents on top, by design.
+        // At the rate named the fee is at most [`MOST_ABOVE`] times what a node asks:
+        // 1 sat/vB above the rate to beat, and what the size before signing and the
+        // rounding of the rate add. A child pays for its parents on top, by design.
         if named && kind != Kind::Child {
             seen.bounded += 1;
             let planned = vsize_of(weight + for_signatures);

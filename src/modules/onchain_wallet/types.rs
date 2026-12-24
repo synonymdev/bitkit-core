@@ -162,7 +162,8 @@ pub struct OnchainWalletUtxo {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct OnchainWalletTransaction {
     pub txid: String,
-    /// Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+    /// Received minus sent, over the accounts the app has: an account that is only kept
+    /// loaded for a stored broadcast is left out. Negative for a payment, fee included.
     pub amount_sats: i64,
     /// Known when the wallet knows every input's previous output.
     pub fee_sats: Option<u64>,
