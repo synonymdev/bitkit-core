@@ -1926,6 +1926,38 @@ async fn a_payment_onto_a_coin_of_a_lost_transaction_takes_as_few_coins_as_pay_i
     prepared.cancel().await.unwrap();
 }
 
+/// A payment that only a large coin and a coin a lost transaction spent can make is
+/// made, whatever the small coins beside them are worth at the rate the lost one asks.
+#[tokio::test]
+async fn a_payment_takes_a_coin_of_a_lost_transaction_that_small_coins_would_not_be_worth() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let mut coins = vec![1_000_000u64, 80_000];
+    coins.extend([1_000; 49]);
+    let wallet = funded(dir.path(), &chain, &coins).await;
+    wallet.set_eviction_grace_for_test(0);
+    let all = spendable(&wallet).await;
+    let coin = |sats: u64| outpoint(all.iter().find(|coin| coin.value_sats == sats).unwrap());
+    let sent = wallet
+        .clone()
+        .send_to_address(address_of(0x60), 40_000, rate(30), Some(vec![coin(80_000)]))
+        .await
+        .unwrap();
+    chain.drop_tx(txid(&sent));
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    let prepared = at_the_rate_named(rate(1), |rate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(address_of(0x61), 1_060_000, rate, None)
+    })
+    .await
+    .unwrap();
+    let inputs = prepared.inputs();
+    assert!(inputs.contains(&coin(1_000_000)) && inputs.contains(&coin(80_000)));
+    prepared.cancel().await.unwrap();
+}
+
 /// With coins of two address types, the layout from one type alone is not taken when
 /// that one cannot pay what the lost transaction on its coin asks.
 #[tokio::test]

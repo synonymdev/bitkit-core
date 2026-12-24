@@ -260,8 +260,9 @@ explain the rest. When no coin is worth sending the call fails with `Uneconomica
 The same goes for coins that a transaction a server lost also spends (next section but
 one): spending them makes the new transaction a replacement, which has to pay that
 transaction's fee and beat its rate over its whole size. When that costs more than those
-coins bring, a send of everything leaves them out and counts them, and a payment does not
-reach for them. Coins that the same lost transactions connect are judged together. A send
+coins bring, a send of everything leaves them out and counts them. Coins that the same
+lost transactions connect are judged together. A payment takes such a coin only when the
+other coins cannot pay, and then names the rate that takes. A send
 of everything that the address rule forces onto such a coin spends it whatever it costs.
 A send of everything that takes such a coin pays the lost transaction's rate over its whole
 size, every other coin included, and with a large coin under an expensive lost transaction
