@@ -590,9 +590,11 @@ those; where stored transactions share coins crosswise (two sends that each took
 of the other's payment, or children of different parents on one coin) it can then name
 more than a node would ask, never less.
 
-The rate named is the lowest at which the call makes its transaction: coins drop out and
-change disappears as the rate goes up, so the wallet looks for it between the rate asked
-for and the first one that worked. A payment whose coins cannot pay what the transactions
+The rate named is the lowest the wallet finds at which the call makes its transaction.
+Which coins a call takes depends on the rate: coins drop out and change disappears as the
+rate goes up. So the wallet tries the rates on a ladder of eighths between the rate asked
+for and the first one that worked, and then the rates around the lowest of them. A rate
+that works only in a window narrower than a step of that ladder can be missed. A payment whose coins cannot pay what the transactions
 on them ask at any rate takes another coin. Among coins that lost transactions also spend,
 the ones that cost least to replace come first. With other coins to choose from, a lower
 rate may still be possible with `utxos_to_spend`.

@@ -1291,10 +1291,16 @@ fn standing_on(view: &Counted<'_>, inputs: &[Coin]) -> Beside {
 /// The lowest rate at which `draft` lays a transaction out, when at `rate` the rivals on
 /// its coins ask for more: a draft answers that with the rate it would have needed, and
 /// at that rate it can come out with other coins or without change, and need a little
-/// more or less. Asked again here until the rate named is one the draft is made at, and
-/// then for the lowest such rate between the two: at a higher rate a small coin drops
-/// out as not worth its fee and takes its rival with it, or change too small to make
-/// goes to the fee, so the first rate found can be above one that works.
+/// more or less. Asked again here until the rate named is one the draft is made at.
+///
+/// That rate is not always the lowest. Which coins a draft takes depends on the rate: at
+/// a higher one a small coin drops out as not worth its fee and takes its rival with it,
+/// change too small to make goes to the fee, and a set of coins that pays what its rivals
+/// ask at one rate no longer holds the amount at the next. So the rates on a ladder of
+/// eighths between the rate asked for and the one found are tried too, each with the
+/// rates its refusals name, and then the rates between the lowest that worked and the
+/// step below it. A rate at which the draft is made only in a window narrower than a
+/// step of the ladder can be missed.
 ///
 /// The wallet never pays more than the rate it was asked for: the caller gets
 /// `ReplacementFeeTooLow` with this rate, and asks again. When the draft fails for another
@@ -1305,42 +1311,76 @@ fn at_asked_rate(
 ) -> Result<Draft, OnchainWalletError> {
     let first = draft(rate);
     let Err(OnchainWalletError::ReplacementFeeTooLow {
-        min_sat_per_kwu: mut min,
+        min_sat_per_kwu: named,
     }) = first
     else {
         return first;
     };
-    let too_high = OnchainWalletError::FeeRateTooHigh {
-        max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
-    };
     let made = |rate: u64| draft(FeeRate::from_sat_per_kwu(rate)).is_ok();
-    for _ in 0..MAX_RATE_ROUNDS {
-        if min > MAX_FEE_RATE_SAT_PER_KWU {
-            return Err(too_high);
-        }
-        match draft(FeeRate::from_sat_per_kwu(min)) {
-            Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
-                min = min_sat_per_kwu.max(min.saturating_add(1));
+    // From `at` up through the rates the refusals name, below `ceiling`: the rate
+    // reached, and whether the draft is made at it.
+    let follow = |mut at: u64, ceiling: u64| -> Result<(u64, bool), OnchainWalletError> {
+        for _ in 0..MAX_RATE_ROUNDS {
+            if at >= ceiling {
+                break;
             }
-            Ok(_) => break,
-            Err(other) => return Err(other),
+            match draft(FeeRate::from_sat_per_kwu(at)) {
+                Ok(_) => return Ok((at, true)),
+                Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
+                    at = min_sat_per_kwu.max(at.saturating_add(1));
+                }
+                Err(other) => return Err(other),
+            }
         }
+        Ok((at, false))
+    };
+    let (mut best, found) = follow(named, MAX_FEE_RATE_SAT_PER_KWU.saturating_add(1))?;
+    if best > MAX_FEE_RATE_SAT_PER_KWU {
+        return Err(OnchainWalletError::FeeRateTooHigh {
+            max_sat_per_kwu: MAX_FEE_RATE_SAT_PER_KWU,
+        });
     }
-    if min > MAX_FEE_RATE_SAT_PER_KWU {
-        return Err(too_high);
+    if !found {
+        return Err(OnchainWalletError::ReplacementFeeTooLow {
+            min_sat_per_kwu: best,
+        });
     }
-    // Not made at `below`, made at `min`: halved until they are one apart.
-    let mut below = rate.to_sat_per_kwu();
-    while min.saturating_sub(below) > 1 {
-        let middle = below + (min - below) / 2;
+    // The ladder is the same whatever rate was asked for, so a call asked again at a
+    // rate on the way up looks at the same rates above it.
+    let asked = rate.to_sat_per_kwu();
+    let mut below = asked;
+    let mut step = MIN_FEE_RATE_SAT_PER_KWU;
+    while step < best {
+        if step > asked {
+            match draft(FeeRate::from_sat_per_kwu(step)) {
+                Ok(_) => {
+                    best = step;
+                    break;
+                }
+                Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu }) => {
+                    let hint = min_sat_per_kwu.max(step.saturating_add(1));
+                    if let Ok((at, true)) = follow(hint, best) {
+                        best = at;
+                    }
+                    below = step;
+                }
+                // Not made at this rate for another reason: a rate above it may do.
+                Err(_) => below = step,
+            }
+        }
+        step = step.saturating_add(step / 8).saturating_add(1);
+    }
+    // Not made at `below`, made at `best`: halved until they are one apart.
+    while best.saturating_sub(below) > 1 {
+        let middle = below + (best - below) / 2;
         if made(middle) {
-            min = middle;
+            best = middle;
         } else {
             below = middle;
         }
     }
     Err(OnchainWalletError::ReplacementFeeTooLow {
-        min_sat_per_kwu: min,
+        min_sat_per_kwu: best,
     })
 }
 
@@ -2000,7 +2040,7 @@ impl OnchainWallet {
         let view = Counted::new(&state.aggregate);
         let rivals = rivals(state, &view, None);
         // Where the change sits says nothing about which output it is.
-        let change_at = usize::from(rand::random::<bool>());
+        let change_at = self.change_place(2);
         let layout = |inputs: &[Coin]| {
             build::plan(
                 inputs,
@@ -2650,7 +2690,7 @@ impl OnchainWallet {
             Some(index) => (original.output[index].script_pubkey.clone(), index, None),
             None => {
                 let (script, account, index) = self.next_change(state);
-                let at = rand::random::<usize>() % (payments.len() + 1);
+                let at = self.change_place(payments.len() + 1);
                 (script, at, Some((account, index)))
             }
         };
@@ -4752,6 +4792,26 @@ impl OnchainWallet {
             self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
         })
         .unwrap();
+    }
+
+    /// Where the change goes among `places`: anywhere, so that its place says nothing
+    /// of which output it is.
+    fn change_place(&self, places: usize) -> usize {
+        #[cfg(test)]
+        {
+            let fixed = self.change_place_for_test.load(Ordering::Acquire);
+            if fixed != u64::MAX {
+                return usize::try_from(fixed).unwrap_or(0) % places.max(1);
+            }
+        }
+        rand::random::<usize>() % places.max(1)
+    }
+
+    /// Puts the change of every transaction at one place, so that a history of sends
+    /// gives the same transactions each time it is run.
+    #[cfg(test)]
+    pub(in super::super) fn set_change_place_for_test(&self, place: u64) {
+        self.change_place_for_test.store(place, Ordering::Release);
     }
 
     /// Makes the next broadcast panic before it does anything.

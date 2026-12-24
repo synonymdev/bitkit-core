@@ -81,6 +81,10 @@ struct Seen {
     bounded: usize,
     /// Rates named that were not the lowest, or fees above what a node asks.
     not_lowest: Vec<String>,
+    /// Rates named with more stored transactions around than the wallet tries every
+    /// mempool of, and how many of them were above what a node asks.
+    rough: usize,
+    rough_above: usize,
 }
 
 /// The size a node counts, and `fee` over it in sat per 1000 virtual bytes, rounded
@@ -104,6 +108,10 @@ struct Asked {
     shared: Vec<usize>,
 }
 
+/// The wallet's `Rivals::MAX_EXACT`: with more stored transactions around the ones a new
+/// transaction shares a coin with, the fee it asks can be above what a node asks.
+const EXACT: usize = 12;
+
 /// The most rivals the search below goes through: two to the power of it mempools.
 const MOST_SEARCHED: usize = 16;
 
@@ -111,6 +119,42 @@ impl Model {
     /// The transactions a node may still hold: handed over and not refused, not confirmed,
     /// spending no coin a confirmed transaction spent, from parents of which the same
     /// holds.
+    /// How many of `held` are around `shared`: those, what spends from them and what
+    /// they spend from, at any distance. The wallet tries every mempool of up to
+    /// [`EXACT`] of them, and above that works the fee out as that or more.
+    fn around(&self, held: &[usize], shared: &[usize]) -> usize {
+        let txids: HashMap<Txid, usize> = held
+            .iter()
+            .map(|at| (self.handed[*at].tx.compute_txid(), *at))
+            .collect();
+        let mut found: HashSet<usize> = HashSet::new();
+        let mut queue: Vec<usize> = shared.to_vec();
+        while let Some(at) = queue.pop() {
+            if !found.insert(at) {
+                continue;
+            }
+            let txid = self.handed[at].tx.compute_txid();
+            for other in held {
+                let spends = |child: usize, parent: Txid| {
+                    self.handed[child]
+                        .tx
+                        .input
+                        .iter()
+                        .any(|input| input.previous_output.txid == parent)
+                };
+                if spends(*other, txid) {
+                    queue.push(*other);
+                }
+            }
+            for input in &self.handed[at].tx.input {
+                if let Some(parent) = txids.get(&input.previous_output.txid) {
+                    queue.push(*parent);
+                }
+            }
+        }
+        found.len()
+    }
+
     fn may_be_held(&self, chain: &FakeChain) -> Vec<usize> {
         let confirmed: Vec<bool> = self
             .handed
@@ -362,7 +406,12 @@ impl Model {
                 } else {
                     0
                 };
-            if fee > most {
+            let rough = self.around(&self.may_be_held(chain), &node.shared) > EXACT;
+            if rough {
+                seen.rough += 1;
+                seen.rough_above += usize::from(fee > most);
+            }
+            if fee > most && !rough {
                 // With what a node may hold: fee, weight and coins of each, and a star
                 // on those that share a coin with the new one.
                 let short = |outpoint: &OutPoint| {
@@ -601,6 +650,8 @@ async fn history(seed: u64, steps: usize, seen: &mut Seen) {
         wallet
     };
     wallet.set_eviction_grace_for_test(0);
+    // The same transactions each time the history runs.
+    wallet.set_change_place_for_test(seed);
     let recipients = [address_of(0x51), address_of(0x52), address_of(0x53)];
     let mut model = Model::default();
 
