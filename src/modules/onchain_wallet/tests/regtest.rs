@@ -3044,3 +3044,498 @@ async fn regtest_unconfirmed_change_a_dropped_payment_spent_pays_someone_else() 
     assert_eq!(received_at(&third_to).await, 30_000);
     wallet.stop().await.unwrap();
 }
+
+// ── An address type that was taken off ──────────────────────────────────
+
+/// Runs `ONCHAIN_WALLET_RESTART_BITCOIND` and waits for the node to answer again. The
+/// node must not keep its mempool over a restart (`persistmempool=0`).
+async fn restart_node() {
+    let restart = std::env::var("ONCHAIN_WALLET_RESTART_BITCOIND")
+        .expect("set ONCHAIN_WALLET_RESTART_BITCOIND to the command that restarts bitcoind");
+    let status = tokio::process::Command::new("sh")
+        .arg("-c")
+        .arg(&restart)
+        .stdout(std::process::Stdio::null())
+        .status()
+        .await
+        .expect("the restart command did not run");
+    assert!(status.success());
+    let started = Instant::now();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let up = reqwest::Client::new()
+            .post(
+                std::env::var("ONCHAIN_WALLET_BITCOIND_RPC")
+                    .unwrap_or_else(|_| "http://127.0.0.1:43782".into()),
+            )
+            .basic_auth("polaruser", Some("polarpass"))
+            .json(&json!({ "jsonrpc": "1.0", "id": "t", "method": "getmempoolinfo", "params": [] }))
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await;
+        if let Ok(response) = up {
+            if let Ok(body) = response.json::<Value>().await {
+                if body["result"]["loaded"] == json!(true) {
+                    break;
+                }
+            }
+        }
+        assert!(started.elapsed() < WAIT, "bitcoind did not come back");
+    }
+}
+
+fn state_in(rows: &[OnchainPendingBroadcast], txid: &str) -> Option<OnchainBroadcastState> {
+    rows.iter()
+        .find(|row| row.txid == txid)
+        .map(|row| row.state)
+}
+
+fn all_rows(wallet: &OnchainWallet) -> String {
+    wallet.store_for_test().query_for_test(
+        "SELECT COALESCE(group_concat(state || ':' || kind, ','), '')
+         FROM (SELECT * FROM broadcasts ORDER BY rowid)",
+    )
+}
+
+/// Syncs that succeed, `count` of them: electrs has to find the node again first.
+async fn syncs_that_succeed(wallet: &Arc<OnchainWallet>, count: usize) {
+    let started = Instant::now();
+    let mut synced = 0;
+    while synced < count {
+        if wallet.clone().sync().await.is_ok() {
+            synced += 1;
+        } else {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        assert!(started.elapsed() < WAIT, "no sync");
+    }
+}
+
+/// Entries of an address type that was taken off, on a real node and electrs: listed in
+/// the mempool, confirmed, lost and sent again, lost and dismissed, lost and bumped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind with persistmempool=0 and ONCHAIN_WALLET_RESTART_BITCOIND"]
+async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_restart() {
+    use OnchainBroadcastState::{Accepted, Dropped};
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(vec![Taproot]),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(
+        &wallet,
+        &[
+            (NativeSegwit, 200_000),
+            (Taproot, 60_000),
+            (Taproot, 70_000),
+            (Taproot, 80_000),
+            (Taproot, 90_000),
+        ],
+    )
+    .await;
+    wallet.set_eviction_grace_for_test(0);
+    let recipient_dir = tempfile::tempdir().unwrap();
+    let recipient_wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        recipient_dir.path(),
+    )
+    .await;
+    let mut coins: Vec<OnchainWalletUtxo> = wallet
+        .clone()
+        .list_spendable_outputs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|coin| coin.account.address_type == Taproot)
+        .collect();
+    coins.sort_by_key(|coin| coin.value_sats);
+    assert_eq!(coins.len(), 4);
+    let mut sent = Vec::new();
+    let mut addresses = Vec::new();
+    for coin in &coins {
+        let address = recipient_wallet.clone().new_address().await.unwrap();
+        let named = vec![OnchainOutPoint {
+            txid: coin.txid.clone(),
+            vout: coin.vout,
+        }];
+        sent.push(sent_txid(
+            &wallet
+                .clone()
+                .send_all_to_address(address.clone(), rate(2), Some(named))
+                .await
+                .unwrap(),
+        ));
+        addresses.push(address);
+    }
+    let (a, b, c, d) = (
+        sent[0].clone(),
+        sent[1].clone(),
+        sent[2].clone(),
+        sent[3].clone(),
+    );
+    sync_until_rows(&wallet, "all four listed", |rows| {
+        rows.len() == 4 && rows.iter().all(|row| row.state == Accepted)
+    })
+    .await;
+
+    wallet
+        .clone()
+        .remove_address_type_from_monitor(Taproot)
+        .await
+        .unwrap();
+    assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 200_000);
+    // Listed in the mempool: accepted, through syncs.
+    for _ in 0..3 {
+        wallet.clone().sync().await.unwrap();
+        wallet.age_misses_for_test(60);
+        let rows = pending_rows(&wallet).await;
+        assert!(
+            rows.len() == 4 && rows.iter().all(|row| row.state == Accepted),
+            "{rows:?}"
+        );
+    }
+
+    // In a block: off the list.
+    mine_only(&[&a]).await;
+    sync_until_rows(&wallet, "the first to confirm", |rows| {
+        state_in(rows, &a).is_none()
+    })
+    .await;
+    let rows = pending_rows(&wallet).await;
+    assert!(
+        rows.len() == 3 && rows.iter().all(|row| row.state == Accepted),
+        "{rows:?}"
+    );
+
+    // The node loses its mempool. Syncs right after each other drop nothing.
+    restart_node().await;
+    assert!(
+        mempool_entry(&b).await.is_none(),
+        "the node kept its mempool: start it with persistmempool=0"
+    );
+    for _ in 0..4 {
+        syncs_that_succeed(&wallet, 1).await;
+        let rows = pending_rows(&wallet).await;
+        assert!(
+            rows.len() == 3 && rows.iter().all(|row| row.state == Accepted),
+            "{rows:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    // A minute later the second miss drops them.
+    wallet.age_misses_for_test(60);
+    sync_until_rows(&wallet, "the three to be dropped", |rows| {
+        rows.len() == 3 && rows.iter().all(|row| row.state == Dropped)
+    })
+    .await;
+    assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 200_000);
+
+    // A new send to an address of one fails and names it.
+    assert_eq!(
+        wallet
+            .clone()
+            .send_to_address(addresses[3].clone(), 20_000, rate(2), None)
+            .await,
+        Err(OnchainWalletError::DroppedBroadcastPaysAddress { txid: d.clone() })
+    );
+
+    // The second is sent again.
+    assert_eq!(
+        resent_txid(
+            &wallet
+                .clone()
+                .rebroadcast_transaction(b.clone())
+                .await
+                .unwrap()
+        ),
+        b
+    );
+    assert!(mempool_entry(&b).await.is_some());
+    sync_until_rows(&wallet, "the second listed", |rows| {
+        state_in(rows, &b) == Some(Accepted)
+    })
+    .await;
+    for _ in 0..3 {
+        wallet.clone().sync().await.unwrap();
+        wallet.age_misses_for_test(60);
+        tokio::time::sleep(Duration::from_millis(700)).await;
+    }
+    assert_eq!(state_in(&pending_rows(&wallet).await, &b), Some(Accepted));
+
+    // The third is dismissed, and its address is free.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(c.clone())
+        .await
+        .unwrap();
+    assert!(state_in(&pending_rows(&wallet).await, &c).is_none());
+    let again = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(addresses[2].clone(), 20_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+
+    // The fourth is bumped while its type is off: the hidden account signs.
+    let bumped = sent_txid(
+        &at_the_rate_named(rate(5), |rate| {
+            wallet.clone().bump_fee_by_rbf(d.clone(), rate)
+        })
+        .await
+        .unwrap(),
+    );
+    assert!(mempool_entry(&bumped).await.is_some());
+    assert_eq!(
+        wallet
+            .clone()
+            .balance()
+            .await
+            .unwrap()
+            .untrusted_pending_sats,
+        0
+    );
+
+    // The type comes back as it is: the coin of the dismissed one is the wallet's.
+    wallet
+        .clone()
+        .add_address_type_to_monitor(Taproot)
+        .await
+        .unwrap();
+    let spendable = wallet.clone().list_spendable_outputs().await.unwrap();
+    let taproot: u64 = spendable
+        .iter()
+        .filter(|coin| coin.account.address_type == Taproot)
+        .map(|coin| coin.value_sats)
+        .sum();
+    assert_eq!(taproot, 80_000, "{spendable:?}");
+
+    mine(1).await;
+    sync_until_rows(&wallet, "all to confirm", |rows| rows.is_empty()).await;
+    sync_until(&recipient_wallet, "the payments", |balance| {
+        balance.confirmed_sats > 0 && balance.untrusted_pending_sats == 0
+    })
+    .await;
+    let received: Vec<String> = recipient_wallet
+        .clone()
+        .list_transactions()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tx| tx.txid)
+        .collect();
+    for paid in [&a, &b, &again, &bumped] {
+        assert!(received.contains(paid), "{paid} {received:?}");
+    }
+    assert!(!received.contains(&c) && !received.contains(&d));
+    assert_eq!(received.len(), 4);
+    mine(6).await;
+    sync_until_rows(&wallet, "the rows to go", |_| true).await;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(all_rows(&wallet), "");
+    give_back(&wallet).await;
+    give_back(&recipient_wallet).await;
+    recipient_wallet.stop().await.unwrap();
+    wallet.stop().await.unwrap();
+}
+
+/// A rebroadcast the node accepts forgets the miss from before it: the one sync that
+/// then finds the server without the transaction drops nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind with persistmempool=0 and ONCHAIN_WALLET_RESTART_BITCOIND"]
+async fn regtest_an_accepted_rebroadcast_forgets_the_miss_before_it_after_a_node_restart() {
+    use OnchainBroadcastState::{Accepted, Dropped};
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000)]).await;
+    let recipient_dir = tempfile::tempdir().unwrap();
+    let recipient_wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        recipient_dir.path(),
+    )
+    .await;
+    let recipient = recipient_wallet.clone().new_address().await.unwrap();
+    let sent = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 30_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    sync_until_rows(&wallet, "the payment listed", |rows| {
+        state_in(rows, &sent) == Some(Accepted)
+    })
+    .await;
+    let with_it = wallet.clone().balance().await.unwrap();
+
+    // The node loses its mempool: the first miss, after the grace of 30 seconds.
+    restart_node().await;
+    assert!(mempool_entry(&sent).await.is_none());
+    tokio::time::sleep(Duration::from_secs(31)).await;
+    syncs_that_succeed(&wallet, 2).await;
+    assert_eq!(
+        state_in(&pending_rows(&wallet).await, &sent),
+        Some(Accepted)
+    );
+    let missed_at = Instant::now();
+
+    // The app sends it again and the node takes it.
+    assert_eq!(
+        resent_txid(
+            &wallet
+                .clone()
+                .rebroadcast_transaction(sent.clone())
+                .await
+                .unwrap()
+        ),
+        sent
+    );
+    assert!(mempool_entry(&sent).await.is_some());
+    let resent_at = Instant::now();
+
+    // The node loses it again. More than a minute after the first miss, and past the
+    // grace after the attempt, one sync drops nothing.
+    restart_node().await;
+    assert!(mempool_entry(&sent).await.is_none());
+    while missed_at.elapsed() < Duration::from_secs(62)
+        || resent_at.elapsed() < Duration::from_secs(31)
+    {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    syncs_that_succeed(&wallet, 1).await;
+    assert_eq!(
+        state_in(&pending_rows(&wallet).await, &sent),
+        Some(Accepted)
+    );
+    assert_eq!(wallet.clone().balance().await.unwrap(), with_it);
+    // A second one right after it drops nothing either.
+    syncs_that_succeed(&wallet, 1).await;
+    assert_eq!(
+        state_in(&pending_rows(&wallet).await, &sent),
+        Some(Accepted)
+    );
+    // The server really was without it: a minute later it is dropped.
+    wallet.age_misses_for_test(60);
+    syncs_that_succeed(&wallet, 1).await;
+    assert_eq!(state_in(&pending_rows(&wallet).await, &sent), Some(Dropped));
+    assert_eq!(
+        wallet.clone().balance().await.unwrap().spendable_sats,
+        200_000
+    );
+    give_back(&wallet).await;
+    recipient_wallet.stop().await.unwrap();
+    wallet.stop().await.unwrap();
+}
+
+/// A fee bump that leaves no change, of a payment from a type that is then taken off:
+/// the bump pays nothing to an account the app sees. The node has it and mines it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_a_live_bump_without_change_of_a_removed_type_stays_accepted() {
+    use OnchainBroadcastState::Accepted;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(vec![Taproot]),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 100_000), (Taproot, 80_000)]).await;
+    let recipient_dir = tempfile::tempdir().unwrap();
+    let recipient_wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        recipient_dir.path(),
+    )
+    .await;
+    let recipient = recipient_wallet.clone().new_address().await.unwrap();
+    let taproot: Vec<OnchainOutPoint> = wallet
+        .clone()
+        .list_spendable_outputs()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|coin| coin.account.address_type == Taproot)
+        .map(|coin| OnchainOutPoint {
+            txid: coin.txid,
+            vout: coin.vout,
+        })
+        .collect();
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 78_850, rate(1), Some(taproot))
+            .await
+            .unwrap(),
+    );
+    let bump = sent_txid(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(original.clone(), rate(8))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(outputs_of(&bump).await, 1);
+    sync_until_rows(&wallet, "the bump listed", |rows| {
+        rows.len() == 1 && rows[0].txid == bump && rows[0].state == Accepted
+    })
+    .await;
+
+    wallet
+        .clone()
+        .remove_address_type_from_monitor(Taproot)
+        .await
+        .unwrap();
+    for _ in 0..3 {
+        wallet.clone().sync().await.unwrap();
+        wallet.age_misses_for_test(60);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(mempool_entry(&bump).await.is_some());
+    assert_eq!(
+        state_in(&pending_rows(&wallet).await, &bump),
+        Some(Accepted)
+    );
+    assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 100_000);
+
+    mine(7).await;
+    sync_until_rows(&wallet, "the bump to leave the list", |rows| {
+        rows.is_empty()
+    })
+    .await;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(all_rows(&wallet), "");
+    // The payment is done with: a new one to the address is a new payment.
+    wallet
+        .clone()
+        .calculate_total_fee(recipient.clone(), 20_000, rate(1), None)
+        .await
+        .unwrap();
+    wallet
+        .clone()
+        .add_address_type_to_monitor(Taproot)
+        .await
+        .unwrap();
+    wallet.clone().sync().await.unwrap();
+    assert!(pending_rows(&wallet).await.is_empty());
+    assert_eq!(wallet.clone().balance().await.unwrap().total_sats, 100_000);
+    give_back(&wallet).await;
+    give_back(&recipient_wallet).await;
+    recipient_wallet.stop().await.unwrap();
+    wallet.stop().await.unwrap();
+}
