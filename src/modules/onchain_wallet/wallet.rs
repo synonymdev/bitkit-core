@@ -260,7 +260,7 @@ pub struct OnchainWallet {
     /// Seconds after a broadcast in which a sync does not drop the transaction.
     eviction_grace_secs: AtomicU64,
     /// How many syncs must miss a tracked transaction before it is dropped, the second
-    /// one a minute after the first or with a new block: see `lost_twice`.
+    /// one a minute after the first: see `lost_twice`.
     misses_before_drop: AtomicU32,
     unknown_dismiss_age_secs: AtomicU64,
     /// Prepared sends whose objects were freed, until a call forgets them.
@@ -1544,21 +1544,17 @@ impl OnchainWallet {
                 .map(|(txid, _)| *txid)
                 .collect();
             let lost = self.lost_by_server(state, &tracked, &listed, &gone);
-            // What the server has, and the height it is at, before any of it is applied.
+            // What the server has, before any of it is applied.
             let mut seen: HashSet<Txid> = listed
                 .iter()
                 .filter(|(_, answer)| **answer == Some(true))
                 .map(|(txid, _)| *txid)
                 .collect();
-            let mut tip = 0u32;
             for (_, _, update, _) in &fetched {
                 seen.extend(update.tx_update.seen_ats.iter().map(|(txid, _)| *txid));
                 seen.extend(update.tx_update.anchors.iter().map(|(_, txid)| *txid));
-                if let Some(chain) = &update.chain {
-                    tip = tip.max(chain.height());
-                }
             }
-            let lost = self.lost_twice(state, lost, &seen, tip);
+            let lost = self.lost_twice(state, lost, &seen);
             let counted_before = state.sends.counted(&state.aggregate);
             // What the server said of a transaction before this wallet replaced it, or
             // sent another in its place, is out of date.

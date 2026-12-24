@@ -1690,8 +1690,8 @@ async fn two_syncs_right_after_each_other_do_not_drop_a_payment() {
 }
 
 #[tokio::test]
-async fn a_second_miss_counts_after_a_minute_or_a_new_block() {
-    for by_block in [false, true] {
+async fn a_second_miss_counts_after_a_minute_and_not_for_a_new_block() {
+    {
         let dir = tempfile::tempdir().unwrap();
         let chain = FakeChain::new();
         let wallet = funded(dir.path(), &chain, &[1_000_000]).await;
@@ -1702,21 +1702,17 @@ async fn a_second_miss_counts_after_a_minute_or_a_new_block() {
         chain.drop_tx(sent);
         wallet.clone().sync().await.unwrap();
         wallet.clone().sync().await.unwrap();
-        assert_eq!(stored_rows(&wallet), "accepted:send:1", "block {by_block}");
+        assert_eq!(stored_rows(&wallet), "accepted:send:1");
 
-        if by_block {
-            // The server has a new block to show, and still not the transaction: its
-            // mempool is not just loading. The sync that brings the block drops it.
-            chain.mine();
-        } else {
-            // Less than a minute is not enough.
-            wallet.age_misses_for_test(59);
-            wallet.clone().sync().await.unwrap();
-            assert_eq!(stored_rows(&wallet), "accepted:send:1");
-            wallet.age_misses_for_test(1);
-        }
+        // A new block without the transaction is not enough, and neither is less than
+        // a minute.
+        chain.mine();
+        wallet.age_misses_for_test(59);
         wallet.clone().sync().await.unwrap();
-        assert_eq!(stored_rows(&wallet), "dropped:send:1", "block {by_block}");
+        assert_eq!(stored_rows(&wallet), "accepted:send:1");
+        wallet.age_misses_for_test(1);
+        wallet.clone().sync().await.unwrap();
+        assert_eq!(stored_rows(&wallet), "dropped:send:1");
         assert_eq!(balance(&wallet).await.total_sats, 1_000_000);
 
         // Sent again and lost again, it starts over: the old miss is forgotten.
