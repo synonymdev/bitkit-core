@@ -2759,7 +2759,6 @@ async fn a_payment_that_differs_from_the_request_is_not_broadcast() {
         remainder: tx.output[change].script_pubkey.clone(),
         remainder_required: false,
         remainder_ours: true,
-        replaced_fee: None,
     };
     let check = |tx: &Transaction| wallet.verify_for_test(tx, rate(2), &request());
     let altered = |alter: &dyn Fn(&mut Transaction)| {
@@ -2910,8 +2909,6 @@ async fn a_drain_or_a_replacement_that_differs_from_the_request_is_not_broadcast
             .await
             .unwrap(),
     );
-    let original_tx = chain.last_broadcast();
-    let original_fee = fee_of(&chain, &original_tx);
     accepted(
         &wallet
             .clone()
@@ -2932,7 +2929,6 @@ async fn a_drain_or_a_replacement_that_differs_from_the_request_is_not_broadcast
         remainder: bump.output[1 - pay].script_pubkey.clone(),
         remainder_required: false,
         remainder_ours: true,
-        replaced_fee: Some(original_fee),
     };
     assert_eq!(
         wallet.verify_for_test(&bump, rate(10), &request()),
@@ -2960,15 +2956,6 @@ async fn a_drain_or_a_replacement_that_differs_from_the_request_is_not_broadcast
         }),
         "the inputs are not the ones the transaction was laid out with"
     );
-    // A "replacement" that pays no more than the original does.
-    let no_raise = VerifyForTest {
-        replaced_fee: Some(bump_fee),
-        ..request()
-    };
-    assert_eq!(
-        refusal(wallet.verify_for_test(&bump, rate(10), &no_raise)),
-        "the fee is below what a replacement must pay"
-    );
 
     // Everything the wallet has, in one output.
     let chain = FakeChain::new();
@@ -2989,7 +2976,6 @@ async fn a_drain_or_a_replacement_that_differs_from_the_request_is_not_broadcast
         remainder: destination,
         remainder_required: true,
         remainder_ours: false,
-        replaced_fee: None,
     };
     assert_eq!(
         wallet.verify_for_test(&drain, rate(2), &request(recipient_script(), all.clone())),

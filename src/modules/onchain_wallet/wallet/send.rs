@@ -908,8 +908,6 @@ struct Expect<'a> {
     /// Whether the remainder must pay this wallet (change) or pays where the caller said.
     remainder_ours: bool,
     rate: FeeRate,
-    /// The fee of the transaction this one replaces.
-    replaced_fee: Option<u64>,
 }
 
 /// [`Expect`] with owned parts, for the tests.
@@ -920,7 +918,6 @@ pub(in super::super) struct VerifyForTest {
     pub remainder: ScriptBuf,
     pub remainder_required: bool,
     pub remainder_ours: bool,
-    pub replaced_fee: Option<u64>,
 }
 
 /// Coins a send of everything did not spend, because each costs more in fee than it holds.
@@ -943,10 +940,6 @@ struct Draft {
     kind: OnchainBroadcastKind,
     /// The transaction this one replaces.
     replaces: Option<Txid>,
-    /// The fees of the transactions a node may hold that spend one of the inputs: the one
-    /// this replaces, and any other this wallet handed out. The fee at `rate` covers them
-    /// and the transaction's own relay, or there is no draft.
-    replaced_fee: Option<u64>,
     /// The inputs no other transaction spends yet, which are held for this one.
     held: Vec<OutPoint>,
     /// The change address the transaction takes, revealed when it is recorded.
@@ -1091,12 +1084,6 @@ fn verify_built(
         || fee < vsize
     {
         return Err(fail("the fee is below the rate asked for"));
-    }
-    if let Some(replaced_fee) = expect.replaced_fee {
-        // A replacement pays for its own relay on top of what it replaces.
-        if fee < replaced_fee.saturating_add(vsize) {
-            return Err(fail("the fee is below what a replacement must pay"));
-        }
     }
     // The ceiling is worked out here from the signed transaction alone, with none of the
     // code that laid the transaction out: an error there must not move both sides.
@@ -1722,28 +1709,27 @@ impl OnchainWallet {
         build::fee_at(rate, weight).saturating_sub(fee)
     }
 
-    /// The fee the transactions a node may hold on `inputs` ask a replacement to pay at
-    /// least, for the check of the signed transaction. `ReplacementFeeTooLow` with the rate
-    /// that would do when `plan`, laid out at `rate`, pays less than they ask.
+    /// `ReplacementFeeTooLow` with the rate that would do when `plan`, laid out at `rate`,
+    /// pays less than the transactions a node may hold on `inputs` ask of a replacement.
     fn fee_to_beat(
         rivals: &Rivals,
         view: &Counted<'_>,
         inputs: &[Coin],
         rate: FeeRate,
         plan: &Plan,
-    ) -> Result<Option<u64>, OnchainWalletError> {
-        let outpoints = || inputs.iter().map(|coin| coin.outpoint);
-        let beside = standing_on(view, inputs);
-        if let Some(min_sat_per_kwu) = rivals.short_of(
-            outpoints(),
-            &beside,
+    ) -> Result<(), OnchainWalletError> {
+        match rivals.short_of(
+            inputs.iter().map(|coin| coin.outpoint),
+            &standing_on(view, inputs),
             rate.to_sat_per_kwu(),
             plan.fee,
             plan.weight,
         ) {
-            return Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu });
+            Some(min_sat_per_kwu) => {
+                Err(OnchainWalletError::ReplacementFeeTooLow { min_sat_per_kwu })
+            }
+            None => Ok(()),
         }
-        Ok(rivals.floor(outpoints(), &beside).map(|floor| floor.fee))
     }
 
     /// Splits `contested`, coins that transactions this wallet handed out also spend, into
@@ -2297,7 +2283,7 @@ impl OnchainWallet {
                 }
             }
         };
-        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
+        Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         let change = plan.remainder.map(|_| (account, index));
         Ok(Draft {
@@ -2310,7 +2296,6 @@ impl OnchainWallet {
             rate,
             kind: OnchainBroadcastKind::Send,
             replaces: None,
-            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
@@ -2416,7 +2401,7 @@ impl OnchainWallet {
         };
         let plan = build::plan(&inputs, &[], Remainder::Required(destination), 0, rate)
             .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
-        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
+        Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -2428,7 +2413,6 @@ impl OnchainWallet {
             rate,
             kind: OnchainBroadcastKind::SendAll,
             replaces: None,
-            replaced_fee,
             held,
             change: None,
             left_out,
@@ -2655,7 +2639,7 @@ impl OnchainWallet {
         };
         // Worked out for the coins as they are now: an added coin can be one that another
         // dropped transaction of this wallet spends.
-        let replaced_fee = Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
+        Self::fee_to_beat(&rivals, &view, &inputs, rate, &plan)?;
         if plan.remainder.is_none() {
             change = None;
         }
@@ -2669,7 +2653,6 @@ impl OnchainWallet {
             rate,
             kind: OnchainBroadcastKind::FeeBump,
             replaces: Some(txid),
-            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
@@ -2766,8 +2749,7 @@ impl OnchainWallet {
         // than an output can hold after the child's fee.
         let plan = build::plan(&inputs, &[], Remainder::Required(&remainder), 0, rate)
             .map_err(|_| OnchainWalletError::UneconomicalOutputs)?;
-        let replaced_fee =
-            Self::fee_to_beat(&rivals(state, &view, None), &view, &inputs, rate, &plan)?;
+        Self::fee_to_beat(&rivals(state, &view, None), &view, &inputs, rate, &plan)?;
         let held = inputs.iter().map(|coin| coin.outpoint).collect();
         Ok(Draft {
             inputs,
@@ -2779,7 +2761,6 @@ impl OnchainWallet {
             rate,
             kind: OnchainBroadcastKind::Cpfp,
             replaces: None,
-            replaced_fee,
             held,
             change,
             left_out: LeftOut::default(),
@@ -2839,7 +2820,6 @@ impl OnchainWallet {
                 remainder_required: draft.remainder_required,
                 remainder_ours: draft.remainder_ours,
                 rate: draft.rate,
-                replaced_fee: draft.replaced_fee,
             },
         )?;
         Ok(Built {
@@ -4784,7 +4764,6 @@ impl OnchainWallet {
             remainder_required: check.remainder_required,
             remainder_ours: check.remainder_ours,
             rate,
-            replaced_fee: check.replaced_fee,
         };
         self.read_state(|state| verify_built(&state.aggregate, tx, &expect))
     }
