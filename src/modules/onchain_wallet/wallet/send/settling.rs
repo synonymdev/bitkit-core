@@ -78,6 +78,9 @@ impl OnchainWallet {
     /// just restarted has an empty mempool for a moment. `seen` are the transactions this
     /// sync found the server with.
     ///
+    /// One that spends from a transaction lost this way is lost with it, at its own first
+    /// miss.
+    ///
     /// The time of the first miss is stored with the row until the transaction is seen
     /// again, sent again or dropped, so the second one can come in a later session. A
     /// sync that did not ask about it, because it asks about a few per sync, says nothing
@@ -97,7 +100,7 @@ impl OnchainWallet {
                 misses.first.insert(row.txid, None);
             }
         }
-        for txid in lost {
+        for &txid in &lost {
             // A clock that was set back would make the wait for the second miss as long
             // as the step back: the miss counts from now instead.
             let first = rows
@@ -112,7 +115,28 @@ impl OnchainWallet {
                 misses.first.insert(txid, Some(first.unwrap_or(now)));
             }
         }
-        misses
+        // No server has a transaction without its parent. One that waited for a miss of
+        // its own would keep the lost parent counted, and listed as accepted, until then.
+        loop {
+            let orphans: Vec<Txid> = lost
+                .iter()
+                .filter(|txid| !misses.twice.contains(*txid))
+                .filter(|txid| {
+                    rows.get(*txid).is_some_and(|row| {
+                        let mut parents = row.tx.input.iter().map(|i| i.previous_output.txid);
+                        parents.any(|parent| misses.twice.contains(&parent))
+                    })
+                })
+                .copied()
+                .collect();
+            if orphans.is_empty() {
+                return misses;
+            }
+            for txid in orphans {
+                misses.first.remove(&txid);
+                misses.twice.insert(txid);
+            }
+        }
     }
 
     /// Takes out of every account each stored transaction that is in no block, that the

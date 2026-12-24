@@ -368,7 +368,9 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   whatever its answer, and `set_electrum_server` with another server
   forgets every miss: what one server lacks says nothing of the next. Its time is stored
   with the entry, so the second miss can come in a later session of the app: a wallet
-  that is only ever open for a moment drops a lost payment too. A wallet that is opened
+  that is only ever open for a moment drops a lost payment too. A transaction the server
+  lacks that spends from one it lost goes with that one, at its own first miss: no server
+  has it without its parent. A wallet that is opened
   with another server URL than it was closed with keeps the stored misses.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
