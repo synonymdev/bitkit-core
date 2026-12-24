@@ -2244,3 +2244,42 @@ async fn a_stored_miss_is_forgotten_with_the_server_it_came_from() {
     wallet.clone().sync().await.unwrap();
     assert_eq!(missed(&wallet), "0");
 }
+
+#[tokio::test]
+async fn a_rebroadcast_whose_answer_is_lost_forgets_the_miss_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 90_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let sent = txid(&send(&wallet, recipient(), 30_000).await);
+    let tx = chain.last_broadcast();
+    // It never arrived, and the first sync misses it.
+    wallet.clone().sync().await.unwrap();
+    // More than a minute later it is sent again. It arrives, and the answer is lost.
+    wallet.age_misses_for_test(120);
+    chain.plan_broadcasts(&[FakeBroadcast::AcceptAndLoseReply]);
+    wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert!(chain.has_tx(sent));
+
+    // The server restarts with an empty mempool. One sync that sees that is one miss.
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Unknown)
+    );
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    // The mempool is back: the payment was never free to be made again.
+    assert!(chain.relay(&tx));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Accepted)
+    );
+}
