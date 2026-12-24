@@ -445,7 +445,8 @@ impl SendBook {
         let mut siblings: Vec<&BroadcastRow> = self
             .broadcasts
             .values()
-            .filter(|row| listed(row) && row.state != OnchainBroadcastState::Accepted)
+            // A row of an open payment is never `Accepted`: that would settle the payment.
+            .filter(|row| listed(row))
             .filter(|row| {
                 row.payments.iter().any(|payment| {
                     version.payments.contains(payment) && open_payments.contains(payment)
@@ -738,20 +739,6 @@ fn is_our_change(aggregate: &Aggregate, script: &ScriptBuf) -> bool {
         wallet
             .derivation_of_spk(script.clone())
             .is_some_and(|(keychain, _)| keychain == KeychainKind::Internal)
-    })
-}
-
-/// Whether another transaction the wallets count, confirmed or not, spends an output of
-/// `txid`.
-fn has_counted_spender(view: &Counted<'_>, txid: Txid, outputs: usize) -> bool {
-    view.aggregate().wallets().values().any(|wallet| {
-        (0..outputs).any(|vout| {
-            wallet
-                .tx_graph()
-                .outspends(OutPoint::new(txid, vout as u32))
-                .iter()
-                .any(|spender| view.counts(spender))
-        })
     })
 }
 
@@ -4345,6 +4332,8 @@ impl OnchainWallet {
         .unwrap();
     }
 
+    #[cfg(test)]
+    /// How many syncs in a row have to miss a transaction before it is dropped.
     pub(in super::super) fn set_misses_before_drop_for_test(&self, misses: u32) {
         self.misses_before_drop.store(misses, Ordering::Release);
     }
