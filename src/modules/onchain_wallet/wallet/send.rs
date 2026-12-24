@@ -197,14 +197,17 @@ impl SendBook {
         self.broadcasts.is_empty() && self.retired.is_empty()
     }
 
-    /// Whether a stored transaction, tracked or retired, spends a coin of `wallet` or
-    /// pays it. Only that account says where such a transaction stands.
+    /// Whether a stored transaction, tracked or retired, or one that is built and not
+    /// broadcast yet, spends a coin of `wallet` or pays it. Only that account says where
+    /// such a transaction stands.
     pub(super) fn needs(&self, wallet: &AccountWallet) -> bool {
         self.broadcasts
             .values()
-            .chain(self.retired.values().map(|retired| &retired.row))
-            .any(|row| {
-                let (sent, received) = wallet.sent_and_received(&row.tx);
+            .map(|row| &row.tx)
+            .chain(self.retired.values().map(|retired| &retired.row.tx))
+            .chain(self.prepared.values().map(|prepared| &prepared.tx))
+            .any(|tx| {
+                let (sent, received) = wallet.sent_and_received(tx);
                 sent + received > Amount::ZERO
             })
     }
