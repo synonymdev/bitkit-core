@@ -31,6 +31,9 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
     let wallet = funded(dir.path(), &chain, &[60_000; 14]).await;
     wallet.set_eviction_grace_for_test(0);
     wallet.set_unknown_dismiss_age_for_test(0);
+    // The rule the app runs with: a transaction is dropped at the second miss, a minute
+    // after the first. Half the syncs below come that minute later.
+    wallet.set_misses_before_drop_for_test(2);
     let mut handles = Vec::new();
     for task in 0..tasks {
         let wallet = wallet.clone();
@@ -135,6 +138,9 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
                         }
                     }
                     9..=11 => {
+                        if pick(2) == 0 {
+                            wallet.age_misses_for_test(60);
+                        }
                         if let Err(e) = wallet.clone().sync().await {
                             note("sync", e);
                         }
@@ -214,6 +220,7 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
         drop(wallet);
         let reopened = open(dir.path(), &chain);
         reopened.set_eviction_grace_for_test(0);
+        reopened.set_misses_before_drop_for_test(2);
         reopened
     } else {
         wallet
@@ -227,6 +234,7 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
         .await
         .unwrap();
     for _ in 0..3 {
+        wallet.age_misses_for_test(60);
         tokio::time::timeout(WAIT, wallet.clone().sync())
             .await
             .expect("sync hung")
@@ -311,6 +319,7 @@ async fn stress(fail: u8, tasks: usize, steps: usize, stop_after_ms: Option<u64>
         if odd.is_empty() {
             break;
         }
+        wallet.age_misses_for_test(60);
         tokio::time::timeout(WAIT, wallet.clone().sync())
             .await
             .expect("sync hung")

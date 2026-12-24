@@ -407,6 +407,12 @@ impl FakeChain {
             .map(|height| (txs.list[position].1, height))
     }
 
+    /// The height of the block `txid` is in.
+    pub(super) fn confirmed_height(&self, txid: Txid) -> Option<u32> {
+        let txs = self.txs.lock().unwrap();
+        txs.live(&txid).and_then(|position| txs.list[position].2)
+    }
+
     pub(super) fn is_confirmed(&self, txid: Txid) -> bool {
         let txs = self.txs.lock().unwrap();
         txs.live(&txid)

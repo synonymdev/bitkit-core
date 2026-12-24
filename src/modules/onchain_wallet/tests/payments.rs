@@ -30,11 +30,12 @@ use super::super::wallet::{OnchainWallet, PreparedOnchainSend};
 use super::send::*;
 use super::support::*;
 
+use OnchainAddressType::Taproot;
 use OnchainBroadcastRejection as Rejection;
 
 // ── What the histories reach ────────────────────────────────────────────
 
-const NAMES: [&str; 29] = [
+const NAMES: [&str; 33] = [
     "histories",
     "steps",
     "new_payment_ok",
@@ -54,6 +55,10 @@ const NAMES: [&str; 29] = [
     "restart",
     "restart_with_unsettled_payment",
     "restart_during_broadcast",
+    "opened_without_a_type",
+    "type_removed",
+    "server_changed",
+    "awaited_rebroadcast_ok",
     "mined",
     "mined_older_version",
     "reorg",
@@ -65,7 +70,7 @@ const NAMES: [&str; 29] = [
     "settled_addresses_quoted",
     "max_versions_of_one_payment",
 ];
-static COUNTS: [AtomicU64; 29] = [const { AtomicU64::new(0) }; 29];
+static COUNTS: [AtomicU64; 33] = [const { AtomicU64::new(0) }; 33];
 
 fn count(name: &str) {
     count_by(name, 1);
@@ -130,6 +135,11 @@ struct Handed {
     dismissed: bool,
     /// Made as a follow-up or a bump (not the first of its payment).
     follow_up: bool,
+    /// The transactions of its payments that the app had dismissed when this one was
+    /// made, and the ones the transactions it replaces were free of. It did not have to
+    /// share a coin with them, and it does not have to when a server lists one again: a
+    /// dismissed transaction can still confirm, which the app was told.
+    free_of: HashSet<Txid>,
 }
 
 #[derive(Default)]
@@ -197,15 +207,30 @@ impl Model {
         settled: &HashSet<String>,
         chain: &FakeChain,
     ) -> Vec<usize> {
+        self.unsettled_payments_without(to, settled, chain, &HashSet::new())
+    }
+
+    /// [`Self::unsettled_payments`] as a wallet sees them that no longer knows the
+    /// transactions in `forgotten`: they settle nothing and are no version of a payment.
+    fn unsettled_payments_without(
+        &self,
+        to: &ScriptBuf,
+        settled: &HashSet<String>,
+        chain: &FakeChain,
+        forgotten: &HashSet<String>,
+    ) -> Vec<usize> {
+        let known = |handed: &&Handed| !forgotten.contains(&handed.tx.compute_txid().to_string());
         let settled_payments: HashSet<usize> = self
             .handed
             .iter()
+            .filter(known)
             .filter(|handed| settled.contains(&handed.tx.compute_txid().to_string()))
             .flat_map(|handed| handed.payments.iter().copied())
             .collect();
         let mut payments: Vec<usize> = self
             .handed
             .iter()
+            .filter(known)
             .filter(|handed| self.stands(handed, chain))
             .filter(|handed| pays(&handed.tx, to))
             .flat_map(|handed| handed.payments.iter().copied())
@@ -222,6 +247,18 @@ impl Model {
             match self.by_txid.get(&txid).copied() {
                 Some(at) => self.handed[at].in_network |= !refused,
                 None => {
+                    let mut free_of: HashSet<Txid> = self
+                        .handed
+                        .iter()
+                        .filter(|handed| handed.dismissed)
+                        .filter(|handed| handed.payments.iter().any(|at| payments.contains(at)))
+                        .map(|handed| handed.tx.compute_txid())
+                        .collect();
+                    for replaced in &self.handed {
+                        if shares_input(tx, &replaced.tx) {
+                            free_of.extend(replaced.free_of.iter().copied());
+                        }
+                    }
                     self.by_txid.insert(txid, self.handed.len());
                     self.handed.push(Handed {
                         tx: tx.clone(),
@@ -229,6 +266,7 @@ impl Model {
                         in_network: !refused,
                         dismissed: false,
                         follow_up,
+                        free_of,
                     });
                 }
             }
@@ -340,7 +378,11 @@ impl Model {
         }
     }
 
-    fn dismiss(&mut self, txid: Txid, listed: &HashSet<String>) {
+    /// The app dismissed `txid`. The earlier transactions of its payment on its coins
+    /// that the app does not list go with it, except one the wallet knew to be in a
+    /// block (`confirmed`): that one is the payment, whatever the app gave up. One a
+    /// block confirmed since the wallet's last sync goes too: the wallet cannot know.
+    fn dismiss(&mut self, txid: Txid, listed: &HashSet<String>, confirmed: &HashSet<String>) {
         let Some(at) = self.by_txid.get(&txid).copied() else {
             return;
         };
@@ -353,12 +395,18 @@ impl Model {
                     .iter()
                     .any(|payment| payments.contains(payment))
                 && shares_input(&other.tx, &dismissed)
-                && !listed.contains(&other.tx.compute_txid().to_string());
+                && !listed.contains(&other.tx.compute_txid().to_string())
+                && !confirmed.contains(&other.tx.compute_txid().to_string());
             if other_at == at || earlier {
                 other.dismissed = true;
             }
         }
     }
+}
+
+/// Whether one of the two was made while the app had dismissed the other.
+fn free(one: &Handed, other: &Handed) -> bool {
+    one.free_of.contains(&other.tx.compute_txid()) || other.free_of.contains(&one.tx.compute_txid())
 }
 
 fn plan(dice: &mut Dice) -> FakeBroadcast {
@@ -421,6 +469,11 @@ struct Options {
 }
 
 struct Run {
+    seed: u64,
+    /// What a sync found wrong, for the step it ran in to fail with.
+    broken: Option<String>,
+    /// How many times the server was changed.
+    server: u32,
     dice: Dice,
     dir: tempfile::TempDir,
     chain: Arc<FakeChain>,
@@ -435,7 +488,23 @@ struct Run {
 }
 
 impl Run {
+    /// The transactions the wallet's stored rows know to be in a block.
+    fn known_confirmed(&self) -> HashSet<String> {
+        self.wallet
+            .store_for_test()
+            .query_for_test(
+                "SELECT COALESCE(group_concat(txid, ','), '') FROM broadcasts \
+                 WHERE state = 'confirmed'",
+            )
+            .split(',')
+            .filter(|txid| !txid.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
     fn tune(&self) {
+        // The same transactions each time the history runs.
+        self.wallet.set_change_place_for_test(self.seed);
         self.wallet.set_eviction_grace_for_test(0);
         self.wallet.set_unknown_dismiss_age_for_test(0);
         self.wallet.set_misses_before_drop_for_test(self.misses);
@@ -483,9 +552,133 @@ impl Run {
         self.chain.broadcasts.lock().unwrap()[before..].to_vec()
     }
 
+    /// The app's list in the order the transactions were handed over. The wallet's own
+    /// order goes by the second each was made in, which differs from run to run, and a
+    /// seed has to pick the same transaction each time.
+    async fn rows(&self) -> Vec<OnchainPendingBroadcast> {
+        let mut rows = pending(&self.wallet).await;
+        rows.sort_by_key(|row| {
+            let at = row
+                .txid
+                .parse::<Txid>()
+                .ok()
+                .and_then(|txid| self.model.by_txid.get(&txid).copied());
+            (at.unwrap_or(usize::MAX), row.txid.clone())
+        });
+        rows
+    }
+
+    /// The coins and the unconfirmed transactions, in an order that is the same in
+    /// every run.
+    async fn coins(&self) -> Vec<OnchainWalletUtxo> {
+        let mut coins = spendable(&self.wallet).await;
+        coins.sort_by_key(|coin| (coin.txid.clone(), coin.vout));
+        coins
+    }
+
+    async fn unconfirmed(&self) -> Vec<String> {
+        let transactions = self.wallet.clone().list_transactions().await.unwrap();
+        let mut unconfirmed: Vec<String> = transactions
+            .into_iter()
+            .filter(|tx| !tx.is_confirmed)
+            .map(|tx| tx.txid)
+            .collect();
+        unconfirmed.sort();
+        unconfirmed
+    }
+
+    /// Opens the store again. The app's configuration has the native segwit type only, so
+    /// the wallet opens without the Taproot account: with `apart` it stays unloaded for a
+    /// while first, and it is loaded again before the history goes on.
+    async fn reopen(&mut self, step: usize, apart: bool) {
+        let old = std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
+        drop(old);
+        self.tune();
+        self.model.streak.clear();
+        if apart {
+            count("opened_without_a_type");
+            self.unloaded(step).await;
+            self.load().await;
+            self.sync(true, "loaded").await;
+        } else {
+            self.load().await;
+        }
+    }
+
+    async fn load(&mut self) {
+        self.wallet
+            .clone()
+            .add_address_type_to_monitor(Taproot)
+            .await
+            .unwrap();
+    }
+
+    /// While no loaded account knows the Taproot transactions: the server loses some,
+    /// gets some back, a miner confirms one, and syncs settle their rows from what the
+    /// server says. Nothing is sent meanwhile. The account comes back with what it knew
+    /// when it was unloaded, and the one sync that follows puts it right.
+    async fn unloaded(&mut self, step: usize) {
+        for _ in 0..1 + self.dice.below(3) {
+            let any =
+                (!self.model.handed.is_empty()).then(|| self.dice.below(self.model.handed.len()));
+            match (self.dice.below(5), any) {
+                (0, Some(at)) => {
+                    let txid = self.model.handed[at].tx.compute_txid();
+                    if !self.chain.is_confirmed(txid) {
+                        self.chain.drop_tx(txid);
+                        self.log.push(format!(
+                            "{step}   unloaded: server forgets {}",
+                            short(&txid)
+                        ));
+                    }
+                }
+                (1, Some(at)) if self.model.handed[at].in_network => {
+                    let back = self.chain.relay(&self.model.handed[at].tx);
+                    self.log.push(format!(
+                        "{step}   unloaded: server gets {} back: {back}",
+                        short(&self.model.handed[at].tx.compute_txid())
+                    ));
+                }
+                (2, Some(at)) if self.model.handed[at].in_network && self.blocks < 14 => {
+                    let known: Vec<Transaction> = self
+                        .model
+                        .handed
+                        .iter()
+                        .filter(|handed| handed.in_network)
+                        .map(|handed| handed.tx.clone())
+                        .collect();
+                    let tx = self.model.handed[at].tx.clone();
+                    let mined = self.chain.mine_tx(&tx, &known);
+                    self.blocks += usize::from(mined);
+                    self.log.push(format!(
+                        "{step}   unloaded: miner confirms {}: {mined}",
+                        short(&tx.compute_txid())
+                    ));
+                }
+                (3, _) => {
+                    let unconfirmed: Vec<Txid> = self
+                        .model
+                        .handed
+                        .iter()
+                        .map(|handed| handed.tx.compute_txid())
+                        .filter(|txid| !self.chain.is_confirmed(*txid))
+                        .collect();
+                    for txid in unconfirmed {
+                        self.chain.drop_tx(txid);
+                    }
+                    self.log
+                        .push(format!("{step}   unloaded: server forgets everything"));
+                }
+                _ => {}
+            }
+            self.model.update_liveness(&self.chain);
+            self.sync(true, "unloaded").await;
+        }
+    }
+
     async fn random_order(&mut self) -> Order {
         let to = address_of(0x30 + self.dice.below(2) as u8);
-        let coins = spendable(&self.wallet).await;
+        let coins = self.coins().await;
         let mut named = None;
         if self.dice.one_in(3) && !coins.is_empty() {
             let mut picked = Vec::new();
@@ -500,12 +693,7 @@ impl Run {
             return Order::All { to, named };
         }
         if self.dice.one_in(12) {
-            let transactions = self.wallet.clone().list_transactions().await.unwrap();
-            let unconfirmed: Vec<String> = transactions
-                .into_iter()
-                .filter(|tx| !tx.is_confirmed)
-                .map(|tx| tx.txid)
-                .collect();
+            let unconfirmed = self.unconfirmed().await;
             if !unconfirmed.is_empty() {
                 let parent = unconfirmed[self.dice.below(unconfirmed.len())].clone();
                 return Order::Child { to, parent };
@@ -672,9 +860,29 @@ impl Run {
         if counted {
             self.wallet.age_misses_for_test(60);
         }
+        let before: HashSet<String> = listed(&self.wallet).await.into_iter().collect();
         let synced = self.wallet.clone().sync().await;
         self.log
             .push(format!("   {note} sync -> {}", synced.is_ok()));
+        // A sync brings no transaction into the wallet that the server does not have: one
+        // that counts again because its replacement was dropped is taken out in the same
+        // sync. While a send waits for its answer, that send's transaction may come in.
+        if synced.is_ok() && note != "meanwhile" && self.broken.is_none() {
+            for txid in listed(&self.wallet).await {
+                let Ok(parsed) = txid.parse::<Txid>() else {
+                    continue;
+                };
+                let on_server = self.chain.has_tx(parsed) || self.chain.is_confirmed(parsed);
+                if !before.contains(&txid) && self.model.by_txid.contains_key(&parsed) && !on_server
+                {
+                    self.broken = Some(format!(
+                        "SYNC: the {note} sync brought {} into the wallet, which the server \
+                         does not have",
+                        short(&parsed)
+                    ));
+                }
+            }
+        }
         self.see_list().await;
         self.model.update_liveness(&self.chain);
         if synced.is_ok() && counted {
@@ -776,12 +984,31 @@ impl Run {
             }
         }
         // A payment the wallet lists as settled leaves a new send to its address alone.
+        //
+        // The wallet deletes the row of a transaction that is six blocks deep, and with it
+        // what it knew of the payment: a later transaction of that payment which does not
+        // share a coin with it (made after the app dismissed it, before it confirmed after
+        // all) is a payment with no settled outcome again, and guards its address until
+        // it is done with too. So a transaction that deep settles nothing here.
         let settled = self.visible_settled().await;
+        let tip = self.chain.tip();
+        let forgotten: HashSet<String> = self
+            .model
+            .handed
+            .iter()
+            .map(|handed| handed.tx.compute_txid())
+            .filter(|txid| {
+                self.chain
+                    .confirmed_height(*txid)
+                    .is_some_and(|height| tip.saturating_sub(height) + 1 >= 6)
+            })
+            .map(|txid| txid.to_string())
+            .collect();
         for byte in [0x30, 0x31] {
             let to = address_of(byte);
             if !self
                 .model
-                .unsettled_payments(&script(&to), &settled, &self.chain)
+                .unsettled_payments_without(&script(&to), &settled, &self.chain, &forgotten)
                 .is_empty()
             {
                 continue;
@@ -874,6 +1101,7 @@ impl Run {
                         .into_iter()
                         .map(|row| row.txid)
                         .collect();
+                    let confirmed = self.known_confirmed();
                     let dismissed = self
                         .wallet
                         .clone()
@@ -888,7 +1116,8 @@ impl Run {
                         ));
                     }
                     count("insist_dismissals");
-                    self.model.dismiss(txid.parse().unwrap(), &listed);
+                    self.model
+                        .dismiss(txid.parse().unwrap(), &listed, &confirmed);
                 }
                 Err(OnchainWalletError::UnsettledBroadcastPaysAddress { txid }) => {
                     let times = match &last_unsettled {
@@ -915,14 +1144,57 @@ impl Run {
     }
 
     async fn step(&mut self, step: usize) -> Result<(), String> {
-        let rows = pending(&self.wallet).await;
+        let rows = self.rows().await;
         let any_row = (!rows.is_empty()).then(|| rows[self.dice.below(rows.len())].clone());
         let any_handed =
             (!self.model.handed.is_empty()).then(|| self.dice.below(self.model.handed.len()));
         let before = self.chain.broadcast_count();
         let outcome = plan(&mut self.dice);
         let rate = rate(1 + self.dice.below(4) as u64);
-        match self.dice.below(37) {
+        match self.dice.below(41) {
+            37 | 38 => {
+                // The Taproot type is taken off the monitored ones, and put back.
+                self.held.clear();
+                let removed = self
+                    .wallet
+                    .clone()
+                    .remove_address_type_from_monitor(Taproot)
+                    .await;
+                self.log
+                    .push(format!("{step} the Taproot type is removed -> {removed:?}"));
+                if removed.is_ok() {
+                    count("type_removed");
+                    self.unloaded(step).await;
+                    self.load().await;
+                    self.sync(true, "loaded").await;
+                }
+            }
+            39 | 40 => {
+                // Another server, with the same mempool or an empty one. What the old one
+                // missed is forgotten, as after a restart.
+                self.server += 1;
+                let url = format!("tcp://127.0.0.1:{}", 60_002 + self.server);
+                self.wallet.clone().set_electrum_server(url).await.unwrap();
+                self.model.streak.clear();
+                count("server_changed");
+                self.log.push(format!("{step} another server"));
+                if self.dice.one_in(2) {
+                    let unconfirmed: Vec<Txid> = self
+                        .model
+                        .handed
+                        .iter()
+                        .map(|handed| handed.tx.compute_txid())
+                        .filter(|txid| !self.chain.is_confirmed(*txid))
+                        .collect();
+                    for txid in unconfirmed {
+                        self.chain.drop_tx(txid);
+                    }
+                    self.log
+                        .push(format!("{step}   which has an empty mempool"));
+                    self.model.update_liveness(&self.chain);
+                }
+                self.sync(true, "new server").await;
+            }
             0..=4 => {
                 let order = self.random_order().await;
                 let settled = self.visible_settled().await;
@@ -1010,14 +1282,41 @@ impl Run {
                     short(&first_txid)
                 ));
                 let mut stopped = false;
+                // Whether another attempt handed the awaited transaction over.
+                let mut resent = false;
                 for _ in 0..1 + self.dice.below(3) {
-                    match self.dice.below(8) {
+                    match self.dice.below(10) {
                         0 | 1 => {
                             self.sync(false, "meanwhile").await;
                         }
+                        8 | 9 => {
+                            // The app sends the awaited transaction again.
+                            let again_plan = plan(&mut self.dice);
+                            self.chain.plan_broadcasts(&[again_plan]);
+                            let result = self
+                                .wallet
+                                .clone()
+                                .rebroadcast_transaction(first_txid.to_string())
+                                .await;
+                            self.log.push(format!(
+                                "{step}   meanwhile rebroadcast {again_plan:?} -> {result:?}"
+                            ));
+                            match &result {
+                                Ok(OnchainRebroadcastResult::Refused { .. }) => {}
+                                Ok(_) => {
+                                    count("awaited_rebroadcast_ok");
+                                    resent = true;
+                                }
+                                Err(error) => {
+                                    // Nothing was handed over: the plan is not used.
+                                    self.chain.broadcast_plan.lock().unwrap().clear();
+                                    no_bug("rebroadcast meanwhile", error)?;
+                                }
+                            }
+                        }
                         2 => {
                             // A bump of the one that is awaited, or of another row.
-                            let rows = pending(&self.wallet).await;
+                            let rows = self.rows().await;
                             if rows.is_empty() {
                                 continue;
                             }
@@ -1098,6 +1397,11 @@ impl Run {
                                 "awaited send: reported Rejected, the server was to {outcome:?}"
                             ));
                         }
+                        if resent {
+                            return Err("awaited send: reported Rejected, which frees its coins, \
+                                 after another attempt handed the transaction over"
+                                .into());
+                        }
                         let at = self.model.by_txid[&first_txid];
                         self.model.handed[at].in_network = false;
                     }
@@ -1105,11 +1409,7 @@ impl Run {
                     Err(error) => return Err(format!("awaited send failed: {error:?}")),
                 }
                 if stopped {
-                    let old =
-                        std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
-                    drop(old);
-                    self.tune();
-                    self.model.streak.clear();
+                    self.reopen(step, false).await;
                 }
             }
             8 | 9 => {
@@ -1248,6 +1548,7 @@ impl Run {
                 };
                 let Some(txid) = target else { return Ok(()) };
                 let listed: HashSet<String> = rows.iter().map(|row| row.txid.clone()).collect();
+                let confirmed = self.known_confirmed();
                 let result = self
                     .wallet
                     .clone()
@@ -1261,19 +1562,15 @@ impl Run {
                         if !listed.contains(&txid) {
                             count("dismiss_unlisted_ok");
                         }
-                        self.model.dismiss(txid.parse().unwrap(), &listed);
+                        self.model
+                            .dismiss(txid.parse().unwrap(), &listed, &confirmed);
                     }
                     Err(error) => no_bug("dismiss", &error)?,
                 }
             }
             20 => {
                 // A child that pays the wallet itself.
-                let transactions = self.wallet.clone().list_transactions().await.unwrap();
-                let unconfirmed: Vec<String> = transactions
-                    .into_iter()
-                    .filter(|tx| !tx.is_confirmed)
-                    .map(|tx| tx.txid)
-                    .collect();
+                let unconfirmed = self.unconfirmed().await;
                 if unconfirmed.is_empty() {
                     return Ok(());
                 }
@@ -1381,15 +1678,13 @@ impl Run {
                     .any(|handed| self.model.stands(handed, &self.chain) && handed.follow_up);
                 self.held.clear();
                 self.wallet.clone().stop().await.unwrap();
-                let old = std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
-                drop(old);
-                self.tune();
-                self.model.streak.clear();
+                let apart = self.dice.one_in(3);
+                self.log.push(format!("{step} restart (apart: {apart})"));
+                self.reopen(step, apart).await;
                 count("restart");
                 if unsettled_before {
                     count("restart_with_unsettled_payment");
                 }
-                self.log.push(format!("{step} restart"));
             }
             31 => {
                 // The last blocks are replaced; never one six deep, never a funding block.
@@ -1450,20 +1745,24 @@ impl Run {
             .count();
         count_by("six_deep_dead_versions", dead as u64);
         for payment in 1..=self.model.payments {
-            let confirmed: Vec<String> = self
+            let confirmed: Vec<&Handed> = self
                 .model
                 .handed
                 .iter()
                 .filter(|handed| handed.payments.contains(&payment))
                 .filter(|handed| !handed.dismissed)
-                .map(|handed| handed.tx.compute_txid())
-                .filter(|txid| self.chain.is_confirmed(*txid))
-                .map(|txid| short(&txid))
+                .filter(|handed| self.chain.is_confirmed(handed.tx.compute_txid()))
                 .collect();
-            if confirmed.len() > 1 {
-                return Err(format!(
-                    "payment {payment} was confirmed twice: {confirmed:?}"
-                ));
+            for (at, one) in confirmed.iter().enumerate() {
+                for other in confirmed.iter().skip(at + 1) {
+                    if !free(one, other) {
+                        return Err(format!(
+                            "payment {payment} was confirmed twice: {} and {}",
+                            short(&one.tx.compute_txid()),
+                            short(&other.tx.compute_txid())
+                        ));
+                    }
+                }
             }
         }
         for (at, one) in self.model.handed.iter().enumerate() {
@@ -1474,7 +1773,7 @@ impl Run {
                     .any(|payment| other.payments.contains(payment));
                 let both =
                     self.model.stands(one, &self.chain) && self.model.stands(other, &self.chain);
-                if same && both && !shares_input(&one.tx, &other.tx) {
+                if same && both && !free(one, other) && !shares_input(&one.tx, &other.tx) {
                     return Err(format!(
                         "{} and {} are one payment and can both confirm",
                         short(&one.tx.compute_txid()),
@@ -1494,9 +1793,22 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
     let sizes = [12_000u64, 20_000, 35_000, 60_000];
     let coins: Vec<u64> = (0..8).map(|_| sizes[dice.below(sizes.len())]).collect();
     let wallet = funded(dir.path(), &chain, &coins).await;
+    // A second address type with coins of its own, which the history unloads and loads.
+    wallet
+        .clone()
+        .add_address_type_to_monitor(Taproot)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        fund_type(&wallet, &chain, Taproot, sizes[dice.below(sizes.len())]).await;
+    }
+    wallet.clone().sync().await.unwrap();
     let misses = 1 + dice.below(2) as u32;
     let funded_tip = chain.tip();
     let mut run = Run {
+        seed,
+        broken: None,
+        server: 0,
         dice,
         dir,
         chain,
@@ -1515,6 +1827,9 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
     for step in 0..options.steps {
         count("steps");
         outcome = run.step(step).await;
+        if let (Ok(()), Some(broken)) = (&outcome, run.broken.take()) {
+            outcome = Err(broken);
+        }
         run.see_list().await;
         run.model.update_liveness(&run.chain);
         if outcome.is_err() {
@@ -1569,13 +1884,20 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
 async fn histories(first_seed: u64, count: u64, options: Options) {
     for seed in first_seed..first_seed + count {
         let mut log = Vec::new();
-        if let Err(broken) = history(seed, options, &mut log).await {
+        let outcome = history(seed, options, &mut log).await;
+        if let Err(broken) = outcome {
             panic!(
                 "seed {seed} (margin {}): {broken}\n{}",
                 options.strict_margin,
                 log.join("\n")
             );
         }
+        // `PAYMENTS_TRACE=1` shows a history that held, to compare two runs of a seed.
+        assert!(
+            std::env::var("PAYMENTS_TRACE").is_err(),
+            "seed {seed} held:\n{}",
+            log.join("\n")
+        );
     }
 }
 
@@ -1617,9 +1939,34 @@ async fn no_history_pays_a_payment_twice_3() {
         ("failed_commit_ops", 10),
         ("insist_runs", 5),
         ("audits", 40),
+        ("opened_without_a_type", 5),
+        ("type_removed", 20),
+        ("server_changed", 20),
+        ("awaited_rebroadcast_ok", 5),
         ("settled_addresses_quoted", 20),
     ] {
         assert!(reached_of(name) >= least, "{name}: {}", reached());
+    }
+}
+
+/// Histories that found something once. A seed repeats its history, so each is kept:
+///
+/// - 2038: an original came back in an account that still counted its dropped fee bump;
+/// - 300504: a refused send that stood behind a fee bump came back when the transaction
+///   in front of the bump was dropped;
+/// - 310124: a refused send that stood behind a confirmed transaction came back when
+///   the block was reorganised away;
+/// - 300056, 310259: an account kept a dropped transaction that another account had
+///   taken out, and with it the transaction it spends from;
+/// - 320035: an account kept a transaction that had lost to a block only another
+///   account knew of, and with it the dropped transactions it spends from;
+/// - 300265, 301057, 300826, 311067: other shapes of these.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_histories_that_found_something_hold() {
+    for seed in [
+        2_038, 300_504, 310_124, 300_056, 310_259, 320_035, 300_265, 301_057, 300_826, 311_067,
+    ] {
+        histories(seed, 1, PROMISED).await;
     }
 }
 
