@@ -652,6 +652,15 @@ impl Wallet {
         payout: u8,
         facts: PubkySwapClaimFacts,
     ) -> PubkySwapDispatchState {
+        self.try_advance(swap, payout, facts).unwrap()
+    }
+
+    fn try_advance(
+        &self,
+        swap: &Swap,
+        payout: u8,
+        facts: PubkySwapClaimFacts,
+    ) -> Result<PubkySwapDispatchState, PubkySwapError> {
         advance_blocking(&AdvanceRequest {
             record: swap.record(),
             facts,
@@ -661,7 +670,6 @@ impl Wallet {
             mnemonic: SEED.into(),
             bip39_passphrase: None,
         })
-        .unwrap()
     }
 
     /// The txid the next call asks the app to record.
@@ -778,21 +786,24 @@ fn a_replaced_lockup_gets_a_new_claim_and_keeps_the_window() {
 }
 
 #[test]
+#[serial_test::serial(pubky_swaps_store)]
 fn a_payment_cannot_have_both_settled_and_failed_back() {
-    let advanced = advance_blocking(&AdvanceRequest {
-        record: Swap::new().record(),
-        facts: PubkySwapClaimFacts {
-            payment_settled: true,
-            payment_failed: true,
-            ..Default::default()
-        },
-        pay_to: Some(pay_to()),
-        payout_address: address(2),
-        electrum_url: String::new(),
-        mnemonic: SEED.into(),
-        bip39_passphrase: None,
-    });
-    refused(advanced, "both settled and failed");
+    let mut swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    let facts = |payment_failed| PubkySwapClaimFacts {
+        payment_settled: true,
+        payment_failed,
+        ..Default::default()
+    };
+    refused(
+        wallet.try_advance(&swap, 2, facts(true)),
+        "both settled and failed",
+    );
+    swap.record["failed_back"] = json!(true);
+    refused(
+        wallet.try_advance(&swap, 2, facts(false)),
+        "both settled and failed",
+    );
 }
 
 #[test]

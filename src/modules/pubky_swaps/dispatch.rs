@@ -1011,11 +1011,6 @@ pub struct AdvanceRequest {
 }
 
 fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, PubkySwapError> {
-    if request.facts.payment_settled && request.facts.payment_failed {
-        return Err(PubkySwapError::invalid(
-            "The payment can't have both settled and failed back.",
-        ));
-    }
     let record = Record::parse(&request.record)?;
     let quote = record.quote()?;
     let network = network_of(&quote)?;
@@ -1055,6 +1050,12 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
     };
     let standing = standing_of(&record, &request.facts, saved.as_ref());
     let (outpoint, value) = match next(&terms, standing, tip, &history) {
+        // One of the two is wrong, and giving up a settled swap would lose its money.
+        Next::Report(PubkySwapDispatchState::PaymentReturned) if request.facts.payment_settled => {
+            return Err(PubkySwapError::invalid(
+                "The payment can't have both settled and failed back.",
+            ))
+        }
         Next::Report(state) => return Ok(state),
         Next::Claim { outpoint, value } => (outpoint, value),
     };
