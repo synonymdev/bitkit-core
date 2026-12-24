@@ -711,32 +711,6 @@ impl OnchainWallet {
                     )
                 };
                 let confirmed = |offer: &Offer| offer.class == CoinClass::Confirmed;
-                // Of the coins a transaction of this wallet also spends, those that bring
-                // less than that transaction makes the payment pay.
-                let mut not_worth: HashSet<OutPoint> = HashSet::new();
-                if offers.iter().any(|offer| offer.contested) {
-                    let (base, contested): (Vec<&Offer>, Vec<&Offer>) = offers
-                        .iter()
-                        .filter(|offer| confirmed(offer) || offer.contested)
-                        .partition(|offer| !offer.contested);
-                    let coins = |offers: &[&Offer]| -> Vec<Coin> {
-                        offers
-                            .iter()
-                            .map(|offer| offer.candidate.coin.clone())
-                            .collect()
-                    };
-                    let mut beside = forced.clone();
-                    beside.extend(coins(&base));
-                    let (_, left) = Self::worth_their_rivals(
-                        &rivals,
-                        &view,
-                        beside,
-                        coins(&contested),
-                        recipient,
-                        rate,
-                    );
-                    not_worth.extend(left.iter().map(|coin| coin.outpoint));
-                }
                 // The best set among `pool`, or whether coins that would have covered the
                 // amount were passed over for the unconfirmed chain before them.
                 let pay_from = |pool: Vec<&Offer>| -> Result<(Vec<Coin>, Plan), bool> {
@@ -952,10 +926,7 @@ impl OnchainWallet {
                 if found.is_none()
                     && (!forced.is_empty() || offers.iter().any(|offer| offer.contested))
                 {
-                    match pay_from(pool(&|offer| {
-                        (confirmed(offer) || offer.contested)
-                            && !not_worth.contains(&offer.candidate.coin.outpoint)
-                    })) {
+                    match pay_from(pool(&|offer| confirmed(offer) || offer.contested)) {
                         Ok(set) => found = Some(set),
                         Err(by_chain) => chain_full |= by_chain,
                     }
