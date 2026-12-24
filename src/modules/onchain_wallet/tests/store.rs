@@ -129,15 +129,18 @@ fn a_store_from_a_newer_version_is_refused() {
 fn a_store_from_before_the_first_release_is_corrupt_and_can_be_deleted() {
     let dir = tempfile::tempdir().unwrap();
     drop(open_store(dir.path()).unwrap());
-    // Builds from before the first release wrote version 1, with other tables. Nothing
-    // migrates those: the store is refused before a query can fail on a missing column.
-    raw(dir.path())
-        .pragma_update(None, "user_version", 1)
-        .unwrap();
-    assert!(matches!(
-        open_store(dir.path()).err(),
-        Some(OnchainWalletError::StoreCorrupt { .. })
-    ));
+    // Builds from before the first release wrote versions 1 and 2, with other tables and
+    // columns. Nothing migrates those: the store is refused before a query can fail on a
+    // missing column.
+    for version in 1..SCHEMA_VERSION {
+        raw(dir.path())
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert!(matches!(
+            open_store(dir.path()).err(),
+            Some(OnchainWalletError::StoreCorrupt { .. })
+        ));
+    }
     delete_store(dir.path().to_str().unwrap()).unwrap();
     open_store(dir.path()).unwrap();
 }
@@ -537,6 +540,7 @@ fn broadcast_row(n: u8, state: OnchainBroadcastState, kind: OnchainBroadcastKind
         created_at: 1_000 + u64::from(n),
         last_attempt_at: 2_000 + u64::from(n),
         attempts: u32::from(n),
+        missed_at: (n > 2).then_some(3_000 + u64::from(n)),
         confirmed: false,
         conflicted: false,
         payments: vec![
@@ -607,7 +611,9 @@ fn broadcasts_are_stored_replaced_and_deleted() {
     );
     // What the row was is not kept: tracked again, it is one a server lists.
     let mut retired = rows[2].clone();
+    assert!(retired.missed_at.is_some());
     retired.state = OnchainBroadcastState::Accepted;
+    retired.missed_at = None;
     assert_eq!(
         store.load_retired_broadcasts().unwrap(),
         vec![RetiredRow {

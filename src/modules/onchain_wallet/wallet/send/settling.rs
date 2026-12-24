@@ -3,6 +3,16 @@
 
 use super::*;
 
+/// What a sync says about the tracked transactions it found the server without, and
+/// with ([`OnchainWallet::lost_twice`]).
+#[derive(Default)]
+pub(in super::super) struct Misses {
+    /// Missed again, long enough after the first miss: lost.
+    pub(in super::super) twice: HashSet<Txid>,
+    /// The time of the first miss each of these rows gets: `None` for one the server has.
+    first: HashMap<Txid, Option<u64>>,
+}
+
 impl OnchainWallet {
     // ── Settling broadcasts in a sync ───────────────────────────────────
 
@@ -68,36 +78,41 @@ impl OnchainWallet {
     /// just restarted has an empty mempool for a moment. `seen` are the transactions this
     /// sync found the server with.
     ///
-    /// A miss is kept until the transaction is seen again or dropped. A sync that did not
-    /// ask about it, because it asks about a few per sync, says nothing either way.
+    /// The time of the first miss is stored with the row until the transaction is seen
+    /// again, sent again or dropped, so the second one can come in a later session. A
+    /// sync that did not ask about it, because it asks about a few per sync, says nothing
+    /// either way.
     pub(in super::super) fn lost_twice(
         &self,
-        state: &mut WalletState,
+        state: &WalletState,
         lost: HashSet<Txid>,
         seen: &HashSet<Txid>,
-    ) -> HashSet<Txid> {
+    ) -> Misses {
         let needed = self.misses_before_drop.load(Ordering::Acquire);
         let now = now_secs();
-        let missed = &mut state.sends.missed;
-        missed.retain(|txid, _| !seen.contains(txid));
-        let mut twice = HashSet::new();
+        let rows = &state.sends.broadcasts;
+        let mut misses = Misses::default();
+        for row in rows.values() {
+            if row.missed_at.is_some() && seen.contains(&row.txid) {
+                misses.first.insert(row.txid, None);
+            }
+        }
         for txid in lost {
             // A clock that was set back would make the wait for the second miss as long
             // as the step back: the miss counts from now instead.
-            if let Some(at) = missed.get_mut(&txid) {
-                *at = (*at).min(now);
-            }
-            let again = missed
+            let first = rows
                 .get(&txid)
-                .is_some_and(|at| now.saturating_sub(*at) >= MISS_GAP_SECS);
+                .and_then(|row| row.missed_at)
+                .map(|at| at.min(now));
+            let again = first.is_some_and(|at| now.saturating_sub(at) >= MISS_GAP_SECS);
             if needed <= 1 || again {
-                missed.remove(&txid);
-                twice.insert(txid);
+                misses.first.remove(&txid);
+                misses.twice.insert(txid);
             } else {
-                missed.entry(txid).or_insert(now);
+                misses.first.insert(txid, Some(first.unwrap_or(now)));
             }
         }
-        twice
+        misses
     }
 
     /// Takes out of every account each stored transaction that is in no block, that the
@@ -183,8 +198,8 @@ impl OnchainWallet {
 
     /// Brings the stored broadcasts in line with the wallets, and writes them with
     /// everything the wallets have staged in one store transaction. `observed` are the
-    /// transactions a sync's updates listed, `lost` the ones the server lost
-    /// ([`Self::lost_by_server`]).
+    /// transactions a sync's updates listed, `misses` what it found the server without
+    /// ([`Self::lost_twice`]): the ones in `misses.twice` are lost.
     ///
     /// - In a block: the row is kept, marked confirmed and no longer listed, until the
     ///   block is six deep. A reorg that takes the transaction out again finds it tracked.
@@ -206,21 +221,22 @@ impl OnchainWallet {
         &self,
         state: &mut WalletState,
         observed: &HashSet<Txid>,
-        lost: &HashSet<Txid>,
+        misses: &Misses,
         counted_before: Option<&HashSet<Txid>>,
     ) -> Result<(), OnchainWalletError> {
         if let Some(counted_before) = counted_before {
-            Self::evict_unlisted(state, observed, lost, counted_before);
+            Self::evict_unlisted(state, observed, &misses.twice, counted_before);
         }
-        let writes = Self::settle_writes(state, observed, lost);
+        let writes = Self::settle_writes(state, observed, misses);
         Self::commit(state, writes, Vec::new())
     }
 
     fn settle_writes(
         state: &WalletState,
         observed: &HashSet<Txid>,
-        lost: &HashSet<Txid>,
+        misses: &Misses,
     ) -> Vec<BroadcastWrite> {
+        let lost = &misses.twice;
         let view = Counted::new(&state.aggregate);
         let tip = tip_height(&state.aggregate);
         let now = now_secs();
@@ -243,6 +259,9 @@ impl OnchainWallet {
             // A clock that was set back must not leave the row waiting for a time that
             // is far off: the last attempt was now at the latest.
             next.last_attempt_at = row.last_attempt_at.min(now);
+            if let Some(first) = misses.first.get(&row.txid) {
+                next.missed_at = *first;
+            }
             match tx_state(&view, &row.tx) {
                 TxState::Confirmed => {
                     let height = view.confirmed_height(&row.txid).unwrap_or(tip);
@@ -294,6 +313,10 @@ impl OnchainWallet {
                         next.state = OnchainBroadcastState::Dropped;
                     }
                 }
+            }
+            // A dropped one waits for nothing.
+            if next.state == OnchainBroadcastState::Dropped {
+                next.missed_at = None;
             }
             if next != *row {
                 writes.push(BroadcastWrite::Put(next));
