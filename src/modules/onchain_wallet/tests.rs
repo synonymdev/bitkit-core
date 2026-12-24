@@ -11,5 +11,6 @@ mod send;
 mod store;
 mod stress;
 mod support;
+mod unloaded;
 mod vectors;
 mod wallet;

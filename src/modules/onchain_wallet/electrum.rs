@@ -54,21 +54,39 @@ pub(super) trait ChainSource: Send + Sync {
     /// does nothing to another.
     fn open_broadcast(&self) -> Result<Box<dyn Broadcaster>, OnchainWalletError>;
 
-    /// Whether the server lists `txid` in the history of `script`, which the transaction
-    /// pays or spends from: `Some(true)` in the mempool or a block, `Some(false)` when the
-    /// history lacks it, `None` when the server's answer does not say (a history too long
-    /// to judge by, a request the server refuses). Histories are what a sync reads, and
-    /// unlike a lookup by txid they do not come from a server's cache of transactions it
-    /// once had. An error when the connection failed.
+    /// Where the server lists `txid` in the history of `script`, which the transaction
+    /// pays or spends from: in the mempool, in a block, or not at all. `None` when the
+    /// server's answer does not say (a history too long to judge by, a request the server
+    /// refuses). Histories are what a sync reads, and unlike a lookup by txid they do not
+    /// come from a server's cache of transactions it once had. An error when the
+    /// connection failed.
     fn transaction_listed(
         &self,
         txid: Txid,
         script: &Script,
-    ) -> Result<Option<bool>, OnchainWalletError>;
+    ) -> Result<Option<Listing>, OnchainWalletError>;
 
     /// The server's fee estimate for each confirmation target, in BTC per 1000 vbytes as
     /// Electrum reports it. `None` where the server has none.
     fn estimate_fees(&self, targets: &[u16]) -> Result<Vec<Option<f64>>, OnchainWalletError>;
+}
+
+/// What the history of a script says of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Listing {
+    /// The history lacks it.
+    Missing,
+    /// In the mempool.
+    Pending,
+    /// In a block at `height`.
+    Confirmed { height: u32 },
+}
+
+impl Listing {
+    /// Whether the server has the transaction.
+    pub(super) fn is_listed(self) -> bool {
+        self != Self::Missing
+    }
 }
 
 /// A checked connection that carries one broadcast.
@@ -170,15 +188,19 @@ impl ChainSource for ElectrumSource {
         &self,
         txid: Txid,
         script: &Script,
-    ) -> Result<Option<bool>, OnchainWalletError> {
+    ) -> Result<Option<Listing>, OnchainWalletError> {
         match self.client.inner.script_get_history(script) {
             Ok(history) => {
-                if history.iter().any(|entry| entry.tx_hash == txid) {
-                    Ok(Some(true))
+                if let Some(entry) = history.iter().find(|entry| entry.tx_hash == txid) {
+                    // Zero and below are the mempool.
+                    Ok(Some(match u32::try_from(entry.height) {
+                        Ok(height) if height > 0 => Listing::Confirmed { height },
+                        _ => Listing::Pending,
+                    }))
                 } else if history.len() > MAX_HISTORY_FOR_LOOKUP {
                     Ok(None)
                 } else {
-                    Ok(Some(false))
+                    Ok(Some(Listing::Missing))
                 }
             }
             // The server answered, with a refusal: electrs does for a history over its limit.
@@ -933,11 +955,11 @@ mod tests {
         let source = connect_electrum(&url, Network::Regtest).unwrap();
         let script = bitcoin::ScriptBuf::new();
         let listed = || source.transaction_listed(txid, &script);
-        assert_eq!(listed(), Ok(Some(true)));
-        assert_eq!(listed(), Ok(Some(false)));
-        assert_eq!(listed(), Ok(Some(false)));
+        assert!(matches!(listed(), Ok(Some(listing)) if listing.is_listed()));
+        assert_eq!(listed(), Ok(Some(Listing::Missing)));
+        assert_eq!(listed(), Ok(Some(Listing::Missing)));
         assert_eq!(listed(), Ok(None));
-        assert_eq!(listed(), Ok(Some(true)));
+        assert!(matches!(listed(), Ok(Some(listing)) if listing.is_listed()));
         assert_eq!(listed(), Ok(None));
         // The connection is cut: an error, which ends a round of lookups.
         assert!(matches!(
