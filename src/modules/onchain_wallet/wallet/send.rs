@@ -2577,6 +2577,18 @@ impl OnchainWallet {
                 (script, at, Some((account, index)))
             }
         };
+        // Whatever it adds, the bump pays 1 sat/vB above the best rate on the original's
+        // coins. A coin is worth adding when it is worth its fee at that rate: one that
+        // is not would keep the bump from the rate it needs.
+        let worth_at = rivals
+            .floor(
+                inputs.iter().map(|coin| coin.outpoint),
+                &standing_on(&view, &inputs),
+            )
+            .map_or(rate, |floor| {
+                let above = floor.top_sat_per_kvb.saturating_add(1000) / 4;
+                rate.max(FeeRate::from_sat_per_kwu(above))
+            });
         // Relay rules let a replacement add confirmed coins only.
         let mut spare: Vec<Coin> = self
             .spendable_coins(state)
@@ -2584,7 +2596,7 @@ impl OnchainWallet {
             .filter(|(_, output)| output.chain_position.is_confirmed())
             .filter(|(_, output)| !original_inputs.contains(&output.outpoint))
             .map(|(account, output)| Self::coin(state, *account, output))
-            .filter(|coin| coin.is_economical(rate))
+            .filter(|coin| coin.is_economical(worth_at))
             .collect();
         // One that another stored transaction spends would make that one a rival too:
         // those come last.

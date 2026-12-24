@@ -921,13 +921,15 @@ async fn no_call_pays_more_than_its_rate_or_less_than_a_node_asks_part_4() {
 }
 
 /// Histories that found something once. 1059: a layout of one address type that could
-/// not pay its rival displaced the one that could. 1100: a payment takes an unconfirmed
+/// not pay its rival displaced the one that could. 1069: a fee bump added the largest
+/// coin under a lost transaction where a small one under a cheaper one did, and named
+/// six times the rate. 1100: a payment takes an unconfirmed
 /// coin beside a lost transaction that did not spend from the same parent, when nothing
 /// keeps it from that.
 #[tokio::test]
 async fn the_histories_that_found_something_hold() {
     let mut seen = Seen::default();
-    for seed in [1059, 1100] {
+    for seed in [1059, 1069, 1100] {
         history(seed, 60, &mut seen).await;
     }
     assert!(seen.not_lowest.is_empty(), "{:#?}", seen.not_lowest);
