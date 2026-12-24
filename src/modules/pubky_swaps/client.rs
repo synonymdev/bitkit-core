@@ -90,7 +90,7 @@ struct SignedRoute {
     takes_wake: bool,
 }
 
-fn now_unix() -> u64 {
+pub(super) fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -103,7 +103,7 @@ fn now_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-fn policy(network: bitcoin::Network) -> ClientPolicy {
+pub(super) fn policy(network: bitcoin::Network) -> ClientPolicy {
     ClientPolicy::for_network(network, TimelockParams::default())
 }
 
@@ -124,7 +124,7 @@ fn identity_pubky(secret: &[u8; 32]) -> String {
 
 /// Trims like the Paykit Router's on-chain check, so an endpoint the router accepts parses here
 /// too.
-fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, PubkySwapError> {
+pub(super) fn parse_address(address: &str, network: bitcoin::Network) -> Result<Address, PubkySwapError> {
     Address::from_str(address.trim())
         .map_err(|e| PubkySwapError::invalid(format!("address: {e}")))?
         .require_network(network)
@@ -606,11 +606,11 @@ fn decode_hold_invoice(invoice: &str) -> Result<DecodedHoldInvoice, PubkySwapErr
 }
 
 /// An Electrum client whose reads time out, so a connection that dies silently cannot hold a swap.
-fn electrum(url: &str) -> Result<ElectrumClient, PubkySwapError> {
+pub(super) fn electrum(url: &str) -> Result<ElectrumClient, PubkySwapError> {
     electrum_with_retries(url, 1)
 }
 
-fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumClient, PubkySwapError> {
+pub(super) fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumClient, PubkySwapError> {
     let config = ConfigBuilder::new()
         .timeout(Some(ELECTRUM_TIMEOUT))
         .retry(retries)
@@ -618,7 +618,7 @@ fn electrum_with_retries(url: &str, retries: u8) -> Result<ElectrumClient, Pubky
     Ok(ElectrumClient::from_config(url, config)?)
 }
 
-fn chain_tip(electrum_url: &str) -> Result<u32, PubkySwapError> {
+pub(super) fn chain_tip(electrum_url: &str) -> Result<u32, PubkySwapError> {
     let client = electrum(electrum_url)?;
     Ok(client.block_headers_subscribe()?.height as u32)
 }
@@ -1031,7 +1031,7 @@ fn publish_claim(record: &mut SwapRecord, claim: &str) -> Result<(), PubkySwapEr
 
 /// Whether the server answered and refused, rather than the reply being lost. Only a bare server
 /// error counts, from a client that sends once.
-fn is_refusal(error: &electrum_client::Error) -> bool {
+pub(super) fn is_refusal(error: &electrum_client::Error) -> bool {
     matches!(error, electrum_client::Error::Protocol(_))
 }
 
@@ -1045,9 +1045,9 @@ fn is_refusal(error: &electrum_client::Error) -> bool {
 /// point. Refusing the lock instead would stop the swap's claim until the app restarts.
 static ADVANCING: Lazy<Mutex<HashMap<String, std::sync::Arc<Mutex<()>>>>> =
     Lazy::new(Default::default);
-const ADVANCING_LOCK: &str = "pubky swaps advance";
+pub(super) const ADVANCING_LOCK: &str = "pubky swaps advance";
 
-fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
+pub(super) fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
     lock_or_recover(&ADVANCING, "pubky swaps advance list")
         .entry(swap_id.to_string())
         .or_default()

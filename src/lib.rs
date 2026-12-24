@@ -53,7 +53,8 @@ pub use crate::modules::pubky::{
     PubkyProfileLink, PubkyProfileSnapshot, PubkyProfileUpdate,
 };
 use crate::modules::pubky_swaps::{
-    self as pubky_swaps, PubkySwapError, PubkySwapRestoreReport, PubkySwapRoutePayment,
+    self as pubky_swaps, PubkySwapClaimFacts, PubkySwapDispatchContract, PubkySwapDispatchCost,
+    PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapError, PubkySwapPayTo, PubkySwapRestoreReport, PubkySwapRoutePayment,
     PubkySwapRouteStatus, PubkySwapSentPayment, SwapRouteEdge,
 };
 use crate::modules::trezor::account_type_to_script_type;
@@ -3261,6 +3262,108 @@ pub async fn pubky_swaps_restore(
                 mnemonic,
                 bip39_passphrase,
             )
+            .await
+        },
+        pubky_swaps_runtime_err,
+    )
+    .await
+}
+
+/// The public values of a new swap on Pubky Dispatch, for its `swap.commit`: a fresh `owner_ref`,
+/// and the payment hash and claim key the wallet derives from it and the seed.
+#[uniffi::export]
+pub fn pubky_swaps_dispatch_new_keys(
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PubkySwapDispatchKeys, PubkySwapError> {
+    pubky_swaps::dispatch_new_keys(&mnemonic, bip39_passphrase.as_deref())
+}
+
+/// The lockup to ask swap providers a quote for (`amount_sat` of Paykit's `swap_quote`), so that
+/// its claim pays `pay_to` exactly. It holds the claim's fee at `fee_rate_sat_vb`, the highest
+/// rate the wallet accepts; what the claim doesn't spend of it comes back to `payout_address`, the
+/// wallet's own.
+#[uniffi::export]
+pub fn pubky_swaps_dispatch_lockup_sat(
+    pay_to: PubkySwapPayTo,
+    payout_address: String,
+    fee_rate_sat_vb: u64,
+    network: Network,
+) -> Result<u64, PubkySwapError> {
+    pubky_swaps::dispatch_lockup_sat(&pay_to, &payout_address, fee_rate_sat_vb, network.into())
+}
+
+/// Check the price of a quote Paykit's `swap_quote` returned (its `body`) before committing to it,
+/// and get what it costs. Refused when its total isn't its parts, its fees are over the wallet's
+/// bound, or its lockup can't pay `pay_to` and the claim's fee at the quoted rate: then ask for a
+/// larger one. `pay_to` is `None` for a swap that pays the wallet itself.
+#[uniffi::export]
+pub fn pubky_swaps_dispatch_check_quote(
+    quote_body: String,
+    pay_to: Option<PubkySwapPayTo>,
+    payout_address: String,
+) -> Result<PubkySwapDispatchCost, PubkySwapError> {
+    pubky_swaps::dispatch_check_quote(&quote_body, pay_to.as_ref(), &payout_address)
+}
+
+/// Check a provider's new contract before recording and paying it. `record` is the swap's record
+/// as JSON, and `contract` the kept message Paykit's `swap_held` returned. The lockup is derived
+/// from the wallet's own keys, and the hold invoice, amount and timeout are checked against the
+/// quote and the chain. Write the contract, the `swap_id` and the `lockup` into the record, and pay
+/// only as Paykit's `swap_fund_payment` says. Not for a contract recovered after a provider loss,
+/// whose timeout belongs to an earlier tip.
+#[uniffi::export]
+pub async fn pubky_swaps_dispatch_check_contract(
+    record: String,
+    contract: String,
+    electrum_url: String,
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PubkySwapDispatchContract, PubkySwapError> {
+    run_on_runtime(
+        async move {
+            pubky_swaps::dispatch_check_contract(
+                record,
+                contract,
+                electrum_url,
+                mnemonic,
+                bip39_passphrase,
+            )
+            .await
+        },
+        pubky_swaps_runtime_err,
+    )
+    .await
+}
+
+/// Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
+/// `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
+/// one signs and saves it and answers `CommitClaim`, and once the record holds its txid the next
+/// one sends it. `payee_address` is the payee's address as the app verified it, which must match
+/// the record's; the rest of the lockup goes to `payout_address`, the wallet's own. Call again
+/// until the claim or the provider's refund has 6 confirmations.
+#[uniffi::export]
+#[allow(clippy::too_many_arguments)]
+pub async fn pubky_swaps_dispatch_advance(
+    record: String,
+    facts: PubkySwapClaimFacts,
+    payee_address: Option<String>,
+    payout_address: String,
+    electrum_url: String,
+    mnemonic: String,
+    bip39_passphrase: Option<String>,
+) -> Result<PubkySwapDispatchState, PubkySwapError> {
+    run_on_runtime(
+        async move {
+            pubky_swaps::dispatch_advance(pubky_swaps::AdvanceRequest {
+                record,
+                facts,
+                payee_address,
+                payout_address,
+                electrum_url,
+                mnemonic,
+                bip39_passphrase,
+            })
             .await
         },
         pubky_swaps_runtime_err,

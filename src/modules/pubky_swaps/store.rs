@@ -78,14 +78,14 @@ pub(crate) fn init(base_path: &str) -> Result<(), PubkySwapError> {
     Ok(())
 }
 
-fn dir() -> Result<PathBuf, PubkySwapError> {
+pub(super) fn dir() -> Result<PathBuf, PubkySwapError> {
     BASE.read()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .clone()
         .ok_or_else(|| PubkySwapError::storage("Database not initialized. Call init_db first."))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
+pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
     let tmp = path.with_extension("tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(bytes)?;
