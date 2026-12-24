@@ -528,7 +528,9 @@ A transaction can need more than that. When one of its coins is also spent by a 
 this wallet handed out earlier and a server lost (`Dropped`, replaced by a fee bump that
 was itself lost, or dismissed), a node that kept the earlier one takes the new one only as a
 replacement: its fee must be at least the fees of everything it takes out of that node's
-mempool plus 1 sat/vB of its own size, at a rate above theirs. Then every call fails with
+mempool plus 1 sat/vB of its own size, at a rate above theirs. The wallet compares rates
+as a node does, over the size in virtual bytes, and asks for 1 sat/vB more than the
+highest. Then every call fails with
 `ReplacementFeeTooLow { min_sat_per_kwu }`: `calculate_total_fee`, `quote_send_all`,
 `calculate_send_all_fee`, the prepared and direct sends, `bump_fee_by_rbf`,
 `accelerate_by_cpfp` (for a second child where a first one was lost) and their prepared
