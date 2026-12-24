@@ -355,8 +355,10 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   as when the app comes to the foreground and the user refreshes. A new block that the
   server shows without the transaction says its mempool is not merely loading. The first
   miss is kept until the server lists the transaction again or the wallet drops it, also
-  through syncs that did not ask about it. It is kept in memory: after a restart of the
-  app it starts over.
+  through syncs that did not ask about it. A broadcast or rebroadcast of the transaction
+  that the server accepts forgets it, and `set_electrum_server` with another server
+  forgets every miss: what one server lacks says nothing of the next. It is kept in
+  memory: after a restart of the app it starts over.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
 - When a dropped transaction was a fee bump or a follow-up payment, the wallets count the
@@ -383,7 +385,8 @@ A device clock that was set back does not hide any of this: a transaction the se
 counts although the wallet dropped it at a later time on the clock, and the other way
 round. A last attempt stored with a time in the future, made while the clock was ahead,
 counts as made when the wallet next opens or syncs, which stores that: the 30 seconds and
-the two weeks before a dismissal run from there. A clock that jumps forward does the opposite, and
+the two weeks before a dismissal run from there. A miss from a time that has not come
+yet counts from the sync that sees it. A clock that jumps forward does the opposite, and
 this is not corrected: every wait is over at once, so an `Unknown` entry can be dismissed
 early, a sync does not wait 30 seconds after an attempt and the 60 seconds between two
 misses are over. The second sync and the server's second answer are still needed before
@@ -419,8 +422,8 @@ transaction, in state `Dropped`:
 - A dropped transaction that spends an output of another dropped transaction cannot be sent
   again or replaced before its parent is back: both fail with
   `ParentTransactionDropped { parent_txid }` and change nothing. Send the parent again
-  first. When a coin of the parent was spent by another transaction meanwhile, both fail
-  with `InputsAlreadySpent`.
+  first. When the parent cannot be sent again, both fail with `InputsAlreadySpent`: a
+  coin of it was spent by another transaction meanwhile, or its entry was dismissed.
 
 A `Dropped` entry ends in one of these ways:
 
@@ -777,7 +780,7 @@ of one leaves the state before it.
 | `TransactionHasDescendant { descendant_txid }` | a pending transaction of the wallet spends its outputs | bump `descendant_txid` instead |
 | `DroppedBroadcastPaysAddress { txid }` | the send pays an address of a payment that is not settled and cannot spend a coin of one of its dropped transactions | `rebroadcast_transaction(txid)`, `bump_fee_by_rbf(txid, ..)` or `dismiss_dropped_broadcast(txid)` |
 | `UnsettledBroadcastPaysAddress { txid }` | the send pays an address of a payment one of whose transactions has no outcome yet | `sync`, then send again |
-| `ParentTransactionDropped { parent_txid }` | a rebroadcast or fee bump of a dropped transaction whose parent is dropped too | `rebroadcast_transaction(parent_txid)` first |
+| `ParentTransactionDropped { parent_txid }` | a rebroadcast or fee bump of a dropped transaction whose parent is a dropped entry that can be sent again | `rebroadcast_transaction(parent_txid)` first |
 | `TransactionFeeUnknown` | the wallet does not know every input of the parent, so not its fee | pass a fee rate to `accelerate_by_cpfp` |
 | `ReplacementFeeTooLow { min_sat_per_kwu }` | from any call that builds or quotes a transaction: at the rate asked for it would not replace a transaction this wallet handed out earlier that spends one of the same coins. For a bump, also a rate that is not 1 sat/vB above the current one | ask again with `min_sat_per_kwu`; the wallet does not raise the rate itself |
 | `NoChangeOutput` | the bump has no change to take the fee from and no confirmed output worth adding | use `accelerate_by_cpfp` |

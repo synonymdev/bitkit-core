@@ -1088,9 +1088,11 @@ impl OnchainWallet {
         let url = validate_server_url(&electrum_url)?;
         // Under the state lock, so a sync that is applying its result sees the old or the new
         // server and nothing in between.
-        self.with_state(|_| {
+        self.with_state(|state| {
             let mut server = lock_or_recover(&self.server, "onchain wallet server");
             if server.url != url {
+                // What the old server missed says nothing of the new one.
+                state.sends.forget_misses();
                 server.url = url;
                 server.generation += 1;
                 server.source = None;

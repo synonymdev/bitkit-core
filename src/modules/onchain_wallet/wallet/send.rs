@@ -466,6 +466,11 @@ impl SendBook {
         }
     }
 
+    /// Forgets which transactions a sync found the server without.
+    pub(super) fn forget_misses(&mut self) {
+        self.missed.clear();
+    }
+
     /// The tracked transactions the wallets do not count and that are not marked dropped
     /// yet, and those no loaded account knows, dropped or not. A sync asks the server
     /// about each: the wallets' requests say nothing of one that another pending
@@ -650,18 +655,32 @@ fn tx_state_at(view: &Counted<'_>, tx: &Transaction, followed: &mut HashSet<Txid
 /// a transaction they count. Putting it back would put its dropped parent back with it,
 /// in front of whatever spends the parent's coins by now, and a server refuses a child
 /// whose parent it does not have.
-fn check_parents(view: &Counted<'_>, tx: &Transaction) -> Result<(), OnchainWalletError> {
+///
+/// `ParentTransactionDropped` tells the app to send the parent again first, so it is the
+/// answer only when the parent is a dropped entry of `sends` whose coins are still
+/// there, which can be sent again. Any other parent the wallets do not count is gone:
+/// replaced, dismissed, or never one of this wallet's broadcasts.
+fn check_parents(
+    view: &Counted<'_>,
+    sends: &SendBook,
+    tx: &Transaction,
+) -> Result<(), OnchainWalletError> {
     for input in &tx.input {
         let parent = input.previous_output.txid;
         if view.counts(&parent) {
             continue;
         }
-        let state = any_tx(view.aggregate(), parent).map(|parent_tx| tx_state(view, &parent_tx));
-        return Err(match state {
-            Some(TxState::Evicted) => OnchainWalletError::ParentTransactionDropped {
+        let dropped = sends.broadcasts.get(&parent).is_some_and(|row| {
+            row.state == OnchainBroadcastState::Dropped
+                && !row.confirmed
+                && tx_state(view, &row.tx) == TxState::Evicted
+        });
+        return Err(if dropped {
+            OnchainWalletError::ParentTransactionDropped {
                 parent_txid: parent.to_string(),
-            },
-            _ => OnchainWalletError::InputsAlreadySpent,
+            }
+        } else {
+            OnchainWalletError::InputsAlreadySpent
         });
     }
     Ok(())
@@ -2591,7 +2610,7 @@ impl OnchainWallet {
                 let view = Counted::new(&state.aggregate);
                 match tx_state(&view, &row.tx) {
                     TxState::Evicted => {
-                        check_parents(&view, &row.tx)?;
+                        check_parents(&view, &state.sends, &row.tx)?;
                         Ok((row.tx.as_ref().clone(), row.fee_sats, true))
                     }
                     // Another transaction of the wallet spends one of its coins by now, or
@@ -3653,6 +3672,9 @@ impl OnchainWallet {
                                 wallet.apply_unconfirmed_txs([(Arc::clone(tx), seen)]);
                             }
                             row.state = OnchainBroadcastState::Accepted;
+                            // The server has it now: a sync that missed it before says
+                            // nothing any more.
+                            state.sends.missed.remove(&txid);
                             // What it took the place of is tracked no more: the
                             // transaction it replaced, and a dropped one of the same
                             // payment whose coin it spends.
@@ -3889,7 +3911,7 @@ impl OnchainWallet {
             // lost answer: sending it again is the same replacement. Against any other
             // transaction of the wallet it would be a double spend of the wallet's own.
             TxState::Conflicted { confirmed: false } => {
-                check_parents(&view, &tx)?;
+                check_parents(&view, &state.sends, &tx)?;
                 let replaces = row.as_ref().and_then(|row| row.replaces);
                 let conflicts = Self::counted_conflicts(&view, &tx);
                 let only_replaced = !conflicts.is_empty()
@@ -3913,7 +3935,7 @@ impl OnchainWallet {
             }
             // Dropped: its coins are free in the wallets, unless a prepared send holds one.
             TxState::Evicted if row.is_some() => {
-                check_parents(&view, &tx)?;
+                check_parents(&view, &state.sends, &tx)?;
                 if tx
                     .input
                     .iter()
@@ -4010,6 +4032,9 @@ impl OnchainWallet {
                             wallet.apply_unconfirmed_txs([(Arc::clone(&tx), seen)]);
                         }
                         row.state = OnchainBroadcastState::Accepted;
+                        // The server has it now: a sync that missed it before says
+                        // nothing any more.
+                        state.sends.missed.remove(&txid);
                         writes.extend(
                             state
                                 .sends
@@ -4176,6 +4201,11 @@ impl OnchainWallet {
         missed.retain(|txid, _| !seen.contains(txid));
         let mut twice = HashSet::new();
         for txid in lost {
+            // A clock that was set back would make the wait for the second miss as long
+            // as the step back: the miss counts from now instead.
+            if let Some(miss) = missed.get_mut(&txid) {
+                miss.at = miss.at.min(now);
+            }
             let again = missed
                 .get(&txid)
                 .is_some_and(|miss| now.saturating_sub(miss.at) >= MISS_GAP_SECS || tip > miss.tip);
@@ -4844,6 +4874,19 @@ impl OnchainWallet {
         self.with_state(|state| {
             for miss in state.sends.missed.values_mut() {
                 miss.at = miss.at.saturating_sub(secs);
+            }
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    #[cfg(test)]
+    /// Makes the misses the syncs recorded `secs` later, as a clock set back by that
+    /// much leaves them.
+    pub(in super::super) fn postdate_misses_for_test(&self, secs: u64) {
+        self.with_state(|state| {
+            for miss in state.sends.missed.values_mut() {
+                miss.at = miss.at.saturating_add(secs);
             }
             Ok(())
         })

@@ -1831,3 +1831,181 @@ async fn a_dismissal_whose_write_failed_did_not_happen() {
     assert!(pending(&wallet).await.is_empty());
     assert_eq!(stored_rows(&wallet), "");
 }
+
+// ── Misses ──────────────────────────────────────────────────────────────
+
+fn state_in(rows: &[OnchainPendingBroadcast], txid: Txid) -> Option<OnchainBroadcastState> {
+    rows.iter()
+        .find(|row| row.txid == txid.to_string())
+        .map(|row| row.state)
+}
+
+#[tokio::test]
+async fn an_accepted_rebroadcast_forgets_the_miss_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 90_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let sent = txid(&send(&wallet, recipient(), 30_000).await);
+    // It never arrived, and the first sync misses it.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Unknown)
+    );
+    // More than a minute later it is sent again, and the server takes it.
+    wallet.age_misses_for_test(61);
+    resent(
+        &wallet
+            .clone()
+            .rebroadcast_transaction(sent.to_string())
+            .await
+            .unwrap(),
+    );
+    assert!(chain.has_tx(sent));
+
+    // The server restarts with an empty mempool. One sync that sees that is one miss.
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Accepted)
+    );
+    assert!(listed(&wallet).await.contains(&sent.to_string()));
+    // And the second, a minute later, drops it as before.
+    wallet.age_misses_for_test(60);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Dropped)
+    );
+}
+
+#[tokio::test]
+async fn a_miss_at_one_server_does_not_count_at_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 90_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let sent = accepted(&send(&wallet, recipient(), 30_000).await);
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Accepted)
+    );
+
+    wallet
+        .clone()
+        .set_electrum_server("tcp://127.0.0.1:60002".into())
+        .await
+        .unwrap();
+    wallet.age_misses_for_test(60);
+    // The first sync at the new server is its first miss.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Accepted)
+    );
+    // Setting the same server again changes nothing: its miss stands.
+    wallet
+        .clone()
+        .set_electrum_server("tcp://127.0.0.1:60002".into())
+        .await
+        .unwrap();
+    wallet.age_misses_for_test(60);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Dropped)
+    );
+}
+
+#[tokio::test]
+async fn a_miss_from_a_clock_that_was_set_back_counts_from_now() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let sent = accepted(&send(&wallet, recipient(), 30_000).await);
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    // The clock goes back an hour: the miss is from a time that has not come yet.
+    wallet.postdate_misses_for_test(3_600);
+    // The sync that sees that is no second miss, and counts the first from now.
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Accepted)
+    );
+    // A minute later, not an hour and a minute, the next one drops it.
+    wallet.age_misses_for_test(60);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state_in(&pending(&wallet).await, sent),
+        Some(OnchainBroadcastState::Dropped)
+    );
+}
+
+#[tokio::test]
+async fn a_child_is_refused_for_a_dropped_parent_only_while_the_parent_can_be_sent_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let parent = accepted(&send(&wallet, recipient(), 30_000).await);
+    // Paid from the parent's change.
+    let child = accepted(&send(&wallet, address_of(0x61), 20_000).await);
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(rows_sorted(&wallet), "dropped:send:1,dropped:send:1");
+
+    // While the parent is a dropped entry, the advice is to send it again first.
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(child.to_string())
+            .await,
+        Err(OnchainWalletError::ParentTransactionDropped {
+            parent_txid: parent.to_string()
+        })
+    );
+    // Dismissed, it cannot be sent again, so the error does not name it.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(parent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        wallet
+            .clone()
+            .rebroadcast_transaction(parent.to_string())
+            .await,
+        Err(OnchainWalletError::TransactionNotFound)
+    );
+    for result in [
+        wallet
+            .clone()
+            .rebroadcast_transaction(child.to_string())
+            .await
+            .map(|_| ()),
+        wallet
+            .clone()
+            .bump_fee_by_rbf(child.to_string(), rate(20))
+            .await
+            .map(|_| ()),
+    ] {
+        assert_eq!(result, Err(OnchainWalletError::InputsAlreadySpent));
+    }
+    // What is left for the child is to dismiss it.
+    wallet
+        .clone()
+        .dismiss_dropped_broadcast(child.to_string())
+        .await
+        .unwrap();
+    assert!(pending(&wallet).await.is_empty());
+}
