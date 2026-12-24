@@ -50,10 +50,25 @@ async fn mine(blocks: u32) {
     rpc("generatetoaddress", json!([blocks, address])).await;
 }
 
-/// Makes sure bitcoind's own wallet can pay.
+/// Makes sure bitcoind's own wallet can pay, on a chain young enough for a block to pay
+/// its miner. Regtest halves the reward every 150 blocks: on an old chain mining adds
+/// blocks and no coins, and a wallet that ran dry needs a new chain.
 async fn fund_bitcoind() {
-    if rpc("getbalance", json!([])).await.as_f64().unwrap_or(0.0) < 1.0 {
+    let young = rpc("getblockcount", json!([])).await.as_u64().unwrap_or(0) < 1_000;
+    if young && rpc("getbalance", json!([])).await.as_f64().unwrap_or(0.0) < 1.0 {
         mine(101).await;
+    }
+}
+
+/// Sends what `wallet` has left back to the node, whose coins the tests share.
+async fn give_back(wallet: &Arc<OnchainWallet>) {
+    let node = node_address().await;
+    let sent = at_the_rate_named(rate(1), |rate| {
+        wallet.clone().send_all_to_address(node.clone(), rate, None)
+    })
+    .await;
+    if sent.is_ok() {
+        mine(1).await;
     }
 }
 
@@ -1501,7 +1516,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     let dir = tempfile::tempdir().unwrap();
     let mnemonic = new_mnemonic();
     let wallet = open(&mnemonic, config(Vec::new()), relay.url.clone(), dir.path()).await;
-    fund_confirmed(&wallet, &[(NativeSegwit, 200_000)]).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 20_000)]).await;
     let funded = wallet.clone().balance().await.unwrap();
 
     // The answer is lost, the transaction arrived.
@@ -1509,7 +1524,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     *relay.cut.lock().unwrap() = Cut::AfterTheServer;
     let result = wallet
         .clone()
-        .send_to_address(recipient.clone(), 40_000, rate(3), None)
+        .send_to_address(recipient.clone(), 4_000, rate(3), None)
         .await
         .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
@@ -1522,7 +1537,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     let fee = rows[0].fee_sats;
     // The wallet counts it meanwhile: its coin is not offered again.
     let counted = wallet.clone().balance().await.unwrap();
-    assert_eq!(counted.total_sats, 200_000 - 40_000 - fee);
+    assert_eq!(counted.total_sats, 20_000 - 4_000 - fee);
     sync_until_rows(&wallet, "the server to list the send", |rows| {
         rows.len() == 1 && rows[0].state == OnchainBroadcastState::Accepted
     })
@@ -1532,9 +1547,9 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     sync_until_rows(&wallet, "the send to confirm", |rows| rows.is_empty()).await;
     assert_eq!(
         wallet.clone().balance().await.unwrap().confirmed_sats,
-        200_000 - 40_000 - fee
+        20_000 - 4_000 - fee
     );
-    assert_eq!(received_at(&recipient).await, 40_000);
+    assert_eq!(received_at(&recipient).await, 4_000);
     let settled = wallet.clone().balance().await.unwrap();
 
     // The request is lost, the transaction never arrived.
@@ -1542,7 +1557,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     *relay.cut.lock().unwrap() = Cut::BeforeTheServer;
     let result = wallet
         .clone()
-        .send_to_address(recipient.clone(), 30_000, rate(3), None)
+        .send_to_address(recipient.clone(), 3_000, rate(3), None)
         .await
         .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
@@ -1551,7 +1566,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
     };
     assert!(mempool_entry(lost).await.is_none());
     let counted = wallet.clone().balance().await.unwrap();
-    assert!(counted.total_sats < settled.total_sats - 30_000);
+    assert!(counted.total_sats < settled.total_sats - 3_000);
     // Right after the attempt a sync keeps it: the server may only be behind.
     wallet.clone().sync().await.unwrap();
     assert_eq!(pending_rows(&wallet).await.len(), 1);
@@ -1602,13 +1617,16 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .unwrap();
     assert!(pending_rows(&wallet).await.is_empty());
 
-    // Lost again, and sent again by hand: the same transaction, now accepted.
+    // Paid again, at the rate the wallet names: a node may still hold the dismissed one,
+    // so the new one pays more than it. Lost again, and sent again by hand.
     *relay.cut.lock().unwrap() = Cut::BeforeTheServer;
-    let result = wallet
-        .clone()
-        .send_to_address(recipient.clone(), 30_000, rate(3), None)
-        .await
-        .unwrap();
+    let result = at_the_rate_named(rate(3), |rate| {
+        wallet
+            .clone()
+            .send_to_address(recipient.clone(), 3_000, rate, None)
+    })
+    .await
+    .unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
     let OnchainSendResult::Unknown { txid: retried, .. } = &result else {
         panic!("not unknown: {result:?}");
@@ -1621,7 +1639,7 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         .unwrap();
     assert_eq!(resent_txid(&again), *retried);
     assert!(mempool_entry(retried).await.is_some());
-    assert_eq!(received_at(&recipient).await, 30_000);
+    assert_eq!(received_at(&recipient).await, 3_000);
     // Sent a third time, the server's "already have it" is a success too.
     let known = wallet
         .clone()
@@ -1634,7 +1652,8 @@ async fn regtest_an_unknown_outcome_is_settled_by_a_sync_both_ways() {
         rows.is_empty()
     })
     .await;
-    assert_eq!(funded.confirmed_sats, 200_000);
+    assert_eq!(funded.confirmed_sats, 20_000);
+    give_back(&wallet).await;
     wallet.stop().await.unwrap();
 }
 
@@ -2178,7 +2197,7 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
         dir.path(),
     )
     .await;
-    fund_confirmed(&wallet, &[(NativeSegwit, 200_000), (NativeSegwit, 150_000)]).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 20_000), (NativeSegwit, 15_000)]).await;
     wallet.set_eviction_grace_for_test(0);
     let recipient = node_address().await;
 
@@ -2187,7 +2206,7 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
     let lost = unknown_txid(
         &wallet
             .clone()
-            .send_to_address(recipient.clone(), 40_000, rate(3), None)
+            .send_to_address(recipient.clone(), 4_000, rate(3), None)
             .await
             .unwrap(),
     );
@@ -2207,11 +2226,13 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
 
     // The follow-up is lost as well: its outcome is not known.
     let follow_up = unknown_txid(
-        &wallet
-            .clone()
-            .send_to_address(recipient.clone(), 30_000, rate(3), None)
-            .await
-            .unwrap(),
+        &at_the_rate_named(rate(3), |rate| {
+            wallet
+                .clone()
+                .send_to_address(recipient.clone(), 3_000, rate, None)
+        })
+        .await
+        .unwrap(),
     );
     let follow_up_hex = relay.last_broadcast.lock().unwrap().clone().unwrap();
     *relay.cut.lock().unwrap() = Cut::Never;
@@ -2219,7 +2240,7 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
     assert_eq!(
         wallet
             .clone()
-            .send_to_address(recipient.clone(), 20_000, rate(3), None)
+            .send_to_address(recipient.clone(), 2_000, rate(3), None)
             .await,
         Err(OnchainWalletError::UnsettledBroadcastPaysAddress {
             txid: follow_up.clone()
@@ -2236,7 +2257,7 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
         &at_the_rate_named(rate(3), |rate| {
             wallet
                 .clone()
-                .send_to_address(recipient.clone(), 20_000, rate, None)
+                .send_to_address(recipient.clone(), 2_000, rate, None)
         })
         .await
         .unwrap(),
@@ -2254,7 +2275,8 @@ async fn regtest_a_follow_up_with_no_outcome_does_not_free_the_address_of_a_drop
     mine(1).await;
     sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
     // The recipient was paid once.
-    assert_eq!(received_at(&recipient).await, 20_000);
+    assert_eq!(received_at(&recipient).await, 2_000);
+    give_back(&wallet).await;
     wallet.stop().await.unwrap();
 }
 
@@ -2643,12 +2665,12 @@ async fn regtest_fifteen_fee_bumps_each_pay_their_rate_and_are_taken_by_the_node
         dir.path(),
     )
     .await;
-    fund_confirmed(&wallet, &[(NativeSegwit, 5_000_000)]).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 30_000)]).await;
     let recipient = node_address().await;
     let mut txid = sent_txid(
         &wallet
             .clone()
-            .send_to_address(recipient.clone(), 50_000, rate(1), None)
+            .send_to_address(recipient.clone(), 5_000, rate(1), None)
             .await
             .unwrap(),
     );
@@ -2682,11 +2704,12 @@ async fn regtest_fifteen_fee_bumps_each_pay_their_rate_and_are_taken_by_the_node
     }
     mine(1).await;
     sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
-    assert_eq!(received_at(&recipient).await, 50_000);
+    assert_eq!(received_at(&recipient).await, 5_000);
     assert_eq!(
         wallet.clone().balance().await.unwrap().total_sats,
-        5_000_000 - 50_000 - last_fee
+        30_000 - 5_000 - last_fee
     );
+    give_back(&wallet).await;
     wallet.stop().await.unwrap();
 }
 
@@ -2705,11 +2728,7 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
         dir.path(),
     )
     .await;
-    fund_confirmed(
-        &wallet,
-        &[(NativeSegwit, 100_000), (NativeSegwit, 5_000_000)],
-    )
-    .await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 10_000), (NativeSegwit, 30_000)]).await;
     wallet.set_eviction_grace_for_test(0);
     let coins = wallet.clone().list_spendable_outputs().await.unwrap();
     let coin = |sats: u64| {
@@ -2723,7 +2742,7 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
     let held = sent_txid(
         &wallet
             .clone()
-            .send_to_address(recipient.clone(), 40_000, rate(2), coin(100_000))
+            .send_to_address(recipient.clone(), 4_000, rate(2), coin(10_000))
             .await
             .unwrap(),
     );
@@ -2732,7 +2751,7 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
     let other = sent_txid(
         &wallet
             .clone()
-            .send_to_address(node_address().await, 1_000_000, rate(2), coin(5_000_000))
+            .send_to_address(node_address().await, 10_000, rate(2), coin(30_000))
             .await
             .unwrap(),
     );
@@ -2750,7 +2769,7 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
         assert_eq!(
             wallet
                 .clone()
-                .send_to_address(recipient.clone(), 500_000, asked, None)
+                .send_to_address(recipient.clone(), 12_000, asked, None)
                 .await,
             Err(OnchainWalletError::InsufficientFunds)
         );
@@ -2772,7 +2791,7 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
         &at_the_rate_named(rate(1), |rate| {
             wallet
                 .clone()
-                .send_to_address(recipient.clone(), 500_000, rate, None)
+                .send_to_address(recipient.clone(), 12_000, rate, None)
         })
         .await
         .unwrap(),
@@ -2784,7 +2803,8 @@ async fn regtest_a_forced_send_adds_no_unconfirmed_coin() {
     relay.hidden.lock().unwrap().clear();
     mine(1).await;
     sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
-    assert_eq!(received_at(&recipient).await, 500_000);
+    assert_eq!(received_at(&recipient).await, 12_000);
+    give_back(&wallet).await;
     wallet.stop().await.unwrap();
 }
 
@@ -2803,13 +2823,13 @@ async fn regtest_a_replacement_pays_for_the_child_of_what_it_replaces() {
         dir.path(),
     )
     .await;
-    fund_confirmed(&wallet, &[(NativeSegwit, 1_000_000)]).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 40_000)]).await;
     wallet.set_eviction_grace_for_test(0);
     let recipient = node_address().await;
     let parent = sent_txid(
         &wallet
             .clone()
-            .send_to_address(recipient.clone(), 40_000, rate(1), None)
+            .send_to_address(recipient.clone(), 4_000, rate(1), None)
             .await
             .unwrap(),
     );
@@ -2858,7 +2878,8 @@ async fn regtest_a_replacement_pays_for_the_child_of_what_it_replaces() {
     relay.hidden.lock().unwrap().clear();
     mine(1).await;
     sync_until_rows(&wallet, "the payment to confirm", |rows| rows.is_empty()).await;
-    assert_eq!(received_at(&recipient).await, 40_000);
+    assert_eq!(received_at(&recipient).await, 4_000);
+    give_back(&wallet).await;
     wallet.stop().await.unwrap();
 }
 
@@ -2875,7 +2896,7 @@ async fn regtest_a_chain_of_twenty_five_is_taken_and_a_twenty_sixth_is_not_built
         dir.path(),
     )
     .await;
-    fund_confirmed(&wallet, &[(NativeSegwit, 2_000_000)]).await;
+    fund_confirmed(&wallet, &[(NativeSegwit, 300_000)]).await;
     let recipient = node_address().await;
     let mut chain = Vec::new();
     for _ in 0..25 {
@@ -2900,7 +2921,7 @@ async fn regtest_a_chain_of_twenty_five_is_taken_and_a_twenty_sixth_is_not_built
         .unwrap()
         .len();
     assert_eq!(broadcasts, 25);
-    for amount in [2_000, 1_000_000] {
+    for amount in [2_000, 150_000] {
         assert_eq!(
             wallet
                 .clone()
@@ -2913,7 +2934,7 @@ async fn regtest_a_chain_of_twenty_five_is_taken_and_a_twenty_sixth_is_not_built
     assert_eq!(
         wallet
             .clone()
-            .send_to_address(recipient.clone(), 3_000_000, rate(2), None)
+            .send_to_address(recipient.clone(), 500_000, rate(2), None)
             .await,
         Err(OnchainWalletError::InsufficientFunds)
     );
