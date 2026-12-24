@@ -1372,9 +1372,10 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
      * dismissed too. The wallet stops counting the transaction and its coins are free
      * again, with the same risk. Any other broadcast is refused.
      *
-     * The earlier transactions of the same payment that this one took the place of are
-     * dismissed with it. The txid of a transaction that is no longer listed but still
-     * counts for its payment, as `DroppedBroadcastPaysAddress` can name one, is accepted.
+     * The other transactions of the same payment on its coins that the app does not
+     * list are dismissed with it, a lost fee bump of it too. One in a block stays. The
+     * txid of a transaction that is no longer listed but still counts for its payment, as
+     * `DroppedBroadcastPaysAddress` can name one, is accepted.
      */
     func dismissDroppedBroadcast(txid: String) async throws 
     
@@ -1942,9 +1943,10 @@ open func calculateTotalFee(address: String, amountSats: UInt64, feeRate: Onchai
      * dismissed too. The wallet stops counting the transaction and its coins are free
      * again, with the same risk. Any other broadcast is refused.
      *
-     * The earlier transactions of the same payment that this one took the place of are
-     * dismissed with it. The txid of a transaction that is no longer listed but still
-     * counts for its payment, as `DroppedBroadcastPaysAddress` can name one, is accepted.
+     * The other transactions of the same payment on its coins that the app does not
+     * list are dismissed with it, a lost fee bump of it too. One in a block stays. The
+     * txid of a transaction that is no longer listed but still counts for its payment, as
+     * `DroppedBroadcastPaysAddress` can name one, is accepted.
      */
 open func dismissDroppedBroadcast(txid: String)async throws   {
     return
@@ -12658,7 +12660,8 @@ public func FfiConverterTypeOnchainWalletStatus_lower(_ value: OnchainWalletStat
 public struct OnchainWalletTransaction {
     public var txid: String
     /**
-     * Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+     * Received minus sent, over the accounts the app has: an account that is only kept
+     * loaded for a stored broadcast is left out. Negative for a payment, fee included.
      */
     public var amountSats: Int64
     /**
@@ -12682,7 +12685,8 @@ public struct OnchainWalletTransaction {
     // declare one manually.
     public init(txid: String, 
         /**
-         * Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+         * Received minus sent, over the accounts the app has: an account that is only kept
+         * loaded for a stored broadcast is left out. Negative for a payment, fee included.
          */amountSats: Int64, 
         /**
          * Known when the wallet knows every input's previous output.
@@ -29559,10 +29563,13 @@ public enum OnchainWalletError: Swift.Error {
     case UneconomicalOutputs
     /**
      * The transaction would spend a coin that a transaction this wallet handed out
-     * earlier spends too, and a node that kept that one takes the new one only at
-     * `min_sat_per_kwu` or more. From every call that builds or quotes a transaction,
-     * not only from a fee bump. The wallet never pays more than the rate it is asked
-     * for: ask again with this rate.
+     * earlier spends too, and a node that kept that one takes the new one only at a
+     * higher rate than the one asked for. `min_sat_per_kwu` is a rate at which the call
+     * makes its transaction: what a node could ask or more, not always the lowest such
+     * rate, and in a wallet with many such transactions one at which the call names a
+     * higher rate again. From every call that builds or quotes a transaction, not only
+     * from a fee bump. The wallet never pays more than the rate it is asked for: ask
+     * again with this rate.
      */
     case ReplacementFeeTooLow(minSatPerKwu: UInt64
     )
@@ -41745,7 +41752,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_calculate_total_fee() != 29266) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 59267) {
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_dismiss_dropped_broadcast() != 41345) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_estimate_fee_rates() != 28422) {
