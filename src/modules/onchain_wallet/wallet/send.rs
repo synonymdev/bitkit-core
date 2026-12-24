@@ -26,7 +26,7 @@ use bdk_wallet::{KeychainKind, LocalOutput};
 use bitcoin::psbt::Psbt;
 use bitcoin::{Address, Amount, FeeRate, OutPoint, ScriptBuf, Transaction, TxOut, Txid};
 
-use super::super::electrum::{needs_reconnect, BroadcastReply, Broadcaster, Listing};
+use super::super::electrum::{needs_reconnect, BroadcastReply, Broadcaster};
 use super::super::errors::OnchainWalletError;
 use super::super::store::{AccountWrite, BroadcastRow, BroadcastWrite, RetiredRow};
 use super::super::types::{
@@ -39,7 +39,7 @@ use super::coins::{CoinClass, Counted};
 use super::rivals::{rate_of, Beside, Rivals};
 use super::select::{self, Candidate};
 use super::{
-    now_secs, output_total, transaction_fee, Aggregate, OnchainWallet, WalletState,
+    now_secs, output_total, transaction_fee, AccountWallet, Aggregate, OnchainWallet, WalletState,
     MAX_DERIVATION_INDEX, MAX_WALLET_OUTPUT_SATS,
 };
 use crate::ffi_guard::{catch_panic, lock_or_recover};
@@ -201,6 +201,23 @@ impl SendBook {
 
     fn release(&mut self, id: u64) {
         self.reserved.retain(|_, holder| *holder != id);
+    }
+
+    /// Whether no transaction is stored.
+    pub(super) fn is_empty(&self) -> bool {
+        self.broadcasts.is_empty() && self.retired.is_empty()
+    }
+
+    /// Whether a stored transaction, tracked or retired, spends a coin of `wallet` or
+    /// pays it. Only that account says where such a transaction stands.
+    pub(super) fn needs(&self, wallet: &AccountWallet) -> bool {
+        self.broadcasts
+            .values()
+            .chain(self.retired.values().map(|retired| &retired.row))
+            .any(|row| {
+                let (sent, received) = wallet.sent_and_received(&row.tx);
+                sent + received > Amount::ZERO
+            })
     }
 
     fn begin_attempt(&mut self, txid: Txid) {
@@ -472,20 +489,18 @@ impl SendBook {
     }
 
     /// The tracked transactions the wallets do not count and that are not marked dropped
-    /// yet, and those no loaded account knows, dropped or not. A sync asks the server
-    /// about each: the wallets' requests say nothing of one that another pending
-    /// transaction of the wallet is in front of, and nothing at all of one whose account
-    /// was unloaded, which only the server's answer settles.
+    /// yet. A sync asks the server about each: the wallets' requests say nothing of one
+    /// that another pending transaction of the wallet is in front of.
     pub(super) fn uncounted(&self, aggregate: &Aggregate) -> Vec<Txid> {
         let view = Counted::new(aggregate);
         self.broadcasts
             .values()
-            .filter(|row| match tx_state(&view, &row.tx) {
-                TxState::Evicted | TxState::Conflicted { confirmed: false } => {
-                    row.state != OnchainBroadcastState::Dropped
-                }
-                TxState::NotKnown => true,
-                _ => false,
+            .filter(|row| row.state != OnchainBroadcastState::Dropped)
+            .filter(|row| {
+                matches!(
+                    tx_state(&view, &row.tx),
+                    TxState::Evicted | TxState::Conflicted { confirmed: false }
+                )
             })
             .map(|row| row.txid)
             .collect()
@@ -577,10 +592,8 @@ enum TxState {
     Conflicted {
         confirmed: bool,
     },
-    /// Known, but dropped from the mempool as far as the wallets know.
+    /// Dropped from the mempool as far as the wallets know.
     Evicted,
-    /// No loaded account has it.
-    NotKnown,
 }
 
 /// The transaction `txid` as any account has it, counted or not.
@@ -644,11 +657,7 @@ fn tx_state_at(view: &Counted<'_>, tx: &Transaction, followed: &mut HashSet<Txid
     if let Some(confirmed) = conflicted {
         return TxState::Conflicted { confirmed };
     }
-    if any_tx(aggregate, txid).is_some() {
-        TxState::Evicted
-    } else {
-        TxState::NotKnown
-    }
+    TxState::Evicted
 }
 
 /// Refuses a transaction the wallets do not count when an input of it is not an output of
@@ -1502,7 +1511,7 @@ impl OnchainWallet {
     ) -> Vec<(OnchainWalletAccount, LocalOutput, CoinClass)> {
         let counted = Counted::new(&state.aggregate);
         let mut coins = Vec::new();
-        for account in state.loaded_accounts() {
+        for account in state.shown_accounts() {
             let Some(wallet) = state.aggregate.wallet(&account) else {
                 continue;
             };
@@ -2617,9 +2626,7 @@ impl OnchainWallet {
                     // a coin of a transaction it descends from.
                     TxState::Conflicted { .. } => Err(OnchainWalletError::InputsAlreadySpent),
                     TxState::Confirmed => Err(OnchainWalletError::TransactionAlreadyConfirmed),
-                    TxState::Pending | TxState::NotKnown => {
-                        Err(OnchainWalletError::TransactionNotFound)
-                    }
+                    TxState::Pending => Err(OnchainWalletError::TransactionNotFound),
                 }
             }
             Err(error) => Err(error),
@@ -2804,7 +2811,10 @@ impl OnchainWallet {
     /// unconfirmed coins of others otherwise: speeding it up is what the caller asked for.
     fn cpfp_inputs(&self, state: &WalletState, parent: Txid) -> Vec<Coin> {
         let mut coins = Vec::new();
-        for (account, wallet) in state.aggregate.wallets() {
+        for account in state.shown_accounts() {
+            let Some(wallet) = state.aggregate.wallet(&account) else {
+                continue;
+            };
             coins.extend(
                 wallet
                     .list_unspent()
@@ -2813,7 +2823,7 @@ impl OnchainWallet {
                             && !output.is_spent
                             && !Self::is_held(state, &output.outpoint)
                     })
-                    .map(|output| Self::coin(state, *account, &output)),
+                    .map(|output| Self::coin(state, account, &output)),
             );
         }
         coins.sort_by_key(|coin| coin.outpoint);
@@ -4009,10 +4019,7 @@ impl OnchainWallet {
                 }
                 Ok((tx, row, false))
             }
-            // Of an account that is not loaded now: the stored transaction is what there
-            // is, and a server says whether it still stands.
-            TxState::NotKnown if row.is_some() => Ok((tx, row, false)),
-            TxState::Evicted | TxState::NotKnown => Err(OnchainWalletError::TransactionNotFound),
+            TxState::Evicted => Err(OnchainWalletError::TransactionNotFound),
         }
     }
 
@@ -4033,10 +4040,7 @@ impl OnchainWallet {
             };
             let mut effects = Vec::new();
             let mut seen = now_secs();
-            // No loaded account knows it: nothing is put back into a wallet, and no
-            // wallet says whether its coins are still there.
-            let unknown = state_of(&state.aggregate, &tx) == TxState::NotKnown;
-            if !counted && !unknown {
+            if !counted {
                 // Back into the wallets, in front of what it replaces: its coins are spent
                 // again before the server sees it.
                 let displaced = before
@@ -4059,7 +4063,7 @@ impl OnchainWallet {
             }
             let unwritten = state.sends.unwritten.len();
             let unreported = state.sends.unreported.len();
-            let stored = if unknown || state_of(&state.aggregate, &tx) == TxState::Pending {
+            let stored = if state_of(&state.aggregate, &tx) == TxState::Pending {
                 Self::commit(state, vec![BroadcastWrite::Put(row)], effects)
             } else {
                 // An input is gone for good: a transaction it came from is.
@@ -4069,7 +4073,7 @@ impl OnchainWallet {
                 // Nothing was sent: as it was before the call.
                 state.sends.unwritten.truncate(unwritten);
                 state.sends.unreported.truncate(unreported);
-                if !counted && !unknown {
+                if !counted {
                     Self::evict(state, txid, seen);
                 }
                 state.sends.broadcasts.insert(txid, before);
@@ -4207,7 +4211,7 @@ impl OnchainWallet {
         &self,
         state: &WalletState,
         planned: &HashMap<Txid, Tracked>,
-        listed: &HashMap<Txid, Option<Listing>>,
+        listed: &HashMap<Txid, Option<bool>>,
         gone: &HashSet<Txid>,
     ) -> HashSet<Txid> {
         let grace = self.eviction_grace_secs.load(Ordering::Acquire);
@@ -4223,7 +4227,7 @@ impl OnchainWallet {
             .collect();
         let mut lost: HashSet<Txid> = settled
             .iter()
-            .filter(|row| listed.get(&row.txid) == Some(&Some(Listing::Missing)))
+            .filter(|row| listed.get(&row.txid) == Some(&Some(false)))
             .map(|row| row.txid)
             .collect();
         loop {
@@ -4233,11 +4237,7 @@ impl OnchainWallet {
             let orphans: Vec<Txid> = settled
                 .iter()
                 .filter(|row| !lost.contains(&row.txid) && gone.contains(&row.txid))
-                .filter(|row| {
-                    !listed
-                        .get(&row.txid)
-                        .is_some_and(|answer| answer.is_some_and(Listing::is_listed))
-                })
+                .filter(|row| listed.get(&row.txid) != Some(&Some(true)))
                 .filter(|row| {
                     planned
                         .get(&row.txid)
@@ -4292,39 +4292,6 @@ impl OnchainWallet {
             }
         }
         twice
-    }
-
-    /// [`Self::settle_broadcasts`] with no word from a server: after the accounts were
-    /// loaded, at opening or when one is added.
-    ///
-    /// Nothing is taken out of an account here. One that was unloaded for a while may
-    /// still count a transaction that syncs dropped meanwhile: its entry is `Unknown`
-    /// again, and since the server missed it before, one more miss drops it.
-    pub(super) fn settle_loaded(&self, state: &mut WalletState) -> Result<(), OnchainWalletError> {
-        let view = Counted::new(&state.aggregate);
-        let dropped_before: Vec<Txid> = state
-            .sends
-            .broadcasts
-            .values()
-            .filter(|row| row.state == OnchainBroadcastState::Dropped && !row.confirmed)
-            .map(|row| row.txid)
-            .filter(|txid| view.is_pending(txid))
-            .collect();
-        for txid in dropped_before {
-            state
-                .sends
-                .missed
-                .entry(txid)
-                .or_insert(Miss { at: 0, tip: 0 });
-        }
-
-        self.settle_broadcasts(
-            state,
-            &HashSet::new(),
-            &HashSet::new(),
-            &HashMap::new(),
-            None,
-        )
     }
 
     /// A stored transaction that is out of the accounts it belongs to goes out of every
@@ -4400,7 +4367,6 @@ impl OnchainWallet {
         state: &mut WalletState,
         observed: &HashSet<Txid>,
         lost: &HashSet<Txid>,
-        looked_up: &HashMap<Txid, Option<Listing>>,
         counted_before: Option<&HashSet<Txid>>,
     ) -> Result<(), OnchainWalletError> {
         let last_seen = |state: &WalletState, txid: Txid| {
@@ -4492,7 +4458,7 @@ impl OnchainWallet {
         loop {
             Self::level_evictions(state);
             drop_unlisted(state);
-            writes = Self::settle_writes(state, observed, lost, looked_up);
+            writes = Self::settle_writes(state, observed, lost);
             let before = state.sends.counted(&state.aggregate);
             for write in &writes {
                 if let BroadcastWrite::Put(row) = write {
@@ -4517,7 +4483,6 @@ impl OnchainWallet {
         state: &WalletState,
         observed: &HashSet<Txid>,
         lost: &HashSet<Txid>,
-        looked_up: &HashMap<Txid, Option<Listing>>,
     ) -> Vec<BroadcastWrite> {
         let view = Counted::new(&state.aggregate);
         let tip = tip_height(&state.aggregate);
@@ -4590,35 +4555,6 @@ impl OnchainWallet {
                         || row.conflicted
                     {
                         next.state = OnchainBroadcastState::Dropped;
-                    }
-                }
-                // Of an account that is not loaded now: no wallet says where it stands,
-                // so the server's answer about it does.
-                TxState::NotKnown => {
-                    next.conflicted = row.conflicted;
-                    match looked_up.get(&row.txid).copied().flatten() {
-                        Some(Listing::Confirmed { height }) => {
-                            if deep(height) {
-                                deleted.insert(row.txid);
-                                writes.push(BroadcastWrite::Delete(row.txid));
-                                continue;
-                            }
-                            next.confirmed = true;
-                            next.conflicted = false;
-                            next.state = OnchainBroadcastState::Accepted;
-                        }
-                        Some(Listing::Pending) => {
-                            next.confirmed = false;
-                            next.conflicted = false;
-                            next.state = OnchainBroadcastState::Accepted;
-                            replaced_by_accepted.extend(state.sends.displaced_by_listed(row));
-                        }
-                        Some(Listing::Missing) | None => {
-                            if lost.contains(&row.txid) {
-                                next.confirmed = false;
-                                next.state = OnchainBroadcastState::Dropped;
-                            }
-                        }
                     }
                 }
             }
@@ -5037,7 +4973,10 @@ impl OnchainWallet {
     /// What a sync does to the stored broadcasts once its updates are applied.
     #[cfg(test)]
     pub(in super::super) fn settle_for_test(&self) {
-        self.with_state(|state| self.settle_loaded(state)).unwrap();
+        self.with_state(|state| {
+            self.settle_broadcasts(state, &HashSet::new(), &HashSet::new(), None)
+        })
+        .unwrap();
     }
 
     /// Where the change goes among `places`: anywhere, so that its place says nothing

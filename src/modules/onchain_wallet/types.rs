@@ -20,6 +20,13 @@ pub enum OnchainAddressType {
 }
 
 impl OnchainAddressType {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Legacy,
+        Self::NestedSegwit,
+        Self::NativeSegwit,
+        Self::Taproot,
+    ];
+
     pub(super) fn bip_purpose(self) -> u32 {
         match self {
             OnchainAddressType::Legacy => 44,

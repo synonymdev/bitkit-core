@@ -20,7 +20,9 @@ use once_cell::sync::Lazy;
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
 
 use super::errors::OnchainWalletError;
-use super::types::{OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount};
+use super::types::{
+    OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
+};
 use crate::ffi_guard::lock_or_recover;
 
 pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
@@ -411,6 +413,32 @@ impl Store {
     fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
         // A panic under this lock leaves at most a rolled-back transaction behind.
         lock_or_recover(&self.connection, "onchain wallet store")
+    }
+
+    /// Every account the store has data of.
+    pub(super) fn accounts(&self) -> Result<Vec<OnchainWalletAccount>, OnchainWalletError> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT address_type, account_index FROM accounts ORDER BY id")
+            .map_err(sql_error)?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, u32>(1)?))
+            })
+            .map_err(sql_error)?;
+        let mut accounts = Vec::new();
+        for row in rows {
+            let (name, account_index) = row.map_err(sql_error)?;
+            let address_type = OnchainAddressType::ALL
+                .into_iter()
+                .find(|address_type| address_type.storage_name() == name)
+                .ok_or_else(|| OnchainWalletError::corrupt("stored account of an unknown type"))?;
+            accounts.push(OnchainWalletAccount {
+                address_type,
+                account_index,
+            });
+        }
+        Ok(accounts)
     }
 
     /// The account's row, created when it is new.
