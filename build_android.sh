@@ -62,6 +62,7 @@ fi
 # Set OpenSSL environment variables
 export OPENSSL_STATIC=1
 export OPENSSL_NO_VENDOR=0
+export SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}"
 export CARGO_PROFILE_RELEASE_DEBUG=2
 export CARGO_PROFILE_RELEASE_STRIP=false
 
