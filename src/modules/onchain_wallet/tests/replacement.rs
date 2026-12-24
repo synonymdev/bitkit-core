@@ -1452,6 +1452,34 @@ async fn unconfirmed_change_is_not_added_beside_a_rival_that_did_not_spend_it() 
             .err(),
         Some(OnchainWalletError::InsufficientFunds)
     );
+    // The quote says the same: a send of everything delivers more than the amount, and
+    // its fee is not the fee of this payment.
+    let all = wallet
+        .clone()
+        .quote_send_all(address_of(0x43), rate(5), None)
+        .await
+        .unwrap();
+    assert!(all.recipient_amount_sats > 1_000_000);
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(address_of(0x43), 1_000_000, rate(5), None)
+            .await,
+        Err(OnchainWalletError::InsufficientFunds)
+    );
+    // An amount above what a send of everything delivers costs what that costs.
+    assert_eq!(
+        wallet
+            .clone()
+            .calculate_total_fee(
+                address_of(0x43),
+                all.recipient_amount_sats + 1,
+                rate(5),
+                None
+            )
+            .await,
+        Ok(all.fee_sats)
+    );
     // An amount the change pays is paid from it alone.
     let prepared = wallet
         .clone()

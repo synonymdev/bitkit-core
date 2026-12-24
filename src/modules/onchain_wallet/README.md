@@ -224,8 +224,9 @@ One case differs, as it did in ldk-node, whose callers rely on it: for an amount
 spendable balance covers but not with its fee on top, `calculate_total_fee` without
 `utxos_to_spend` returns the fee of sending everything, where the send fails with
 `InsufficientFunds`. An app that shows a fee for "the whole balance" before it knows the
-fee gets a number this way; send it with `send_all_to_address`. Every other failure of the
-send is the failure of the quote.
+fee gets a number this way; send it with `send_all_to_address`. This holds for amounts
+above what a send of everything delivers at that rate. Every other failure of the send is
+the failure of the quote.
 
 Nodes relay a transaction with at most 24 unconfirmed transactions before it, and at most
 25 in a row from one unconfirmed transaction. A payment leaves out a coin that would take
