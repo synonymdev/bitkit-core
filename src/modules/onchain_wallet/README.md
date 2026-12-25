@@ -188,7 +188,8 @@ if let last = events.last { try await wallet.acknowledgeEvents(upToId: last.id) 
   succeeds stores both. One event can repeat: when the app ends while a send's first
   broadcast waits for its answer, the next start tells that transaction (`Received`, and
   `Replaced` for what it replaced, down a chain of such bumps) at every start until a sync or an answer settles its
-  row. Events are never lost, so apply them in a way that holds when repeated:
+  row. So does a transaction of another device after a refused fee bump, when a sync missed it
+  and its one rebroadcast from here got no answer. Events are never lost, so apply them in a way that holds when repeated:
   `apply_onchain_wallet_events` of the activity module does.
 - Apply events with one reader at a time, in the order they are read. A single old event
   applied after a later one can undo it: an old `Received` after a `Confirmed` leaves the
