@@ -856,9 +856,10 @@ impl OnchainWallet {
             row.attempts = row.attempts.saturating_add(1);
             row.last_attempt_at = now_secs();
             // Whatever the answer, it may be at the server from here on: a sync that
-            // missed it before says nothing any more.
+            // missed it before says nothing any more. That one did say that the server no
+            // longer had it, so it is not accepted until it is listed or accepted again.
             row.missed_at = None;
-            if row.state == OnchainBroadcastState::Dropped {
+            if row.state == OnchainBroadcastState::Dropped || before.missed_at.is_some() {
                 row.state = OnchainBroadcastState::Unknown;
             }
             let unwritten = state.sends.unwritten.len();
