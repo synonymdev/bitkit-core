@@ -19,7 +19,7 @@ pub struct LegacyPaykitPaymentAttempt {
     pub asset: String,
     pub admitted_at: String,
     pub outcome: LegacyPaykitPaymentOutcome,
-    /// Whether an Allowance paid it, without the user confirming.
+    /// Whether an Allowance started it, not the user.
     pub is_automatic: bool,
     /// What the payee wrote the request is for, or the name of the subscription.
     pub note: Option<String>,

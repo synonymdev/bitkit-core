@@ -67,7 +67,7 @@ pub struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
-    /// Whether an Allowance paid it. The only other mode is manual.
+    /// Whether an Allowance started it. The only other mode is manual.
     pub fn is_automatic(&self) -> bool {
         self.mode == 0
     }

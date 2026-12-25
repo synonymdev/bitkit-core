@@ -7795,7 +7795,7 @@ public struct LegacyPaykitPaymentAttempt {
     public var admittedAt: String
     public var outcome: LegacyPaykitPaymentOutcome
     /**
-     * Whether an Allowance paid it, without the user confirming.
+     * Whether an Allowance started it, not the user.
      */
     public var isAutomatic: Bool
     /**
@@ -7810,7 +7810,7 @@ public struct LegacyPaykitPaymentAttempt {
          * Local accounting identifier. It does not establish a wallet transaction match.
          */attemptId: String, amount: String, asset: String, admittedAt: String, outcome: LegacyPaykitPaymentOutcome, 
         /**
-         * Whether an Allowance paid it, without the user confirming.
+         * Whether an Allowance started it, not the user.
          */isAutomatic: Bool, 
         /**
          * What the payee wrote the request is for, or the name of the subscription.

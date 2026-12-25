@@ -102,11 +102,8 @@ pub(in super::super) fn read(
         values(state.contacts, |r| r.public_key)?,
         state.accounting,
         receipts,
-        state
-            .requests_sent
-            .0
-            .into_iter()
-            .chain(state.requests_received.0),
+        state.requests_sent.0,
+        state.requests_received.0,
         owner,
     )
 }

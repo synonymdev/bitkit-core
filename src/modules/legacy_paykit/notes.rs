@@ -1,5 +1,5 @@
 //! What a payee wrote about the requests behind the attempts and receipts.
-use std::collections::{hash_map::Entry, HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde::Deserialize;
 
@@ -9,8 +9,12 @@ use super::{archive::Request, LegacyPaykitPaymentAttempt, LegacyPaykitReceipt};
 const MAX_CHARS: usize = 256;
 
 #[derive(Deserialize)]
-struct Event {
+struct Id {
     payment_request_id: String,
+}
+
+#[derive(Deserialize)]
+struct Event {
     request: Terms,
 }
 
@@ -24,50 +28,77 @@ struct Metadata {
     note: Option<String>,
 }
 
-/// A request that can't be read, or that came in two versions, has no note.
-pub(super) fn add<'a>(
-    requests: impl Iterator<Item = Request<'a>>,
+/// The counterparty and the request of an attempt or receipt, and its note.
+type Row<'a> = (&'a str, &'a str, &'a mut Option<String>);
+
+/// An attempt and a payee's receipt take the note of a request that was
+/// received, a receipt made here that of one that was sent.
+pub(super) fn add(
+    sent: Vec<Request<'_>>,
+    received: Vec<Request<'_>>,
     attempts: &mut [LegacyPaykitPaymentAttempt],
     receipts: &mut [LegacyPaykitReceipt],
 ) {
-    let wanted: HashSet<(&str, &str)> = attempts
-        .iter()
-        .map(|a| (a.counterparty.as_str(), a.payment_request_id.as_str()))
-        .chain(receipts.iter().filter_map(|r| {
-            let id = r.payment_request_id.as_deref()?;
-            Some((r.counterparty.as_str(), id))
-        }))
+    let mut paid: Vec<Row> = attempts
+        .iter_mut()
+        .map(|a| {
+            (
+                a.counterparty.as_str(),
+                a.payment_request_id.as_str(),
+                &mut a.note,
+            )
+        })
         .collect();
-    let mut found = HashMap::new();
-    for Request { peer, json } in requests {
-        let Ok(event) = serde_json::from_str::<Event>(json) else {
+    let mut issued = Vec::new();
+    for receipt in receipts {
+        let Some(id) = receipt.payment_request_id.as_deref() else {
             continue;
         };
-        if !wanted.contains(&(peer, event.payment_request_id.as_str())) {
+        let row = (receipt.counterparty.as_str(), id, &mut receipt.note);
+        if receipt.prepared_locally {
+            issued.push(row);
+        } else {
+            paid.push(row);
+        }
+    }
+    fill(received, paid);
+    fill(sent, issued);
+}
+
+/// A request that can't be read, or that came in two versions, has no note.
+fn fill(requests: Vec<Request<'_>>, rows: Vec<Row<'_>>) {
+    let index: HashMap<_, _> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, (peer, id, _))| ((*peer, *id), i))
+        .collect();
+    let mut found = vec![None; rows.len()];
+    for Request { peer, json } in requests {
+        let Ok(Id { payment_request_id }) = serde_json::from_str(json) else {
             continue;
-        }
-        match found.entry((peer, event.payment_request_id)) {
-            Entry::Vacant(entry) => {
-                entry.insert((json, event.request.metadata.note.and_then(shown)));
-            }
+        };
+        let Some(&i) = index.get(&(peer, payment_request_id.as_str())) else {
+            continue;
+        };
+        match &mut found[i] {
+            None => found[i] = Some((json, note(json))),
             // A peer sends a request again as it was until it is confirmed.
-            Entry::Occupied(mut entry) if entry.get().0 != json => entry.get_mut().1 = None,
-            Entry::Occupied(_) => {}
+            Some((first, note)) if *first != json => *note = None,
+            Some(_) => {}
         }
     }
-    let note = |peer: &str, id: &str| found.get(&(peer, id.to_owned()))?.1.clone();
-    for attempt in attempts {
-        attempt.note = note(&attempt.counterparty, &attempt.payment_request_id);
-    }
-    for receipt in receipts {
-        let id = receipt.payment_request_id.as_deref();
-        receipt.note = id.and_then(|id| note(&receipt.counterparty, id));
+    for (peer, id, note) in rows {
+        *note = found[index[&(peer, id)]]
+            .as_ref()
+            .and_then(|(_, note)| note.clone());
     }
 }
 
-/// The note on one line, `None` when it says nothing.
-fn shown(note: String) -> Option<String> {
-    let line = note.replace(char::is_control, " ");
+/// The note on one line, `None` when there is none or it says nothing.
+fn note(json: &str) -> Option<String> {
+    let event: Event = serde_json::from_str(json).ok()?;
+    let is_break = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    let line = event.request.metadata.note?.replace(is_break, " ");
     let line: String = line.trim().chars().take(MAX_CHARS).collect();
     (!line.is_empty()).then_some(line)
 }
@@ -84,13 +115,8 @@ mod tests {
         format!(r#"{{"payment_request_id":"{id}","request":{{"metadata":{metadata}}}}}"#)
     }
 
-    /// The note of a payment for `REQUEST` when `PEER` sent these messages.
-    fn note(messages: &[&str]) -> Option<String> {
-        note_from(PEER, messages)
-    }
-
-    fn note_from(peer: &str, messages: &[&str]) -> Option<String> {
-        let mut attempts = [LegacyPaykitPaymentAttempt {
+    fn attempt() -> LegacyPaykitPaymentAttempt {
+        LegacyPaykitPaymentAttempt {
             counterparty: PEER.into(),
             payment_request_id: REQUEST.into(),
             period_starts_at: None,
@@ -102,9 +128,39 @@ mod tests {
             outcome: LegacyPaykitPaymentOutcome::Succeeded,
             is_automatic: false,
             note: None,
-        }];
-        let requests = messages.iter().map(|json| Request { peer, json });
-        add(requests, &mut attempts, &mut []);
+        }
+    }
+
+    fn receipt(prepared_locally: bool) -> LegacyPaykitReceipt {
+        LegacyPaykitReceipt {
+            counterparty: PEER.into(),
+            app_id: "bitkit".into(),
+            receipt_id: "receipt".into(),
+            payment_reference: "reference".into(),
+            payment_request_id: Some(REQUEST.into()),
+            period_starts_at: None,
+            period_ends_at: None,
+            payment_endpoint_identifier: None,
+            amount: None,
+            asset: None,
+            prepared_locally,
+            recorded_at: "2026-06-22T12:00:00Z".into(),
+            note: None,
+        }
+    }
+
+    fn requests<'a>(peer: &'a str, messages: &[&'a str]) -> Vec<Request<'a>> {
+        messages.iter().map(|json| Request { peer, json }).collect()
+    }
+
+    /// The note of a payment for `REQUEST` when `PEER` sent these messages.
+    fn note(messages: &[&str]) -> Option<String> {
+        note_from(PEER, messages)
+    }
+
+    fn note_from(peer: &str, messages: &[&str]) -> Option<String> {
+        let mut attempts = [attempt()];
+        add(vec![], requests(peer, messages), &mut attempts, &mut []);
         attempts[0].note.take()
     }
 
@@ -115,6 +171,10 @@ mod tests {
         for (metadata, expected) in [
             (r#"{"note":"Lunch"}"#, Some("Lunch")),
             (r#"{"note":" Lunch\nand tea\t"}"#, Some("Lunch and tea")),
+            (
+                r#"{"note":"Lunch\u2028and\u2029tea"}"#,
+                Some("Lunch and tea"),
+            ),
             (long_note.as_str(), Some(&long["é".len()..])),
             (r#"{"note":" \n"}"#, None),
             (r#"{"note":7}"#, None),
@@ -130,9 +190,8 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_paykit_note_needs_one_readable_request_of_the_same_peer() {
+    fn test_legacy_paykit_note_needs_a_request_of_the_same_peer() {
         let lunch = request(REQUEST, r#"{"note":"Lunch"}"#);
-        let dinner = request(REQUEST, r#"{"note":"Dinner"}"#);
         let other = request(
             "aaaabbbb-1111-4222-8333-000000000002",
             r#"{"note":"Other"}"#,
@@ -144,7 +203,45 @@ mod tests {
             note(&["not JSON", &lunch, &other, &lunch]).as_deref(),
             Some("Lunch")
         );
-        assert_eq!(note(&[&lunch, &dinner]), None);
-        assert_eq!(note(&[&lunch, &dinner, &lunch]), None);
+    }
+
+    #[test]
+    fn test_legacy_paykit_request_in_two_versions_has_no_note() {
+        let lunch = request(REQUEST, r#"{"note":"Lunch"}"#);
+        let bare = format!(r#"{{"payment_request_id":"{REQUEST}","request":{{}}}}"#);
+        for other in [
+            request(REQUEST, r#"{"note":"Dinner"}"#),
+            request(REQUEST, r#"{"note":7}"#),
+            request(REQUEST, "{}"),
+            bare,
+        ] {
+            assert_eq!(note(&[&lunch, &other]), None, "{other}");
+            assert_eq!(note(&[&other, &lunch]), None, "{other}");
+            assert_eq!(note(&[&other, &lunch, &lunch]), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn test_legacy_paykit_note_comes_from_the_side_that_asked() {
+        let lunch = request(REQUEST, r#"{"note":"Lunch"}"#);
+        let rent = request(REQUEST, r#"{"note":"Rent"}"#);
+        let (sent, received) = ([rent.as_str()], [lunch.as_str()]);
+        for (sent, received, issued_note, paid_note) in [
+            (&sent[..], &[][..], Some("Rent"), None),
+            (&[], &received, None, Some("Lunch")),
+            (&sent, &received, Some("Rent"), Some("Lunch")),
+        ] {
+            let mut attempts = [attempt()];
+            let mut receipts = [receipt(false), receipt(true)];
+            add(
+                requests(PEER, sent),
+                requests(PEER, received),
+                &mut attempts,
+                &mut receipts,
+            );
+            assert_eq!(attempts[0].note.as_deref(), paid_note);
+            assert_eq!(receipts[0].note.as_deref(), paid_note);
+            assert_eq!(receipts[1].note.as_deref(), issued_note);
+        }
     }
 }

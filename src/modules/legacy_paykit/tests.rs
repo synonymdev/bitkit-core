@@ -139,7 +139,35 @@ fn test_legacy_paykit_unknown_mode_is_no_automatic_payment() {
     assert_eq!(bytes[mode], 0);
     bytes[mode] = 2;
     let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into()).unwrap();
-    assert!(backup.payment_attempts.iter().all(|a| !a.is_automatic));
+    let [_, _, changed] = &backup.payment_attempts[..] else {
+        panic!("expected three attempts")
+    };
+    assert_eq!(changed.attempt_id.as_bytes(), attempt);
+    assert!(!changed.is_automatic);
+    assert_eq!(changed.note.as_deref(), Some("Coffee club"));
+}
+
+#[test]
+fn test_legacy_paykit_malformed_request_has_no_note() {
+    let mut bytes = hex::decode(NOTES).unwrap();
+    let after = |text: &[u8], from: usize, bytes: &[u8]| {
+        let found = bytes[from..].windows(text.len()).position(|w| w == text);
+        from + found.unwrap() + text.len()
+    };
+    // The kind follows the message twice, and then whether it was valid.
+    let kind = b"paykit.payment_request";
+    let message = after(b"Lunch last week", 0, &bytes);
+    let first = after(kind, message, &bytes);
+    let status = after(kind, first, &bytes);
+    assert_eq!(bytes[status], 0);
+    bytes[status] = 1;
+    let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into()).unwrap();
+    assert_eq!(backup.payment_attempts[0].note, None);
+    assert_eq!(backup.receipts[0].note, None);
+    assert_eq!(
+        backup.payment_attempts[2].note.as_deref(),
+        Some("Coffee club")
+    );
 }
 
 fn modified_backup(

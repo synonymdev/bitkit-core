@@ -58,7 +58,8 @@ impl<'a> From<Outbound<'a>> for Option<Request<'a>> {
 
 impl<'a> From<Incoming<'a>> for Option<Request<'a>> {
     fn from(message: Incoming<'a>) -> Self {
-        (message.kind == Some(REQUEST)).then_some(Request {
+        let is_valid = matches!(message.status, ParseStatus::Valid);
+        (is_valid && message.kind == Some(REQUEST)).then_some(Request {
             peer: message.peer,
             json: message.json,
         })
@@ -104,7 +105,7 @@ pub struct Incoming<'a> {
     kind: Option<&'a str>,
     _app: Option<&'a str>,
     _known_kind: Option<&'a str>,
-    _status: ParseStatus,
+    status: ParseStatus,
     _error: Option<&'a str>,
     _received: &'a str,
 }
