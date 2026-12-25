@@ -548,7 +548,7 @@ impl ActivityDB {
         Ok(())
     }
 
-    fn normalize_wallet_id(wallet_id: &str) -> Result<String, ActivityError> {
+    pub(super) fn normalize_wallet_id(wallet_id: &str) -> Result<String, ActivityError> {
         let wallet_id = wallet_id.trim();
         if wallet_id.is_empty() {
             return Err(ActivityError::InvalidActivity {
@@ -1198,192 +1198,8 @@ impl ActivityDB {
                 error_details: format!("Failed to start transaction: {}", e),
             })?;
 
-        {
-            let mut stmt_act = tx
-                .prepare(
-                    // Preserve user / first-seen state across watcher refreshes:
-                    // - keep the existing contact when the incoming one is NULL
-                    //   (COALESCE), so a refresh can't wipe a user-set contact;
-                    // - keep the existing timestamp while the tx is still
-                    //   unconfirmed (?6 = confirmed), so a pending activity's
-                    //   first-seen time doesn't churn; snap to the new (block)
-                    //   timestamp once it confirms.
-                    "INSERT INTO activities (
-                    id, wallet_id, activity_type, tx_type, timestamp, contact
-                ) VALUES (
-                    ?1, ?2, 'onchain', ?3, ?4, ?5
-                )
-                ON CONFLICT(wallet_id, id) DO UPDATE SET
-                    activity_type = excluded.activity_type,
-                    tx_type = excluded.tx_type,
-                    timestamp = CASE WHEN ?6 THEN excluded.timestamp ELSE timestamp END,
-                    contact = COALESCE(excluded.contact, contact)",
-                )
-                .map_err(|e| ActivityError::DataError {
-                    error_details: format!("Failed to prepare activities statement: {}", e),
-                })?;
-            let mut stmt_onchain = tx
-                .prepare(
-                    "INSERT INTO onchain_activity (
-                    wallet_id, id, tx_id, address, confirmed, value, fee, fee_rate, is_boosted,
-                    boost_tx_ids, is_transfer, does_exist, confirm_timestamp,
-                    channel_id, transfer_tx_id
-                ) VALUES (
-                    ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
-                )
-                ON CONFLICT(wallet_id, id) DO UPDATE SET
-                    tx_id = excluded.tx_id,
-                    address = excluded.address,
-                    confirmed = excluded.confirmed,
-                    value = excluded.value,
-                    fee = excluded.fee,
-                    fee_rate = CASE WHEN ?16 AND onchain_activity.fee_rate > 0 THEN onchain_activity.fee_rate ELSE excluded.fee_rate END,
-                    is_boosted = excluded.is_boosted,
-                    boost_tx_ids = excluded.boost_tx_ids,
-                    is_transfer = excluded.is_transfer,
-                    does_exist = excluded.does_exist,
-                    confirm_timestamp = excluded.confirm_timestamp,
-                    channel_id = excluded.channel_id,
-                    transfer_tx_id = excluded.transfer_tx_id",
-                )
-                .map_err(|e| ActivityError::DataError {
-                    error_details: format!("Failed to prepare onchain statement: {}", e),
-                })?;
-
-            for activity in activities {
-                if activity.id.is_empty() {
-                    return Err(ActivityError::DataError {
-                        error_details: "Activity ID cannot be empty".to_string(),
-                    });
-                }
-                let wallet_id = Self::normalize_wallet_id(&activity.wallet_id)?;
-                let activity_id = if preserve_fee_rate {
-                    if activity.tx_id.trim().is_empty() {
-                        return Err(ActivityError::InvalidActivity {
-                            error_details: "Sync activity txid must not be blank".to_string(),
-                        });
-                    }
-                    tx.query_row(
-                        "SELECT id FROM onchain_activity WHERE wallet_id = ?1 AND tx_id = ?2",
-                        rusqlite::params![&wallet_id, &activity.tx_id],
-                        |row| row.get::<_, String>(0),
-                    )
-                    .optional()
-                    .map_err(|e| ActivityError::RetrievalError {
-                        error_details: format!("Failed to resolve sync activity: {}", e),
-                    })?
-                    .unwrap_or_else(|| activity.id.clone())
-                } else {
-                    activity.id.clone()
-                };
-
-                if preserve_fee_rate {
-                    let existing = tx
-                        .query_row(
-                            "SELECT a.activity_type, o.tx_id FROM activities a
-                         LEFT JOIN onchain_activity o ON a.wallet_id = o.wallet_id AND a.id = o.id
-                         WHERE a.wallet_id = ?1 AND a.id = ?2",
-                            rusqlite::params![&wallet_id, &activity_id],
-                            |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
-                        )
-                        .optional()
-                        .map_err(|e| ActivityError::RetrievalError {
-                            error_details: format!(
-                                "Failed to validate sync activity identity: {}",
-                                e
-                            ),
-                        })?;
-                    if existing.is_some_and(|(kind, txid)| {
-                        kind != "onchain" || txid.as_deref() != Some(&activity.tx_id)
-                    }) {
-                        return Err(ActivityError::InvalidActivity {
-                            error_details: "Sync activity id belongs to a different transaction"
-                                .to_string(),
-                        });
-                    }
-                }
-
-                let is_new_activity = tx
-                    .query_row(
-                        "SELECT 1 FROM onchain_activity WHERE wallet_id = ?1 AND id = ?2",
-                        rusqlite::params![&wallet_id, &activity_id],
-                        |_| Ok(()),
-                    )
-                    .optional()
-                    .map_err(|e| ActivityError::RetrievalError {
-                        error_details: format!("Failed to check existing activity: {}", e),
-                    })?
-                    .is_none();
-
-                stmt_act
-                    .execute((
-                        &activity_id,
-                        &wallet_id,
-                        Self::payment_type_to_string(&activity.tx_type),
-                        activity.timestamp,
-                        &activity.contact,
-                        activity.confirmed,
-                    ))
-                    .map_err(|e| ActivityError::InsertError {
-                        error_details: format!("Failed to upsert activities: {}", e),
-                    })?;
-
-                let boost_tx_ids_str = activity.boost_tx_ids.join(",");
-                stmt_onchain
-                    .execute(rusqlite::params![
-                        &wallet_id,
-                        &activity_id,
-                        &activity.tx_id,
-                        &activity.address,
-                        activity.confirmed,
-                        activity.value,
-                        activity.fee,
-                        activity.fee_rate,
-                        activity.is_boosted,
-                        &boost_tx_ids_str,
-                        activity.is_transfer,
-                        activity.does_exist,
-                        activity.confirm_timestamp,
-                        &activity.channel_id,
-                        &activity.transfer_tx_id,
-                        preserve_fee_rate,
-                    ])
-                    .map_err(|e| ActivityError::InsertError {
-                        error_details: format!("Failed to upsert onchain_activity: {}", e),
-                    })?;
-
-                // A receive takes its row in this transaction, so the row is taken exactly when the activity is first
-                // stored; a sync write also takes a sent row here to keep its fee rate.
-                if preserve_fee_rate || activity.tx_type == PaymentType::Received {
-                    let found = if activity.tx_type == PaymentType::Received {
-                        Self::find_receive_metadata_in_connection(
-                            &tx,
-                            &wallet_id,
-                            activity,
-                            &activity_id,
-                            is_new_activity,
-                        )?
-                    } else {
-                        Self::get_pre_activity_metadata_in_connection(
-                            &tx,
-                            &wallet_id,
-                            &activity.tx_id,
-                            false,
-                        )?
-                        .map(|metadata| (activity.tx_id.clone(), false, metadata))
-                    };
-                    if let Some((search_key, search_by_address, metadata)) = found {
-                        Self::transfer_pre_activity_metadata_in_transaction(
-                            &tx,
-                            &wallet_id,
-                            &search_key,
-                            &activity_id,
-                            search_by_address,
-                            metadata,
-                        )?;
-                    }
-                }
-            }
+        for activity in activities {
+            Self::upsert_onchain_in_transaction(&tx, activity, preserve_fee_rate)?;
         }
 
         tx.commit().map_err(|e| ActivityError::DataError {
@@ -1399,6 +1215,197 @@ impl ActivityDB {
         }
 
         Ok(())
+    }
+
+    /// Stores one on-chain activity inside `tx`, as [`Self::upsert_onchain_activities`] and
+    /// [`Self::upsert_onchain_activity_preserving_fee_rate`] do. Returns whether the activity
+    /// is new.
+    pub(super) fn upsert_onchain_in_transaction(
+        tx: &Transaction<'_>,
+        activity: &OnchainActivity,
+        preserve_fee_rate: bool,
+    ) -> Result<bool, ActivityError> {
+        let mut stmt_act = tx
+            .prepare_cached(
+                // Preserve user / first-seen state across watcher refreshes:
+                // - keep the existing contact when the incoming one is NULL
+                //   (COALESCE), so a refresh can't wipe a user-set contact;
+                // - keep the existing timestamp while the tx is still
+                //   unconfirmed (?6 = confirmed), so a pending activity's
+                //   first-seen time doesn't churn; snap to the new (block)
+                //   timestamp once it confirms.
+                "INSERT INTO activities (
+                id, wallet_id, activity_type, tx_type, timestamp, contact
+            ) VALUES (
+                ?1, ?2, 'onchain', ?3, ?4, ?5
+            )
+            ON CONFLICT(wallet_id, id) DO UPDATE SET
+                activity_type = excluded.activity_type,
+                tx_type = excluded.tx_type,
+                timestamp = CASE WHEN ?6 THEN excluded.timestamp ELSE timestamp END,
+                contact = COALESCE(excluded.contact, contact)",
+            )
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to prepare activities statement: {}", e),
+            })?;
+        let mut stmt_onchain = tx
+            .prepare_cached(
+                "INSERT INTO onchain_activity (
+                wallet_id, id, tx_id, address, confirmed, value, fee, fee_rate, is_boosted,
+                boost_tx_ids, is_transfer, does_exist, confirm_timestamp,
+                channel_id, transfer_tx_id
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+            )
+            ON CONFLICT(wallet_id, id) DO UPDATE SET
+                tx_id = excluded.tx_id,
+                address = excluded.address,
+                confirmed = excluded.confirmed,
+                value = excluded.value,
+                fee = excluded.fee,
+                fee_rate = CASE WHEN ?16 AND onchain_activity.fee_rate > 0 THEN onchain_activity.fee_rate ELSE excluded.fee_rate END,
+                is_boosted = excluded.is_boosted,
+                boost_tx_ids = excluded.boost_tx_ids,
+                is_transfer = excluded.is_transfer,
+                does_exist = excluded.does_exist,
+                confirm_timestamp = excluded.confirm_timestamp,
+                channel_id = excluded.channel_id,
+                transfer_tx_id = excluded.transfer_tx_id",
+            )
+            .map_err(|e| ActivityError::DataError {
+                error_details: format!("Failed to prepare onchain statement: {}", e),
+            })?;
+
+        if activity.id.is_empty() {
+            return Err(ActivityError::DataError {
+                error_details: "Activity ID cannot be empty".to_string(),
+            });
+        }
+        let wallet_id = Self::normalize_wallet_id(&activity.wallet_id)?;
+        let activity_id = if preserve_fee_rate {
+            if activity.tx_id.trim().is_empty() {
+                return Err(ActivityError::InvalidActivity {
+                    error_details: "Sync activity txid must not be blank".to_string(),
+                });
+            }
+            tx.query_row(
+                "SELECT id FROM onchain_activity WHERE wallet_id = ?1 AND tx_id = ?2",
+                rusqlite::params![&wallet_id, &activity.tx_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| ActivityError::RetrievalError {
+                error_details: format!("Failed to resolve sync activity: {}", e),
+            })?
+            .unwrap_or_else(|| activity.id.clone())
+        } else {
+            activity.id.clone()
+        };
+
+        if preserve_fee_rate {
+            let existing = tx
+                .query_row(
+                    "SELECT a.activity_type, o.tx_id FROM activities a
+                 LEFT JOIN onchain_activity o ON a.wallet_id = o.wallet_id AND a.id = o.id
+                 WHERE a.wallet_id = ?1 AND a.id = ?2",
+                    rusqlite::params![&wallet_id, &activity_id],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
+                )
+                .optional()
+                .map_err(|e| ActivityError::RetrievalError {
+                    error_details: format!("Failed to validate sync activity identity: {}", e),
+                })?;
+            if existing.is_some_and(|(kind, txid)| {
+                kind != "onchain" || txid.as_deref() != Some(&activity.tx_id)
+            }) {
+                return Err(ActivityError::InvalidActivity {
+                    error_details: "Sync activity id belongs to a different transaction"
+                        .to_string(),
+                });
+            }
+        }
+
+        let is_new_activity = tx
+            .query_row(
+                "SELECT 1 FROM onchain_activity WHERE wallet_id = ?1 AND id = ?2",
+                rusqlite::params![&wallet_id, &activity_id],
+                |_| Ok(()),
+            )
+            .optional()
+            .map_err(|e| ActivityError::RetrievalError {
+                error_details: format!("Failed to check existing activity: {}", e),
+            })?
+            .is_none();
+
+        stmt_act
+            .execute((
+                &activity_id,
+                &wallet_id,
+                Self::payment_type_to_string(&activity.tx_type),
+                activity.timestamp,
+                &activity.contact,
+                activity.confirmed,
+            ))
+            .map_err(|e| ActivityError::InsertError {
+                error_details: format!("Failed to upsert activities: {}", e),
+            })?;
+
+        let boost_tx_ids_str = activity.boost_tx_ids.join(",");
+        stmt_onchain
+            .execute(rusqlite::params![
+                &wallet_id,
+                &activity_id,
+                &activity.tx_id,
+                &activity.address,
+                activity.confirmed,
+                activity.value,
+                activity.fee,
+                activity.fee_rate,
+                activity.is_boosted,
+                &boost_tx_ids_str,
+                activity.is_transfer,
+                activity.does_exist,
+                activity.confirm_timestamp,
+                &activity.channel_id,
+                &activity.transfer_tx_id,
+                preserve_fee_rate,
+            ])
+            .map_err(|e| ActivityError::InsertError {
+                error_details: format!("Failed to upsert onchain_activity: {}", e),
+            })?;
+
+        // A receive takes its row in this transaction, so the row is taken exactly when the activity is first
+        // stored; a sync write also takes a sent row here to keep its fee rate.
+        if preserve_fee_rate || activity.tx_type == PaymentType::Received {
+            let found = if activity.tx_type == PaymentType::Received {
+                Self::find_receive_metadata_in_connection(
+                    tx,
+                    &wallet_id,
+                    activity,
+                    &activity_id,
+                    is_new_activity,
+                )?
+            } else {
+                Self::get_pre_activity_metadata_in_connection(
+                    tx,
+                    &wallet_id,
+                    &activity.tx_id,
+                    false,
+                )?
+                .map(|metadata| (activity.tx_id.clone(), false, metadata))
+            };
+            if let Some((search_key, search_by_address, metadata)) = found {
+                Self::transfer_pre_activity_metadata_in_transaction(
+                    tx,
+                    &wallet_id,
+                    &search_key,
+                    &activity_id,
+                    search_by_address,
+                    metadata,
+                )?;
+            }
+        }
+        Ok(is_new_activity)
     }
 
     pub fn upsert_lightning_activities(
@@ -1921,6 +1928,15 @@ impl ActivityDB {
         wallet_id: &str,
         tx_id: &str,
     ) -> Result<Option<OnchainActivity>, ActivityError> {
+        Self::onchain_activity_by_tx_id(&self.conn, wallet_id, tx_id)
+    }
+
+    /// [`Self::get_activity_by_tx_id`] on `conn`, which can be an open transaction.
+    pub(super) fn onchain_activity_by_tx_id(
+        conn: &Connection,
+        wallet_id: &str,
+        tx_id: &str,
+    ) -> Result<Option<OnchainActivity>, ActivityError> {
         let wallet_id = Self::normalize_wallet_id(wallet_id)?;
         let sql = "
             SELECT
@@ -1936,8 +1952,7 @@ impl ActivityDB {
               AND a.activity_type = 'onchain'
             LIMIT 1";
 
-        let mut stmt = self
-            .conn
+        let mut stmt = conn
             .prepare(sql)
             .map_err(|e| ActivityError::RetrievalError {
                 error_details: format!("Failed to prepare statement: {}", e),
