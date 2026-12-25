@@ -1,7 +1,7 @@
 use super::errors::DecodingError;
 use super::types::*;
 use super::utils::*;
-use crate::lnurl::is_lnurl_address;
+use crate::lnurl::{create_async_client, is_lnurl_address};
 use async_trait::async_trait;
 use bitcoin::Network;
 use chrono::{DateTime, Utc};
@@ -9,7 +9,7 @@ use lazy_regex::{lazy_regex, Lazy};
 use lightning_invoice::Bolt11Invoice;
 use lnurl::lightning_address::LightningAddress;
 use lnurl::lnurl::LnUrl;
-use lnurl::{Builder, LnUrlResponse};
+use lnurl::LnUrlResponse;
 use regex::Regex;
 use std::collections::HashMap;
 use std::str::FromStr;
@@ -296,9 +296,8 @@ impl Scanner {
         if is_lnurl_address(invoice_str) {
             if let Ok(ln_addr) = LightningAddress::from_str(invoice_str) {
                 let url = ln_addr.lnurlp_url();
-                let async_client = Builder::default()
-                    .build_async()
-                    .map_err(|_| DecodingError::InvalidFormat)?;
+                let async_client =
+                    create_async_client().map_err(|_| DecodingError::InvalidFormat)?;
 
                 let response = async_client
                     .make_request(&*url)
@@ -338,9 +337,7 @@ impl Scanner {
         }
 
         // Handle other LNURL types
-        let async_client = Builder::default()
-            .build_async()
-            .map_err(|_| DecodingError::InvalidFormat)?;
+        let async_client = create_async_client().map_err(|_| DecodingError::InvalidFormat)?;
 
         let response = async_client
             .make_request(&lnurl.url)
