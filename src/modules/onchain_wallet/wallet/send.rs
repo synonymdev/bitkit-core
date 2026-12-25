@@ -14,8 +14,9 @@
 //! broadcast, so a crash at any later point finds it again on the next open.
 //!
 //! [`OnchainWallet::commit`] is the wallet's only write: every account's staged changes,
-//! the side writes queued for them and the broadcast rows go out in one store transaction,
-//! so no part of a change reaches the disk without the rest.
+//! the side writes queued for them, the broadcast rows and the events that tell the change
+//! go out in one store transaction, so no part of a change reaches the disk without the
+//! rest.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
@@ -39,8 +40,8 @@ use super::coins::{CoinClass, Counted};
 use super::rivals::{rate_of, Beside, Rivals};
 use super::select::{self, Candidate};
 use super::{
-    now_secs, output_total, transaction_fee, AccountWallet, Aggregate, OnchainWallet, WalletState,
-    MAX_DERIVATION_INDEX, MAX_WALLET_OUTPUT_SATS,
+    events, now_secs, output_total, transaction_fee, AccountWallet, Aggregate, OnchainWallet,
+    WalletState, MAX_DERIVATION_INDEX, MAX_WALLET_OUTPUT_SATS,
 };
 use crate::ffi_guard::{catch_panic, lock_or_recover};
 
@@ -127,10 +128,6 @@ pub(super) struct SendBook {
     /// How many broadcasts are handing each transaction to a server right now. A count,
     /// because a rebroadcast can start while the first broadcast still waits.
     in_flight: HashMap<Txid, u32>,
-    /// What sends did to the wallets' view that no stored write covers yet.
-    unreported: Vec<SendEffect>,
-    #[cfg(test)]
-    reported_for_test: Vec<SendEffect>,
 }
 
 /// [`SendBook::mark`].
@@ -138,7 +135,6 @@ struct Mark {
     broadcasts: HashMap<Txid, BroadcastRow>,
     retired: HashMap<Txid, RetiredRow>,
     unwritten: usize,
-    unreported: usize,
 }
 
 /// [`SendBook::unsettled_payments_to`].
@@ -148,20 +144,6 @@ struct Unsettled<'a> {
     payments: Vec<Txid>,
     /// Their transactions, in the order a coin is taken for each.
     versions: Vec<(&'a BroadcastRow, bool)>,
-}
-
-/// A change a send made to which transactions the wallets count. Each is handed to
-/// [`OnchainWallet::commit`] with the change sets that hold it, so that events for them can
-/// be written in the same store transaction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SendEffect {
-    /// The wallets count `txid` as pending now.
-    Added { txid: Txid },
-    /// `by` took the place of the pending transaction `replaced`.
-    Replaced { replaced: Txid, by: Txid },
-    /// The wallets stopped counting `txid`, which a server refused. `restored` is the
-    /// transaction it had replaced, which counts again.
-    Evicted { txid: Txid, restored: Option<Txid> },
 }
 
 /// A transaction that is stored and about to be handed to a server.
@@ -184,9 +166,6 @@ impl SendBook {
                 .collect(),
             unwritten: Vec::new(),
             in_flight: HashMap::new(),
-            unreported: Vec::new(),
-            #[cfg(test)]
-            reported_for_test: Vec::new(),
         }
     }
 
@@ -231,13 +210,43 @@ impl SendBook {
         self.in_flight.contains_key(txid)
     }
 
+    /// Whether this store handed `txid` to a server.
+    pub(super) fn made(&self, txid: &Txid) -> bool {
+        self.broadcasts.contains_key(txid) || self.retired.contains_key(txid)
+    }
+
+    /// Whether the app dismissed `txid`.
+    pub(super) fn dismissed(&self, txid: &Txid) -> bool {
+        self.retired
+            .get(txid)
+            .is_some_and(|retired| retired.dismissed)
+    }
+
+    /// The transactions whose only broadcast has no answer the rows know of, each with
+    /// the transaction it replaces. With `running`, only the ones being handed over now.
+    pub(super) fn unanswered(&self, running: bool) -> Vec<(Txid, Option<Txid>)> {
+        self.broadcasts
+            .values()
+            .filter(|row| row.state == OnchainBroadcastState::Unknown && row.attempts <= 1)
+            .filter(|row| !row.confirmed && (!running || self.attempt_running(&row.txid)))
+            .map(|row| (row.txid, row.replaces))
+            .collect()
+    }
+
+    /// The tracked transaction `txid`, unless its row says the wallets dropped it.
+    pub(super) fn standing(&self, txid: &Txid) -> Option<Arc<Transaction>> {
+        self.broadcasts
+            .get(txid)
+            .filter(|row| row.state != OnchainBroadcastState::Dropped && !row.conflicted)
+            .map(|row| Arc::clone(&row.tx))
+    }
+
     /// Where the rows stand, to put them back when a write fails.
     fn mark(&self) -> Mark {
         Mark {
             broadcasts: self.broadcasts.clone(),
             retired: self.retired.clone(),
             unwritten: self.unwritten.len(),
-            unreported: self.unreported.len(),
         }
     }
 
@@ -247,7 +256,6 @@ impl SendBook {
         self.broadcasts = mark.broadcasts;
         self.retired = mark.retired;
         self.unwritten.truncate(mark.unwritten);
-        self.unreported.truncate(mark.unreported);
     }
 
     /// The stored transactions, tracked or retired, that the wallets count now.

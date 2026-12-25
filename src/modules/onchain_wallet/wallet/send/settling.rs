@@ -252,7 +252,7 @@ impl OnchainWallet {
             Self::evict_unlisted(state, observed, &misses.twice, counted_before);
         }
         let writes = Self::settle_writes(state, observed, misses);
-        Self::commit(state, writes, Vec::new())
+        Self::commit(state, writes)
     }
 
     fn settle_writes(

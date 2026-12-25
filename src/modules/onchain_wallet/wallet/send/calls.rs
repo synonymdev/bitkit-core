@@ -351,7 +351,7 @@ impl OnchainWallet {
                     })
                 })
                 .collect();
-            Self::commit(state, writes, Vec::new())
+            Self::commit(state, writes)
         });
     }
 
@@ -458,30 +458,6 @@ impl OnchainWallet {
     }
 
     /// Held coins and prepared sends, for tests that check nothing leaks.
-    /// What sends did to the wallets' view and a stored write covers, in order.
-    #[cfg(test)]
-    pub(in super::super::super) fn send_effects_for_test(&self) -> Vec<String> {
-        let guard = self.state.lock().unwrap();
-        let state = guard.as_ref().unwrap();
-        let short = |txid: &Txid| txid.to_string()[..6].to_string();
-        state
-            .sends
-            .reported_for_test
-            .iter()
-            .map(|effect| match effect {
-                SendEffect::Added { txid } => format!("added {}", short(txid)),
-                SendEffect::Replaced { replaced, by } => {
-                    format!("replaced {} by {}", short(replaced), short(by))
-                }
-                SendEffect::Evicted { txid, restored } => format!(
-                    "evicted {} restored {}",
-                    short(txid),
-                    restored.as_ref().map(short).unwrap_or_default()
-                ),
-            })
-            .collect()
-    }
-
     #[cfg(test)]
     pub(in super::super::super) fn held_for_test(&self) -> (usize, usize) {
         let mut guard = self.lock_state().unwrap();
