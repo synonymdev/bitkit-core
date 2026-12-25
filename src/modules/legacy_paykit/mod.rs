@@ -3,6 +3,7 @@
 
 mod archive;
 mod history;
+mod notes;
 mod receipts;
 mod shared;
 pub use shared::fetch_legacy_paykit_state;
@@ -87,6 +88,11 @@ pub fn read_legacy_paykit_backup(
         backup.contact_records,
         backup.accounting,
         backup.receipts,
+        backup
+            .requests_sent
+            .0
+            .into_iter()
+            .chain(backup.requests_received.0),
         &owner,
     )
 }
@@ -100,20 +106,24 @@ fn decode_hex(input: Zeroizing<String>) -> Result<Zeroizing<Vec<u8>>, LegacyPayk
     Ok(bytes)
 }
 
-fn project(
+fn project<'a>(
     peers: Vec<archive::LinkedPeer<'_>>,
     records: Vec<archive::Contact<'_>>,
     accounting: Option<archive::Accounting<'_>>,
     receipts: archive::ReceiptHistory<'_>,
+    requests: impl Iterator<Item = archive::Request<'a>>,
     owner: &str,
 ) -> Result<LegacyPaykitBackup, LegacyPaykitBackupError> {
     let blocked = blocked_peers(peers, owner)?;
     let contacts = saved_contacts(records, owner, &blocked)?;
+    let mut payment_attempts = history::attempts(accounting, owner)?;
+    let mut receipts = receipts::read(receipts, owner);
+    notes::add(requests, &mut payment_attempts, &mut receipts);
     Ok(LegacyPaykitBackup {
         contacts,
         blocked_public_keys: blocked.into_iter().map(str::to_owned).collect(),
-        payment_attempts: history::attempts(accounting, owner)?,
-        receipts: receipts::read(receipts, owner),
+        payment_attempts,
+        receipts,
     })
 }
 

@@ -19,6 +19,10 @@ pub struct LegacyPaykitPaymentAttempt {
     pub asset: String,
     pub admitted_at: String,
     pub outcome: LegacyPaykitPaymentOutcome,
+    /// Whether an Allowance paid it, without the user confirming.
+    pub is_automatic: bool,
+    /// What the payee wrote the request is for, or the name of the subscription.
+    pub note: Option<String>,
 }
 
 /// Last recorded outcome. All nonterminal states require independent wallet evidence.
@@ -47,6 +51,8 @@ pub struct LegacyPaykitReceipt {
     pub prepared_locally: bool,
     /// Time of local preparation or successful retrieval.
     pub recorded_at: String,
+    /// What the payee wrote the request is for, or the name of the subscription.
+    pub note: Option<String>,
 }
 
 pub(super) fn attempts(
@@ -98,7 +104,9 @@ pub(super) fn attempts(
                 amount: attempt.amount.0.to_owned(),
                 asset: attempt.amount.1.to_owned(),
                 admitted_at: timestamp(attempt.admitted_at),
+                is_automatic: attempt.is_automatic(),
                 outcome: attempt.status.into(),
+                note: None,
             });
         }
     }

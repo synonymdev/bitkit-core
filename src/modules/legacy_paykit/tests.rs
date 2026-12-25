@@ -5,6 +5,7 @@ use super::*;
 const UPLOADED: &str = include_str!("fixtures/uploaded.hex");
 const OVERLAP: &str = include_str!("fixtures/overlap.hex");
 const CURRENT: &str = include_str!("fixtures/current.hex");
+const NOTES: &str = include_str!("fixtures/notes.hex");
 const ACCOUNT: &str = "tkrq8zmwb8a3m9k15csu3q17qmfgqnp9dskbrg9uq1rydpyxp7qy";
 const SAVED: &str = "orhzqdiexwmi6iidktucgud63ufa5nwtsuzdxe176a8izd6jsqky";
 const REMOVED: &str = "7ir1ttte48bcp4zjychjyscicrwi1j34mtt91ptsafdbjmr8g9eo";
@@ -88,6 +89,57 @@ fn test_legacy_paykit_accounting_and_retrieved_receipt() {
         Some("btc-lightning-bolt11")
     );
     assert!(!receipt.prepared_locally);
+}
+
+/// What the released SDK wrote for a request paid by hand, a subscription paid
+/// under an Allowance, a request sent and paid, and a request nobody paid.
+pub(super) fn assert_notes(backup: &LegacyPaykitBackup) {
+    let attempts: Vec<_> = backup
+        .payment_attempts
+        .iter()
+        .map(|a| {
+            let request = a.payment_request_id.rsplit('0').next().unwrap();
+            let is_period = a.period_starts_at.is_some();
+            (request, is_period, a.is_automatic, a.note.as_deref())
+        })
+        .collect();
+    assert_eq!(
+        attempts,
+        [
+            ("1", false, false, Some("Lunch last week")),
+            ("2", false, false, None),
+            ("3", true, true, Some("Coffee club")),
+        ]
+    );
+    let receipts: Vec<_> = backup
+        .receipts
+        .iter()
+        .map(|r| (r.prepared_locally, r.note.as_deref()))
+        .collect();
+    assert_eq!(
+        receipts,
+        [
+            (false, Some("Lunch last week")),
+            (true, Some("Concert tickets")),
+        ]
+    );
+}
+
+#[test]
+fn test_legacy_paykit_notes_and_automatic_payments() {
+    assert_notes(&read_legacy_paykit_backup(NOTES.into(), ACCOUNT.into()).unwrap());
+}
+
+#[test]
+fn test_legacy_paykit_unknown_mode_is_no_automatic_payment() {
+    let mut bytes = hex::decode(NOTES).unwrap();
+    let attempt = b"ccccdddd-1111-4222-8333-000000000003";
+    let start = bytes.windows(attempt.len()).position(|w| w == attempt);
+    let mode = start.unwrap() + attempt.len();
+    assert_eq!(bytes[mode], 0);
+    bytes[mode] = 2;
+    let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into()).unwrap();
+    assert!(backup.payment_attempts.iter().all(|a| !a.is_automatic));
 }
 
 fn modified_backup(
