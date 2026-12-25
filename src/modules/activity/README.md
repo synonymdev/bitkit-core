@@ -146,6 +146,13 @@ fn activity_wipe_all() -> Result<(), ActivityError>
   it there, `is_boosted`, the old contact when it has none, and the old tags. This happens
   once, so tags the user removes afterwards stay removed.
 - `Reorged` clears `confirmed` and `confirm_timestamp`. `Evicted` clears `does_exist`.
+- React Native stored a CPFP as one activity with the parent's txid as its id and the
+  child's as its txid. That activity follows the child's events. The parent's events find
+  the id taken by another transaction, make no activity and change none, as on iOS today.
+- Only a database error or a blank wallet id fails the call. Nothing an activity or an
+  event holds does, so a batch never fails for good.
+- Call it from one place at a time and with the events in the order they were read. A
+  single old event applied after a later one can undo it.
 - It returns the ids of the activities it created. Whether to announce one is the event's
   `own` and `history` flags.
 
