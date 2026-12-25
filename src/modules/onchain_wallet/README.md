@@ -262,8 +262,9 @@ The same goes for coins that a transaction a server lost also spends (next secti
 one): spending them makes the new transaction a replacement, which has to pay that
 transaction's fee and beat its rate over its whole size. When that costs more than those
 coins bring, a send of everything leaves them out and counts them. Coins that the same
-lost transactions connect are judged together. A payment takes such a coin only when the
-other coins cannot pay, and then names the rate that takes. A send
+lost transactions connect are judged together. A payment takes a coin of a lost
+transaction only when the other coins cannot pay, first one that brings more than it
+costs, and then names the rate that takes. A send
 of everything that the address rule forces onto such a coin spends it whatever it costs.
 A send of everything that takes such a coin pays the lost transaction's rate over its whole
 size, every other coin included, and with a large coin under an expensive lost transaction
@@ -371,7 +372,8 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   that is only ever open for a moment drops a lost payment too. A transaction the server
   lacks that spends from one it lost goes with that one, at its own first miss: no server
   has it without its parent. A wallet that is opened
-  with another server URL than it was closed with keeps the stored misses.
+  with another server URL than it was closed with keeps the stored misses: change servers
+  with `set_electrum_server`.
   The server is asked the same about a tracked transaction that another pending transaction
   of the wallet is in front of, such as a fee bump whose answer was lost.
 - When a dropped transaction was a fee bump or a follow-up payment, the wallets count the
@@ -380,7 +382,9 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   one in front. This goes on until taking one out brings no other back, also in a sync
   that got an answer for only some of the transactions it asked about. So **an entry is
   `Accepted` only while a server lists its transaction**, and a payment whose transactions
-  the server all lost has none. An entry that was `Dropped` already and comes to count
+  the server all lost has none. A lost one that the wallets still count, because a
+  transaction that spends from it was broadcast in the last 30 seconds, is `Unknown` until
+  a later sync drops both. An entry that was `Dropped` already and comes to count
   again this way is taken out at once, without two more misses.
 - `rebroadcast_transaction` sends the same signed transaction again.
 

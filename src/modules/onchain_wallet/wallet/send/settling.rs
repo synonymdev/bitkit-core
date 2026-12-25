@@ -311,8 +311,11 @@ impl OnchainWallet {
                     // Out of its block again after a reorg, or seen by the server.
                     if row.confirmed || observed.contains(&row.txid) {
                         next.state = OnchainBroadcastState::Accepted;
-                    } else if row.state == OnchainBroadcastState::Dropped {
-                        // The wallets count it, so it is not dropped.
+                    } else if row.state == OnchainBroadcastState::Dropped
+                        || lost.contains(&row.txid)
+                    {
+                        // The wallets count it, so it is not dropped. One the server lost
+                        // that a child on its way keeps counted is not accepted either.
                         next.state = OnchainBroadcastState::Unknown;
                     }
                     next.confirmed = false;
