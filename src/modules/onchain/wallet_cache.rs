@@ -1,8 +1,8 @@
 //! Process-wide cache of synced watch-only wallets for offline transaction composition.
 //!
-//! A cold BDK sync fetches every script history, every wallet transaction and
-//! every input's parent transaction. Keeping the synced in-memory database lets
-//! the next call do an incremental sync: BDK reuses the stored transactions and
+//! A cold sync fetches every script history, every wallet transaction and
+//! every input's parent transaction. Keeping the synced wallet lets
+//! the next call do an incremental sync: it reuses the stored transactions and
 //! only fetches what changed. Every caller still syncs before reading the
 //! wallet, so UTXOs are never older than the call.
 
@@ -10,17 +10,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Instant;
 
-use bdk::electrum_client::{self, ConfigBuilder};
+use std::time::Duration;
 
-use bdk::bitcoin::Network as BdkNetwork;
-use bdk::blockchain::ElectrumBlockchain;
-use bdk::database::{BatchOperations, Database, MemoryDatabase};
-use bdk::wallet::Wallet;
-use bdk::KeychainKind;
+use electrum_client::ConfigBuilder;
+
+use bitcoin::Network as BdkNetwork;
 use once_cell::sync::OnceCell;
 
 use super::errors::AccountInfoError;
 use super::implementation::{create_wallet, sync_wallet, WalletSetup};
+use super::synced_wallet::{ElectrumBlockchain, ScanResult, SyncedWallet};
 
 /// Socket read and write timeout for compose connections. The per-wallet lock
 /// is held while syncing, so a server that stops answering must fail the call
@@ -55,7 +54,7 @@ impl WalletCacheKey {
     }
 }
 
-type Slot = Arc<StdMutex<Option<Wallet<MemoryDatabase>>>>;
+type Slot = Arc<StdMutex<Option<SyncedWallet>>>;
 
 struct Entry {
     slot: Slot,
@@ -106,7 +105,7 @@ fn slot_for(key: &WalletCacheKey) -> Slot {
 }
 
 /// Sync the cached wallet for `sync_setup` (creating it on first use) and
-/// return a copy of its database taken right after the sync.
+/// return a copy of what it holds, taken right after the sync.
 ///
 /// Calls for the same key are serialized on the wallet, so concurrent
 /// composes never sync one wallet twice at once. The copy lets callers build
@@ -119,7 +118,7 @@ fn slot_for(key: &WalletCacheKey) -> Slot {
 pub(crate) fn synced_database_snapshot(
     sync_setup: &WalletSetup,
     electrum_url: &str,
-) -> Result<MemoryDatabase, AccountInfoError> {
+) -> Result<ScanResult, AccountInfoError> {
     synced_database_snapshot_with_timeout(sync_setup, electrum_url, COMPOSE_SOCKET_TIMEOUT_SECS)
 }
 
@@ -127,7 +126,7 @@ pub(crate) fn synced_database_snapshot_with_timeout(
     sync_setup: &WalletSetup,
     electrum_url: &str,
     socket_timeout_secs: u8,
-) -> Result<MemoryDatabase, AccountInfoError> {
+) -> Result<ScanResult, AccountInfoError> {
     let key = WalletCacheKey::new(sync_setup, electrum_url);
     let slot = slot_for(&key);
     let mut guard = slot.lock().unwrap_or_else(|poisoned| {
@@ -142,13 +141,13 @@ pub(crate) fn synced_database_snapshot_with_timeout(
         electrum_url,
         socket_timeout_secs,
     )?);
-    let wallet = match guard.take() {
+    let mut wallet = match guard.take() {
         Some(wallet) => wallet,
         None => create_wallet(sync_setup)?,
     };
-    sync_wallet(&wallet, &blockchain)?;
+    sync_wallet(&mut wallet, &blockchain)?;
 
-    let snapshot = copy_database(&wallet.database())?;
+    let snapshot = wallet.scan_result();
     *guard = Some(wallet);
     Ok(snapshot)
 }
@@ -158,51 +157,13 @@ fn connect_electrum_with_timeout(
     socket_timeout_secs: u8,
 ) -> Result<electrum_client::Client, AccountInfoError> {
     let config = ConfigBuilder::new()
-        .timeout(Some(socket_timeout_secs))
+        .timeout(Some(Duration::from_secs(u64::from(socket_timeout_secs))))
         .build();
     electrum_client::Client::from_config(electrum_url, config).map_err(|e| {
         AccountInfoError::ElectrumError {
             error_details: format!("Failed to connect to Electrum: {}", e),
         }
     })
-}
-
-/// Copy everything a [`Wallet`] needs to build and sign transactions:
-/// cached scripts, UTXOs, transactions, last derivation indexes and the
-/// sync time. Descriptor checksums are left out so the copy can back a
-/// wallet whose descriptors carry key origins.
-pub(crate) fn copy_database(src: &MemoryDatabase) -> Result<MemoryDatabase, AccountInfoError> {
-    let map_err = |e: bdk::Error| AccountInfoError::WalletError {
-        error_details: format!("Failed to copy wallet database: {}", e),
-    };
-    let mut dst = MemoryDatabase::new();
-
-    for script in src.iter_script_pubkeys(None).map_err(map_err)? {
-        if let Some((keychain, child)) =
-            src.get_path_from_script_pubkey(&script).map_err(map_err)?
-        {
-            dst.set_script_pubkey(&script, keychain, child)
-                .map_err(map_err)?;
-        }
-    }
-    for utxo in src.iter_utxos().map_err(map_err)? {
-        dst.set_utxo(&utxo).map_err(map_err)?;
-    }
-    for tx in src.iter_raw_txs().map_err(map_err)? {
-        dst.set_raw_tx(&tx).map_err(map_err)?;
-    }
-    for tx in src.iter_txs(false).map_err(map_err)? {
-        dst.set_tx(&tx).map_err(map_err)?;
-    }
-    for keychain in [KeychainKind::External, KeychainKind::Internal] {
-        if let Some(index) = src.get_last_index(keychain).map_err(map_err)? {
-            dst.set_last_index(keychain, index).map_err(map_err)?;
-        }
-    }
-    if let Some(sync_time) = src.get_sync_time().map_err(map_err)? {
-        dst.set_sync_time(sync_time).map_err(map_err)?;
-    }
-    Ok(dst)
 }
 
 #[cfg(test)]

@@ -5,11 +5,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::Duration;
 
-use bdk::bitcoin::ScriptBuf;
-use bdk::blockchain::{ConfigurableBlockchain, ElectrumBlockchain, ElectrumBlockchainConfig};
-use bdk::database::MemoryDatabase;
-use bdk::electrum_client::{self, ConfigBuilder, ElectrumApi};
-use bdk::wallet::{AddressIndex as BdkAddressIndex, Wallet};
+use bitcoin::ScriptBuf;
+use electrum_client::{self, ConfigBuilder, ElectrumApi};
 use once_cell::sync::OnceCell;
 use tokio::sync::{oneshot, watch};
 
@@ -18,12 +15,13 @@ use super::implementation::{
     create_wallet, map_bdk_tx_to_detail, resolve_wallet_setup, sync_wallet,
     watch_only_activity_from_detail,
 };
+use super::synced_wallet::{AddressIndex as BdkAddressIndex, ElectrumBlockchain, SyncedWallet};
 use super::types::{
     AccountType, AddressInfo, Network as OnchainNetwork, WalletBalance, WatcherEvent,
     DEFAULT_GAP_LIMIT,
 };
 use crate::ffi_guard::{catch_panic, lock_or_recover, panic_message};
-use bdk::bitcoin::Network as BdkNetwork;
+use bitcoin::Network as BdkNetwork;
 
 // ============================================================================
 // Callback trait
@@ -246,7 +244,7 @@ pub async fn start_watcher(
         }
     }
 
-    // `Wallet<MemoryDatabase>` and `electrum_client::Client` are `!Send`, so the
+    // The wallet and its Electrum clients stay on the thread that made them, so the
     // entire init + poll loop runs on one dedicated OS thread. We use a plain
     // `std` thread rather than `tokio::task::spawn_blocking` because the loop
     // runs for the watcher's whole lifetime — a forever-task would permanently
@@ -350,7 +348,7 @@ fn connect_electrum_with_timeout(
     electrum_url: &str,
 ) -> Result<electrum_client::Client, AccountInfoError> {
     let config = ConfigBuilder::new()
-        .timeout(Some(SOCKET_TIMEOUT_SECS))
+        .timeout(Some(Duration::from_secs(u64::from(SOCKET_TIMEOUT_SECS))))
         .build();
     electrum_client::Client::from_config(electrum_url, config).map_err(|e| {
         AccountInfoError::ElectrumError {
@@ -379,10 +377,7 @@ fn is_timeout_error(err: &electrum_client::Error) -> bool {
 }
 
 /// Derive scriptPubKeys for external and internal keychains up to the gap limit.
-fn derive_scripts(
-    wallet: &Wallet<MemoryDatabase>,
-    gap: u32,
-) -> Result<HashSet<ScriptBuf>, AccountInfoError> {
+fn derive_scripts(wallet: &SyncedWallet, gap: u32) -> Result<HashSet<ScriptBuf>, AccountInfoError> {
     let mut scripts = HashSet::new();
 
     let next_external = wallet
@@ -433,32 +428,16 @@ fn now_secs() -> u64 {
 /// `wallet_id` (the watched address type). No cross-address-type merging: each
 /// tx in this wallet becomes exactly one activity.
 fn build_tx_changed_event(
-    wallet: &Wallet<MemoryDatabase>,
+    wallet: &SyncedWallet,
     tip_height: u32,
     account_type: AccountType,
     wallet_id: &str,
     wallet_network: BdkNetwork,
     base_path: &str,
 ) -> WatcherEvent {
-    let bdk_balance = match wallet.get_balance() {
-        Ok(b) => b,
-        Err(e) => {
-            return WatcherEvent::Error {
-                message: format!("Failed to get balance: {}", e),
-            };
-        }
-    };
-    let balance: WalletBalance = bdk_balance.into();
+    let balance: WalletBalance = wallet.balance().into();
 
-    // `true` includes the raw transaction so we can decode addresses / vsize.
-    let txs = match wallet.list_transactions(true) {
-        Ok(t) => t,
-        Err(e) => {
-            return WatcherEvent::Error {
-                message: format!("Failed to list transactions: {}", e),
-            };
-        }
-    };
+    let txs = wallet.list_transactions();
 
     let now = now_secs();
     let mut activities = Vec::with_capacity(txs.len());
@@ -499,7 +478,7 @@ fn build_tx_changed_event(
 }
 
 fn next_unused_external_address(
-    wallet: &Wallet<MemoryDatabase>,
+    wallet: &SyncedWallet,
     base_path: &str,
 ) -> Result<AddressInfo, AccountInfoError> {
     let address = wallet
@@ -540,28 +519,27 @@ fn subscribe_scripts(
 
 /// Build a sync blockchain whose stop gap covers the watcher's subscribed range.
 ///
-/// BDK's `ElectrumBlockchain::from(client)` hardcodes a stop gap of 20. A
+/// `ElectrumBlockchain::from(client)` has a stop gap of 20. A
 /// watcher started with a larger `gap_limit` subscribes to addresses past that,
 /// so a notification for a far address could fire while wallet sync stopped
 /// short of it — emitting a `TransactionsChanged` that omits the detected tx.
-/// Building via `from_config` lets sync scan at least as far as we subscribe.
+/// Building it with the stop gap lets sync scan at least as far as we subscribe.
 ///
 /// All other settings match `connect_electrum`'s defaults (`Client::new`).
 fn connect_sync_blockchain(
     electrum_url: &str,
     stop_gap: usize,
 ) -> Result<ElectrumBlockchain, AccountInfoError> {
-    let config = ElectrumBlockchainConfig {
-        url: electrum_url.to_string(),
-        socks5: None,
-        retry: 1,
-        timeout: None,
-        stop_gap,
-        validate_domain: true,
-    };
-    ElectrumBlockchain::from_config(&config).map_err(|e| AccountInfoError::ElectrumError {
-        error_details: format!("Failed to connect to Electrum: {}", e),
-    })
+    let config = ConfigBuilder::new()
+        .retry(1)
+        .timeout(None)
+        .validate_domain(true)
+        .build();
+    electrum_client::Client::from_config(electrum_url, config)
+        .map(|client| ElectrumBlockchain::new(client, stop_gap))
+        .map_err(|e| AccountInfoError::ElectrumError {
+            error_details: format!("Failed to connect to Electrum: {}", e),
+        })
 }
 
 /// Sync the wallet, reusing a persistent `ElectrumBlockchain` across calls to
@@ -574,7 +552,7 @@ fn connect_sync_blockchain(
 /// rebuilds it — making the loop self-healing without a dedicated reconnect for
 /// the sync channel.
 fn ensure_synced(
-    wallet: &Wallet<MemoryDatabase>,
+    wallet: &mut SyncedWallet,
     blockchain: &mut Option<ElectrumBlockchain>,
     electrum_url: &str,
     stop_gap: usize,
@@ -661,8 +639,8 @@ fn reconnect_loop(
 /// Initialize the watcher and enter the notification loop.
 ///
 /// Reports init success/failure back to the caller via `init`.
-/// Runs entirely on a single dedicated thread because `Wallet<MemoryDatabase>`
-/// and `electrum_client::Client` are `!Send`.
+/// Runs entirely on a single dedicated thread, which owns the wallet and its
+/// Electrum clients.
 ///
 /// ## How notifications work
 ///
@@ -724,7 +702,7 @@ fn watcher_init_and_loop(
         }
     };
 
-    let wallet = match create_wallet(&setup) {
+    let mut wallet = match create_wallet(&setup) {
         Ok(w) => w,
         Err(e) => {
             init.report(Err(e));
@@ -738,7 +716,7 @@ fn watcher_init_and_loop(
     // First sync: establishes address usage so `derive_scripts` covers the
     // full used range.
     if let Err(e) = ensure_synced(
-        &wallet,
+        &mut wallet,
         &mut blockchain,
         &params.electrum_url,
         sync_stop_gap,
@@ -764,7 +742,7 @@ fn watcher_init_and_loop(
 
     // Second sync: brackets the subscribe to close the sync/subscribe race.
     if let Err(e) = ensure_synced(
-        &wallet,
+        &mut wallet,
         &mut blockchain,
         &params.electrum_url,
         sync_stop_gap,
@@ -925,7 +903,7 @@ fn watcher_init_and_loop(
 
         if needs_resync {
             if let Err(e) = ensure_synced(
-                &wallet,
+                &mut wallet,
                 &mut blockchain,
                 &params.electrum_url,
                 sync_stop_gap,

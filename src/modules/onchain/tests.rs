@@ -6,15 +6,15 @@ mod tests {
         broadcast_raw_tx, onchain_to_bdk_network, run_account_info_blocking,
         LegacyRnNativeSegwitRecoverySpendable,
     };
+    use super::super::synced_wallet::AddressIndex as BdkAddressIndex;
     use crate::modules::onchain::{AccountType, AddressType, BitcoinAddressValidator};
     use crate::modules::scanner::NetworkType;
     use crate::onchain::types::{LegacyRnCloseRecoverySweepPreview, WordCount};
     use crate::onchain::{BroadcastError, SweepError};
-    use bdk::bitcoin::consensus::deserialize;
-    use bdk::bitcoin::{Address as BdkAddress, ScriptBuf, Transaction, TxOut};
-    use bdk::database::MemoryDatabase;
-    use bdk::wallet::{AddressIndex as BdkAddressIndex, Wallet};
+    use bdk_wallet::{KeychainKind, Wallet};
     use bitcoin::bip32::Xpub;
+    use bitcoin::consensus::deserialize;
+    use bitcoin::{Address as BdkAddress, ScriptBuf, Transaction, TxOut};
     use bitcoin::{Network, NetworkKind};
     use serde_json::{json, Value};
     use std::io::{BufRead, BufReader, Read, Write};
@@ -114,7 +114,7 @@ mod tests {
             txid: "0101010101010101010101010101010101010101010101010101010101010101".to_string(),
             vout: 0,
             output: TxOut {
-                value: amount,
+                value: bitcoin::Amount::from_sat(amount),
                 script_pubkey,
             },
         };
@@ -341,14 +341,11 @@ mod tests {
         assert!(result.starts_with("wpkh([73c5da0a/84'/0'/0']xpub"));
         assert!(result.ends_with("/0/*)"));
 
-        let wallet = Wallet::new(
-            result.as_str(),
-            None,
-            bdk::bitcoin::Network::Bitcoin,
-            MemoryDatabase::new(),
-        )
-        .unwrap();
-        let address = wallet.get_address(BdkAddressIndex::Peek(0)).unwrap();
+        let wallet = Wallet::create_single(result.clone())
+            .network(bitcoin::Network::Bitcoin)
+            .create_wallet_no_persist()
+            .unwrap();
+        let address = wallet.peek_address(KeychainKind::External, 0);
         assert_eq!(
             address.address.to_string(),
             "bc1qcr8te4kr609gcawutmrza0j4xv80jy8z306fyu"
@@ -381,14 +378,11 @@ mod tests {
         testnet_xpub.network = NetworkKind::Test;
         let regtest_descriptor = result.replace(&xpub, &testnet_xpub.to_string());
 
-        let wallet = Wallet::new(
-            regtest_descriptor.as_str(),
-            None,
-            bdk::bitcoin::Network::Regtest,
-            MemoryDatabase::new(),
-        )
-        .unwrap();
-        let address = wallet.get_address(BdkAddressIndex::Peek(0)).unwrap();
+        let wallet = Wallet::create_single(regtest_descriptor.clone())
+            .network(bitcoin::Network::Regtest)
+            .create_wallet_no_persist()
+            .unwrap();
+        let address = wallet.peek_address(KeychainKind::External, 0);
         assert_eq!(
             address.address.to_string(),
             "bcrt1q6rz28mcfaxtmd6v789l9rrlrusdprr9pz3cppk"
@@ -440,7 +434,7 @@ mod tests {
         );
         assert_eq!(tx.input.len(), 1);
         assert_eq!(tx.output.len(), 1);
-        assert_eq!(tx.output[0].value, preview.amount_after_fees);
+        assert_eq!(tx.output[0].value.to_sat(), preview.amount_after_fees);
         assert_eq!(tx.weight().to_vbytes_ceil(), preview.estimated_vsize);
         assert!(!tx.input[0].witness.is_empty());
     }
@@ -466,7 +460,7 @@ mod tests {
         let tx: Transaction = deserialize(&hex::decode(&preview.tx_hex).unwrap()).unwrap();
         assert_eq!(preview.estimated_fee, 0);
         assert_eq!(preview.amount_after_fees, preview.total_amount);
-        assert_eq!(tx.output[0].value, preview.total_amount);
+        assert_eq!(tx.output[0].value.to_sat(), preview.total_amount);
     }
 
     #[test]
@@ -834,15 +828,15 @@ mod tests {
         use crate::modules::onchain::BroadcastError;
 
         let transaction = Transaction {
-            version: 2,
-            lock_time: bdk::bitcoin::absolute::LockTime::ZERO,
-            input: vec![bdk::bitcoin::TxIn::default()],
+            version: bitcoin::transaction::Version::TWO,
+            lock_time: bitcoin::absolute::LockTime::ZERO,
+            input: vec![bitcoin::TxIn::default()],
             output: vec![TxOut {
-                value: 1_000,
+                value: bitcoin::Amount::from_sat(1_000),
                 script_pubkey: ScriptBuf::new(),
             }],
         };
-        let serialized = hex::encode(bdk::bitcoin::consensus::serialize(&transaction));
+        let serialized = hex::encode(bitcoin::consensus::serialize(&transaction));
 
         let result = tokio::time::timeout(
             GUARD_TEST_TIMEOUT,
@@ -972,9 +966,9 @@ mod tests {
     #[test]
     fn test_decode_and_compute_txid_segwit_returns_txid_not_wtxid() {
         use super::super::implementation::decode_and_compute_txid;
-        use bdk::bitcoin::absolute::LockTime;
-        use bdk::bitcoin::consensus::serialize;
-        use bdk::bitcoin::{OutPoint, Sequence, TxIn, Txid, Witness};
+        use bitcoin::absolute::LockTime;
+        use bitcoin::consensus::serialize;
+        use bitcoin::{OutPoint, Sequence, TxIn, Txid, Witness};
 
         // Build a transaction carrying witness data so that its txid (serialized
         // without witness) and wtxid (serialized with witness) diverge.
@@ -987,7 +981,7 @@ mod tests {
                 .unwrap();
 
         let tx = Transaction {
-            version: 2,
+            version: bitcoin::transaction::Version::TWO,
             lock_time: LockTime::from_consensus(0),
             input: vec![TxIn {
                 previous_output: OutPoint {
@@ -999,18 +993,21 @@ mod tests {
                 witness,
             }],
             output: vec![TxOut {
-                value: 10_000,
+                value: bitcoin::Amount::from_sat(10_000),
                 script_pubkey: ScriptBuf::new(),
             }],
         };
 
         // A witness-bearing transaction must have distinct txid and wtxid.
-        assert_ne!(tx.txid().to_string(), tx.wtxid().to_string());
+        assert_ne!(
+            tx.compute_txid().to_string(),
+            tx.compute_wtxid().to_string()
+        );
 
         let raw_hex = hex::encode(serialize(&tx));
         let (_bytes, txid) = decode_and_compute_txid(&raw_hex).expect("valid segwit tx");
-        assert_eq!(txid, tx.txid());
-        assert_ne!(txid.to_string(), tx.wtxid().to_string());
+        assert_eq!(txid, tx.compute_txid());
+        assert_ne!(txid.to_string(), tx.compute_wtxid().to_string());
     }
 
     #[test]
@@ -1106,10 +1103,10 @@ mod tests {
     }
 
     fn raw_test_transaction() -> String {
-        use bdk::bitcoin::{absolute::LockTime, consensus::serialize, OutPoint, Sequence, TxIn};
+        use bitcoin::{absolute::LockTime, consensus::serialize, OutPoint, Sequence, TxIn};
 
         hex::encode(serialize(&Transaction {
-            version: 2,
+            version: bitcoin::transaction::Version::TWO,
             lock_time: LockTime::ZERO,
             input: vec![TxIn {
                 previous_output: OutPoint::null(),
@@ -1118,7 +1115,7 @@ mod tests {
                 witness: Default::default(),
             }],
             output: vec![TxOut {
-                value: 10_000,
+                value: bitcoin::Amount::from_sat(10_000),
                 script_pubkey: ScriptBuf::new(),
             }],
         }))
@@ -1158,7 +1155,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_broadcast_names_a_failed_tls_handshake() {
-        // The certificate is only checked when the transaction is sent.
+        // The client greets the server when it connects, so the handshake fails there, before
+        // the transaction is sent.
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         thread::spawn(move || {
@@ -1176,7 +1174,7 @@ mod tests {
             panic!("unexpected error: {error:?}");
         };
         assert!(
-            error_details.starts_with("Broadcast failed: ")
+            error_details.starts_with("Failed to connect to Electrum: ")
                 && error_details.contains("corrupt message"),
             "{error_details}"
         );
@@ -1248,8 +1246,10 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
-            if let Ok((stream, _)) = listener.accept() {
-                handle_fake_address_info_electrum(stream, scenario);
+            // A client that reconnects after a bad answer waits for `server.version` on the
+            // new connection before it lets go of the old one, so every connection is served.
+            for stream in listener.incoming().flatten() {
+                thread::spawn(move || handle_fake_address_info_electrum(stream, scenario));
             }
         });
         format!("tcp://{}", addr)
@@ -1347,19 +1347,27 @@ mod tests {
         true
     }
 
+    /// The next request that is not the `server.version` a client opens its connection with,
+    /// which is answered here.
     fn read_electrum_request(reader: &mut BufReader<TcpStream>) -> Option<(Value, String)> {
-        let mut line = String::new();
-        if reader.read_line(&mut line).unwrap() == 0 {
-            return None;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 {
+                return None;
+            }
+            let request: Value = serde_json::from_str(&line).unwrap();
+            let id = request.get("id").cloned().unwrap_or(Value::Null);
+            let method = request
+                .get("method")
+                .and_then(Value::as_str)
+                .expect("Electrum request missing method")
+                .to_string();
+            if method != "server.version" {
+                return Some((id, method));
+            }
+            let answer = json!({ "jsonrpc": "2.0", "id": id, "result": ["fake", "1.4"] });
+            writeln!(reader.get_mut(), "{answer}").unwrap();
         }
-        let request: Value = serde_json::from_str(&line).unwrap();
-        let id = request.get("id").cloned().unwrap_or(Value::Null);
-        let method = request
-            .get("method")
-            .and_then(Value::as_str)
-            .expect("Electrum request missing method")
-            .to_string();
-        Some((id, method))
     }
 
     // --- Unit Tests: Helper Functions ---
@@ -1414,7 +1422,7 @@ mod tests {
     #[test]
     fn test_detect_network_from_key() {
         use crate::modules::onchain::detect_network_from_key;
-        use bdk::bitcoin::Network as BdkNetwork;
+        use bitcoin::Network as BdkNetwork;
 
         // Mainnet prefixes
         assert_eq!(
@@ -1637,7 +1645,7 @@ mod tests {
     fn test_derive_base_path() {
         use crate::modules::onchain::derive_base_path;
         use crate::modules::onchain::AccountType;
-        use bdk::bitcoin::Network as BdkNetwork;
+        use bitcoin::Network as BdkNetwork;
 
         assert_eq!(
             derive_base_path(AccountType::Legacy, BdkNetwork::Bitcoin, 0),
@@ -1723,7 +1731,7 @@ mod tests {
     fn test_validate_outputs() {
         use crate::modules::onchain::compose::validate_outputs;
         use crate::modules::onchain::ComposeOutput;
-        use bdk::bitcoin::Network as BdkNetwork;
+        use bitcoin::Network as BdkNetwork;
 
         let net = BdkNetwork::Testnet;
         let valid_addr = TEST_TESTNET_BECH32_ADDR;
@@ -3121,8 +3129,9 @@ mod tests {
     mod compose_wallet_cache {
         use crate::modules::onchain::compose::{build_psbt, wallet_from_database};
         use crate::modules::onchain::implementation::{create_wallet, resolve_wallet_setup};
+        use crate::modules::onchain::synced_wallet::{AddressIndex, BlockTime, ScanResult};
         use crate::modules::onchain::wallet_cache::{
-            cached_wallet_count, contains_key, copy_database, insert_empty_for_test,
+            cached_wallet_count, contains_key, insert_empty_for_test,
             synced_database_snapshot_with_timeout, WalletCacheKey, MAX_CACHED_WALLETS,
         };
         use crate::modules::onchain::{
@@ -3130,12 +3139,9 @@ mod tests {
             WalletParams,
         };
         use base64::{engine::general_purpose, Engine as _};
-        use bdk::bitcoin::absolute::LockTime;
-        use bdk::bitcoin::psbt::PartiallySignedTransaction;
-        use bdk::bitcoin::{OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
-        use bdk::database::{BatchOperations, Database, MemoryDatabase, SyncTime};
-        use bdk::wallet::AddressIndex;
-        use bdk::{BlockTime, KeychainKind, LocalUtxo, TransactionDetails};
+        use bitcoin::absolute::LockTime;
+        use bitcoin::psbt::Psbt as PartiallySignedTransaction;
+        use bitcoin::{Amount, OutPoint, Sequence, Transaction, TxIn, TxOut, Witness};
 
         /// A server that accepts connections and never answers. Each call must
         /// fail within the socket timeout and release the wallet's lock, so a
@@ -3188,25 +3194,13 @@ mod tests {
             .unwrap()
         }
 
-        /// A database funded with one confirmed 100k sat UTXO at external index 0,
-        /// with the internal last index at 3.
-        fn funded_database() -> MemoryDatabase {
+        /// What a sync learned of a wallet with one confirmed 100k sat UTXO at external
+        /// index 0, with the internal last index at 3.
+        fn funded_database() -> ScanResult {
             let deriver = create_wallet(&setup(None)).unwrap();
-            let mut db = MemoryDatabase::new();
-            for i in 0..10 {
-                let ext = deriver.get_address(AddressIndex::Peek(i)).unwrap().address;
-                db.set_script_pubkey(&ext.script_pubkey(), KeychainKind::External, i)
-                    .unwrap();
-                let int = deriver
-                    .get_internal_address(AddressIndex::Peek(i))
-                    .unwrap()
-                    .address;
-                db.set_script_pubkey(&int.script_pubkey(), KeychainKind::Internal, i)
-                    .unwrap();
-            }
             let receive = deriver.get_address(AddressIndex::Peek(0)).unwrap().address;
             let tx = Transaction {
-                version: 2,
+                version: bitcoin::transaction::Version::TWO,
                 lock_time: LockTime::ZERO,
                 input: vec![TxIn {
                     // Not a coinbase, so the output is spendable right away.
@@ -3221,7 +3215,7 @@ mod tests {
                     witness: Witness::new(),
                 }],
                 output: vec![TxOut {
-                    value: 100_000,
+                    value: Amount::from_sat(100_000),
                     script_pubkey: receive.script_pubkey(),
                 }],
             };
@@ -3229,74 +3223,53 @@ mod tests {
                 height: 100,
                 timestamp: 1_700_000_000,
             };
-            db.set_tx(&TransactionDetails {
-                transaction: Some(tx.clone()),
-                txid: tx.txid(),
-                received: 100_000,
-                sent: 0,
-                fee: None,
-                confirmation_time: Some(block_time.clone()),
-            })
-            .unwrap();
-            db.set_utxo(&LocalUtxo {
-                outpoint: OutPoint {
-                    txid: tx.txid(),
-                    vout: 0,
-                },
-                txout: tx.output[0].clone(),
-                keychain: KeychainKind::External,
-                is_spent: false,
-            })
-            .unwrap();
-            db.set_last_index(KeychainKind::External, 0).unwrap();
-            db.set_last_index(KeychainKind::Internal, 3).unwrap();
-            db.set_sync_time(SyncTime { block_time }).unwrap();
-            db
+            ScanResult::for_test(
+                10,
+                vec![(tx, Some(block_time))],
+                Some(100),
+                [Some(0), Some(3)],
+            )
         }
 
         #[test]
         fn copy_database_keeps_wallet_state() {
-            let src = funded_database();
-            let copy = copy_database(&src).unwrap();
+            let src = wallet_from_database(&setup(None), funded_database()).unwrap();
+            let copy = wallet_from_database(&setup(None), src.scan_result()).unwrap();
 
-            assert_eq!(
-                copy.iter_script_pubkeys(None).unwrap().len(),
-                src.iter_script_pubkeys(None).unwrap().len()
-            );
-            assert_eq!(copy.iter_utxos().unwrap(), src.iter_utxos().unwrap());
-            assert_eq!(copy.iter_txs(true).unwrap(), src.iter_txs(true).unwrap());
-            for keychain in [KeychainKind::External, KeychainKind::Internal] {
-                assert_eq!(
-                    copy.get_last_index(keychain).unwrap(),
-                    src.get_last_index(keychain).unwrap()
-                );
+            for index in [9, 10] {
+                let script = src
+                    .get_internal_address(AddressIndex::Peek(index))
+                    .unwrap()
+                    .script_pubkey();
+                assert_eq!(copy.is_mine(&script), src.is_mine(&script));
+                assert_eq!(copy.is_mine(&script), index == 9);
             }
-            assert_eq!(copy.get_sync_time().unwrap(), src.get_sync_time().unwrap());
+            assert_eq!(copy.list_unspent(), src.list_unspent());
+            assert_eq!(copy.list_unspent().len(), 1);
+            assert_eq!(
+                format!("{:?}", copy.list_transactions()),
+                format!("{:?}", src.list_transactions())
+            );
+            assert_eq!(copy.list_transactions().len(), 1);
+            assert_eq!(copy.scan_result().last_index(), [Some(0), Some(3)]);
+            assert_eq!(copy.tip_height(), Some(100));
         }
 
         #[test]
         fn psbt_from_copy_has_key_origin_and_leaves_source_index() {
             // The cached wallet syncs with origin-less descriptors; signing needs
             // PSBTs built with the fingerprinted ones over a copy of its data.
-            let src = funded_database();
-            let mut wallet = wallet_from_database(
-                &setup(Some(TREZOR_ALL_FINGERPRINT)),
-                copy_database(&src).unwrap(),
-            )
-            .unwrap();
+            let src = wallet_from_database(&setup(None), funded_database()).unwrap();
+            let mut wallet =
+                wallet_from_database(&setup(Some(TREZOR_ALL_FINGERPRINT)), src.scan_result())
+                    .unwrap();
             let outputs = vec![ComposeOutput::Payment {
                 address: REGTEST_ADDR.to_string(),
                 amount_sats: 10_000,
             }];
 
-            let result = build_psbt(
-                &mut wallet,
-                &outputs,
-                2.0,
-                bdk::bitcoin::Network::Regtest,
-                None,
-            )
-            .unwrap();
+            let result =
+                build_psbt(&mut wallet, &outputs, 2.0, bitcoin::Network::Regtest, None).unwrap();
             let ComposeResult::Success { psbt, fee, .. } = result else {
                 panic!("compose failed: {:?}", result);
             };
@@ -3310,7 +3283,7 @@ mod tests {
                 .next()
                 .expect("input carries a BIP32 derivation");
             assert_eq!(origin.0.to_string(), TREZOR_ALL_FINGERPRINT);
-            assert_eq!(origin.1.to_string(), "m/84'/1'/0'/0/0");
+            assert_eq!(origin.1.to_string(), "84'/1'/0'/0/0");
             // QR signers such as Jade verify input amounts from the full
             // previous transaction, and warn when only the output is given.
             assert!(psbt
@@ -3325,10 +3298,11 @@ mod tests {
                 .flat_map(|o| o.bip32_derivation.values())
                 .map(|(_, path)| path.to_string())
                 .collect();
-            assert_eq!(change_paths, vec!["m/84'/1'/0'/1/4".to_string()]);
+            assert_eq!(change_paths, vec!["84'/1'/0'/1/4".to_string()]);
 
             // Building advanced the copy's change index, not the source's.
-            assert_eq!(src.get_last_index(KeychainKind::Internal).unwrap(), Some(3));
+            assert_eq!(src.scan_result().last_index()[1], Some(3));
+            assert_eq!(wallet.scan_result().last_index()[1], Some(4));
         }
 
         #[test]
