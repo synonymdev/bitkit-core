@@ -122,6 +122,49 @@ already claimable gets no wake, so the app advances it now. The flag is a hint o
 `pubky_swaps_advance` checks the lockup on the wallet's own chain view. The grant token is a bearer
 secret, so it stays out of the swap record, logs and errors, including a provider's refusal.
 
+## Swaps on Pubky Dispatch
+
+`dispatch.rs` is the wallet's side of the `swap` protocol
+([swap spec](https://github.com/pubky/paykit-rs/blob/master/specs/swap/spec.md)), for swaps from
+Lightning to on-chain. The iroh calls above stay as they are, for new swaps too; an app chooses per
+swap. A swap on the Dispatch uses the user's own Pubky identity, and its state is the `swap.swaps`
+record on the user's Dispatch, which Paykit's bindings read and write.
+
+This module makes no Dispatch call and checks no message signature: the bindings do both. It takes
+the record as JSON and does what needs the seed or the chain.
+
+| Step | App calls | Then |
+|------|-----------|------|
+| Size the lockup | `pubky_swaps_dispatch_lockup_sat` | Paykit `swap_quote` with that amount |
+| Check the price | `pubky_swaps_dispatch_check_quote` | review screen |
+| Commit | `pubky_swaps_dispatch_new_keys` | Paykit `swap_open_payment`, `swap_commit` |
+| Check the contract | `pubky_swaps_dispatch_check_contract` | write contract, `swap_id` and `lockup` to the record, then `swap_fund_payment` |
+| Claim | `pubky_swaps_dispatch_advance` | what its answer says, until 6 confirmations |
+
+- **The claim takes two calls.** The first signs it, saves it in `<base>/pubky_swaps/dispatch/` and
+  answers `CommitClaim`. The app takes the swap's Dispatch claim and writes that txid to the record's
+  `observed.claim_txid`, and the next call, given `claim_held` and the record as written, broadcasts
+  it. A restored or second device signs the same claim, so it is asked too where the record names
+  the txid already. So no other device of the user gives a swap up
+  while its preimage may be public.
+- **The payee gets the exact amount.** The claim pays `paykit.pay_to` and the rest to the wallet, above
+  dust. The app passes the payee's address and amount as it verified them, and a record that names
+  another output is refused. A swap that pays no attempt, or that the user resolved, pays the wallet alone.
+- **The claim that confirms decides.** `Claimed` says in `paid_payee` whether it paid the payee,
+  since another device can have claimed to the wallet alone, and `Claimed` and `Refunded` give the
+  `evidence_ref` that closes the swap's Dispatch claim.
+- **When it doesn't claim.** Within 6 blocks of the timeout, once the payment failed back, or on a
+  record from before a provider loss until the user confirms, which it asks also within the 6
+  blocks. A preimage that may be public already lifts the first limit. A claim this device sent goes
+  on in every case, since it can still confirm and pay the payee.
+- **Restores** need no provider list: the record holds everything, and its `owner_ref` gives the
+  keys. A saved claim is not in the backup, so a `claim_txid` this device has no file for counts as
+  sent.
+- **Retries** are the app's: a failed call changes nothing, so back off and call again.
+
+Not there yet: raising a claim's fee (so these swaps are refused on mainnet too), swaps from on-chain
+to Lightning, Taproot lockups, and checking a contract recovered after a provider loss.
+
 ## What it does not do yet
 
 - **Discovery:** candidates come from the caller, usually the user's contacts. Each is asked for

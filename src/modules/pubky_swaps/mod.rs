@@ -6,6 +6,7 @@ mod cap;
 mod claim;
 mod client;
 mod delegation;
+mod dispatch;
 mod errors;
 mod keys;
 mod router;
@@ -16,6 +17,12 @@ mod types;
 pub use client::{
     advance_swap, commit_route, provider_edges, restore_swaps, route_paykit_payment,
     send_wake_capability,
+};
+pub use dispatch::{
+    advance as dispatch_advance, check_contract as dispatch_check_contract,
+    check_quote as dispatch_check_quote, lockup_sat as dispatch_lockup_sat,
+    new_keys as dispatch_new_keys, AdvanceRequest, PubkySwapClaimFacts, PubkySwapDispatchContract,
+    PubkySwapDispatchCost, PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapPayTo,
 };
 pub use errors::PubkySwapError;
 pub(crate) use store::init;
