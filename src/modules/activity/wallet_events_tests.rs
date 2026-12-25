@@ -520,6 +520,103 @@ fn an_activity_with_the_txid_of_another_transaction_as_its_id_follows_its_own_tx
 }
 
 #[test]
+fn an_incoming_payment_react_native_boosted_stays_incoming() {
+    let parent = || confirmed("parent", details(0, 50_000, None), 2_000);
+    let child = || confirmed("child", details(50_000, 47_300, Some(2_700)), 2_100);
+    let unconfirmed = || received_event("child", 50_000, 47_300, Some(2_700));
+    for events in [
+        vec![parent(), child()],
+        vec![child(), parent()],
+        vec![unconfirmed(), parent(), child(), unconfirmed(), child()],
+        // Its child lost to another transaction, the batch is read again, and it is back.
+        vec![
+            unconfirmed(),
+            replaced("child", &["other"]),
+            unconfirmed(),
+            child(),
+        ],
+    ] {
+        let (_dir, mut db) = new_db();
+        let mut entry = app_made("parent", "child", PaymentType::Received, 50_000, 3_000);
+        entry.is_boosted = true;
+        db.insert_onchain_activity(&entry).unwrap();
+        db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+        let after = get(&db, "child");
+        assert_eq!(after.id, "parent");
+        assert_eq!(after.tx_type, PaymentType::Received);
+        assert_eq!((after.value, after.fee), (50_000, 2_700));
+        assert_eq!(after.address, "bcrt1qstored");
+        assert!(after.confirmed);
+    }
+    // A transfer first seen by the account it pays is sent once the other one knows it.
+    let (_dir, mut db) = new_db();
+    let events = [
+        received_event("transfer", 0, 10_000, None),
+        confirmed("transfer", details(10_300, 10_000, Some(300)), 2_000),
+    ];
+    db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+    assert_eq!(get(&db, "transfer").tx_type, PaymentType::Sent);
+}
+
+#[test]
+fn a_payment_stays_sent_when_the_app_sees_only_its_change() {
+    let paid = || received_event("paid", 70_000, 39_739, Some(261));
+    let change_only = || confirmed("paid", details(0, 39_739, Some(261)), 2_000);
+    for events in [
+        vec![paid(), change_only()],
+        vec![paid(), change_only(), paid(), change_only()],
+    ] {
+        let (_dir, mut db) = new_db();
+        db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+        let after = get(&db, "paid");
+        assert_eq!(after.tx_type, PaymentType::Sent);
+        assert_eq!((after.value, after.fee), (30_000, 261));
+        assert_eq!(after.address, THEIRS);
+        assert!(after.confirmed && after.does_exist);
+        let details = db.get_transaction_details(WALLET, "paid").unwrap().unwrap();
+        assert_eq!(details.amount_sats, -30_261);
+    }
+
+    // One the app made, with no address and no details yet.
+    let (_dir, mut db) = new_db();
+    let mut entry = app_made("paid", "paid", PaymentType::Sent, 30_000, 261);
+    entry.address = "Loading...".to_string();
+    db.insert_onchain_activity(&entry).unwrap();
+    db.apply_onchain_wallet_events(WALLET, &[change_only()])
+        .unwrap();
+    let after = get(&db, "paid");
+    assert_eq!((after.tx_type, after.value), (PaymentType::Sent, 30_000));
+    assert_eq!(after.address, "Loading...");
+    assert!(db
+        .get_transaction_details(WALLET, "paid")
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn coins_moved_from_an_address_type_turned_off_since_have_come_in() {
+    let (_dir, mut db) = new_db();
+    let mut moved = details(50_000, 49_700, Some(300));
+    moved.address = None;
+    let events = [
+        received("moved", moved),
+        confirmed("moved", details(0, 49_700, Some(300)), 2_000),
+    ];
+    db.apply_onchain_wallet_events(WALLET, &events[..1])
+        .unwrap();
+    let before = get(&db, "moved");
+    assert_eq!((before.tx_type, before.value), (PaymentType::Sent, 0));
+    db.apply_onchain_wallet_events(WALLET, &events[1..])
+        .unwrap();
+    let after = get(&db, "moved");
+    assert_eq!(
+        (after.tx_type, after.value),
+        (PaymentType::Received, 49_700)
+    );
+    assert_eq!(after.address, OURS);
+}
+
+#[test]
 fn a_replacement_takes_over_contact_and_tags_once_and_keeps_its_own() {
     let (_dir, mut db) = new_db();
     let mut old = app_made("old-id", "old", PaymentType::Sent, 40_000, 300);

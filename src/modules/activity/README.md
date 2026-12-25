@@ -149,8 +149,13 @@ fn activity_wipe_all() -> Result<(), ActivityError>
 - React Native stored a CPFP as one activity with the parent's txid as its id and the
   child's as its txid. That activity follows the child's events. The parent's events find
   the id taken by another transaction, make no activity and change none, as on iOS today.
+  An incoming payment boosted that way stays incoming.
+- A payment to somebody else stays a payment, with its value, its address and the details
+  stored for it, when its address type or account was turned off before the event. The event
+  then counts only what the app still sees, which is the change.
 - Only a database error or a blank wallet id fails the call. Nothing an activity or an
-  event holds does, so a batch never fails for good.
+  event holds does, so a batch does not fail for good. A row of pre-activity metadata that
+  cannot be read counts as a database error; core does not write one.
 - Call it from one place at a time and with the events in the order they were read. A
   single old event applied after a later one can undo it.
 - It returns the ids of the activities it created. Whether to announce one is the event's

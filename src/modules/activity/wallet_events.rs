@@ -89,20 +89,30 @@ impl ActivityDB {
         let json = |what: &'static str, e: serde_json::Error| ActivityError::DataError {
             error_details: format!("Failed to serialize {what}: {e}"),
         };
-        tx.execute(
-            "INSERT OR REPLACE INTO transaction_details
-                (wallet_id, tx_id, amount_sats, inputs, outputs) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![
-                wallet_id,
-                txid,
-                found.amount_sats,
-                serde_json::to_string(&found.inputs).map_err(|e| json("inputs", e))?,
-                serde_json::to_string(&found.outputs).map_err(|e| json("outputs", e))?,
-            ],
-        )
-        .map_err(failed("store transaction details"))?;
-
         let existing = Self::onchain_activity_by_tx_id(tx, wallet_id, txid)?;
+        // A payment whose address type or account was turned off since: the event counts only
+        // what the app still sees, the change. The payment stays what it was. One that paid
+        // nobody else moved the coins to where the app sees them, and has come in now.
+        let half_seen = found.amount_sats >= 0
+            && existing.as_ref().is_some_and(|activity| {
+                activity.tx_type == PaymentType::Sent
+                    && (activity.value > 0 || activity.is_transfer)
+            });
+        if !half_seen {
+            tx.execute(
+                "INSERT OR REPLACE INTO transaction_details
+                (wallet_id, tx_id, amount_sats, inputs, outputs) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![
+                    wallet_id,
+                    txid,
+                    found.amount_sats,
+                    serde_json::to_string(&found.inputs).map_err(|e| json("inputs", e))?,
+                    serde_json::to_string(&found.outputs).map_err(|e| json("outputs", e))?,
+                ],
+            )
+            .map_err(failed("store transaction details"))?;
+        }
+
         if existing.is_none() {
             // An activity of another transaction has this txid as its id: the one React
             // Native made for a CPFP, with the parent's txid as id and the child's as txid.
@@ -127,10 +137,13 @@ impl ActivityDB {
         let fee = found
             .fee_sats
             .unwrap_or(existing.as_ref().map_or(0, |activity| activity.fee));
-        let value = found
-            .amount_sats
-            .unsigned_abs()
-            .saturating_sub(if sent { fee } else { 0 });
+        let value = match half_seen {
+            true => 0,
+            false => found
+                .amount_sats
+                .unsigned_abs()
+                .saturating_sub(if sent { fee } else { 0 }),
+        };
         // A larger stored value stays: the app wrote it, for a channel's transaction. The
         // one exception is the value this function stored while the fee was not known.
         let stored_value = existing
@@ -145,17 +158,23 @@ impl ActivityDB {
         let stored_address = existing.as_ref().and_then(known_address);
         // An address the activity has stays: the app stored the one it paid, or the one
         // of a channel's transaction.
-        let address = stored_address.or(found.address.clone());
+        let address = stored_address.or(found.address.clone().filter(|_| !half_seen));
         let seen = existing
             .as_ref()
             .map_or(found.first_seen, |activity| activity.timestamp);
         let was = |get: fn(&OnchainActivity) -> bool| existing.as_ref().is_some_and(get);
+        // The entry React Native made for the CPFP of an incoming payment stays incoming:
+        // its child pays the wallet itself, which counts as sent. No other activity has an
+        // id that is not its txid.
+        let boosted_incoming = existing.as_ref().is_some_and(|activity| {
+            activity.id != txid && activity.tx_type == PaymentType::Received
+        });
         let activity = OnchainActivity {
             wallet_id: wallet_id.to_string(),
             id: existing
                 .as_ref()
                 .map_or_else(|| txid.to_string(), |activity| activity.id.clone()),
-            tx_type: if sent {
+            tx_type: if half_seen || (sent && !boosted_incoming) {
                 PaymentType::Sent
             } else {
                 PaymentType::Received
