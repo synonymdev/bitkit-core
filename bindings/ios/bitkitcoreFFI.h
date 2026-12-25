@@ -986,7 +986,7 @@ uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file(RustBuffer uri
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_BOUNDED
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_BOUNDED
-uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file_bounded(RustBuffer uri, uint64_t max_bytes
+uint64_t uniffi_bitkitcore_fn_func_fetch_pubky_file_bounded(RustBuffer uri, uint64_t max_bytes, RustBuffer timeout_ms
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_FETCH_PUBKY_FILE_STRING
@@ -1530,7 +1530,7 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_session_delete(RustBuffer session_secre
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_GET
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_GET
-uint64_t uniffi_bitkitcore_fn_func_pubky_session_get(RustBuffer session_secret, RustBuffer path, uint64_t max_bytes
+uint64_t uniffi_bitkitcore_fn_func_pubky_session_get(RustBuffer session_secret, RustBuffer path, uint64_t max_bytes, RustBuffer timeout_ms
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST

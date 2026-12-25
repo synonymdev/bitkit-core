@@ -1,0 +1,619 @@
+//! Tests for the time limit of the two file reads, through the exported calls,
+//! against local stand-ins for the homeserver and the PKARR relay.
+//!
+//! An error at the limit alone would not show that the read stopped, so the
+//! stand-ins report when the client closed each unanswered connection. They
+//! speak HTTP/1.1, as the client has no HTTP/2.
+
+// What the stand-ins saw is printed, for a run with `--nocapture`.
+#![allow(clippy::print_stderr)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use pubky::{Capabilities, Capability, CookieSessionRecord};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+
+use super::client::{has_session_slot, use_test_client};
+use super::identity_tests::CLIENT_CONFIG;
+use super::{pubky_configure_client, PubkyClientConfig, PubkyError};
+use crate::{fetch_pubky_file_bounded, pubky_session_get};
+
+const CONTENT: &[u8] = b"file content";
+/// Long enough to reach the homeserver, short enough to wait for.
+const LIMIT: Duration = Duration::from_millis(500);
+const LIMIT_MS: Option<u64> = Some(500);
+/// How long after the call the homeserver must have seen the connection end.
+/// Well before pubky's own 5 seconds for `/info` and 30 for a request.
+const CLOSED_BY: Duration = Duration::from_millis(2_000);
+/// A read that is not held up ends well within this.
+const PROMPT: Option<u64> = Some(3_000);
+const INFO: &str = "GET /info";
+const SESSION: &str = "GET /session";
+const PRIVATE_FILE: &str = "GET /priv/file";
+const PUBLIC_FILE: &str = "GET /pub/file";
+
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// Never answer the TLS handshake.
+    NoHandshake,
+    /// Read the request and never answer.
+    Silence,
+    /// Answer with the start of the body and never send the rest.
+    HalfABody,
+    /// Send the body a byte at a time, without end.
+    Trickle,
+    Status(u16),
+}
+
+#[derive(Default)]
+struct Script {
+    /// The answers the next requests get instead of the usual one, each for
+    /// its request line. [`Answer::NoHandshake`] takes the next connection.
+    next: Vec<(&'static str, Answer)>,
+    requests: Vec<String>,
+}
+
+/// An unanswered connection that the client closed, as the server saw it.
+#[derive(Debug)]
+struct Closed {
+    line: String,
+    /// When reading from the client ended.
+    at: Instant,
+    how: String,
+    /// How long after that a write failed: the client takes no more bytes.
+    refused_after: Duration,
+    /// Body bytes the server had sent, or `None` when it sent no answer.
+    body_sent: Option<usize>,
+}
+
+/// Wait until the client closes `stream`, sending `drip` every 50 ms and
+/// adding it to `body_sent`.
+async fn wait_for_close(
+    mut stream: impl AsyncRead + AsyncWrite + Unpin,
+    line: &str,
+    drip: &[u8],
+    mut body_sent: Option<usize>,
+) -> Closed {
+    let mut received = [0; 1024];
+    let how = loop {
+        tokio::select! {
+            read = stream.read(&mut received) => match read {
+                Ok(0) => break "end of stream".to_string(),
+                Ok(_) => {}
+                Err(e) => break e.kind().to_string(),
+            },
+            _ = tokio::time::sleep(Duration::from_millis(50)), if !drip.is_empty() => {
+                if let Err(e) = write(&mut stream, drip).await {
+                    break e.kind().to_string();
+                }
+                body_sent = body_sent.map(|sent| sent + drip.len());
+            }
+        }
+    };
+    let at = Instant::now();
+    // A closed read side alone could still take bytes.
+    while write(&mut stream, b"x").await.is_ok() {
+        assert!(at.elapsed() < CLOSED_BY, "{line}: still takes bytes");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    Closed {
+        line: line.to_string(),
+        at,
+        how,
+        refused_after: at.elapsed(),
+        body_sent,
+    }
+}
+
+async fn write(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io::Result<()> {
+    stream.write_all(bytes).await?;
+    stream.flush().await
+}
+
+/// The request line, or `None` when the client closed first.
+async fn request_line(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
+    let mut request = Vec::new();
+    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
+            return None;
+        }
+    }
+    let head = String::from_utf8(request).unwrap();
+    Some(
+        head.lines()
+            .next()
+            .unwrap()
+            .trim_end_matches(" HTTP/1.1")
+            .to_string(),
+    )
+}
+
+async fn serve(
+    stream: TcpStream,
+    tls: tokio_rustls::TlsAcceptor,
+    script: Arc<Mutex<Script>>,
+    user: pubky::PublicKey,
+    closed: UnboundedSender<Closed>,
+) {
+    let no_handshake = {
+        let mut script = script.lock().unwrap();
+        matches!(script.next.first(), Some((_, Answer::NoHandshake)))
+            .then(|| script.next.remove(0).0)
+    };
+    if let Some(line) = no_handshake {
+        // The unread handshake bytes are read and dropped.
+        let _ = closed.send(wait_for_close(stream, line, &[], None).await);
+        return;
+    }
+    let mut stream = tls.accept(stream).await.unwrap();
+    let Some(line) = request_line(&mut stream).await else {
+        return;
+    };
+    let scripted = {
+        let mut script = script.lock().unwrap();
+        script.requests.push(line.clone());
+        let at = script.next.iter().position(|(next, _)| *next == line);
+        at.map(|at| script.next.remove(at).1)
+    };
+    let (mut status, mut body) = match line.as_str() {
+        SESSION => {
+            let root = Capabilities::from(vec![Capability::root()]);
+            (200, CookieSessionRecord::new(&user, root, None).serialize())
+        }
+        PRIVATE_FILE | PUBLIC_FILE => (200, CONTENT.to_vec()),
+        _ => (404, vec![]),
+    };
+    let mut length = body.len();
+    let mut drip: &[u8] = &[];
+    let sent = match scripted {
+        None => length,
+        Some(Answer::Silence | Answer::NoHandshake) => {
+            let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
+            return;
+        }
+        Some(Answer::HalfABody) => length / 2,
+        Some(Answer::Trickle) => {
+            (length, drip) = (1_000_000, b"a");
+            0
+        }
+        Some(Answer::Status(scripted)) => {
+            (status, length, body) = (scripted, 0, vec![]);
+            0
+        }
+    };
+    let mut reply =
+        format!("HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
+            .into_bytes();
+    reply.extend_from_slice(&body[..sent]);
+    write(&mut stream, &reply).await.unwrap();
+    if sent == length {
+        let _ = stream.shutdown().await;
+    } else {
+        let _ = closed.send(wait_for_close(stream, &line, drip, Some(sent)).await);
+    }
+}
+
+struct Homeserver {
+    user: String,
+    script: Arc<Mutex<Script>>,
+    closed: UnboundedReceiver<Closed>,
+}
+
+impl Homeserver {
+    /// Start a homeserver for one identity and point the shared client at it,
+    /// found through a PKARR cache and no network. Hold [`CLIENT_CONFIG`].
+    async fn start(next: &[(&'static str, Answer)]) -> Self {
+        use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let homeserver = pkarr::Keypair::random();
+        let identity = pubky::Keypair::random();
+        let mut endpoint = SVCB::new(1, ".".try_into().unwrap());
+        endpoint.set_port(address.port());
+        let homeserver_record = SignedPacket::builder()
+            .https(".".try_into().unwrap(), endpoint, 3600)
+            .address(".".try_into().unwrap(), address.ip(), 3600)
+            .sign(&homeserver)
+            .unwrap();
+        let host = homeserver.public_key().to_string();
+        let identity_record = SignedPacket::builder()
+            .https(
+                "_pubky".try_into().unwrap(),
+                SVCB::new(0, host.as_str().try_into().unwrap()),
+                3600,
+            )
+            .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
+            .unwrap();
+        let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
+        for record in [&homeserver_record, &identity_record] {
+            cache.put(&record.public_key().into(), record);
+        }
+        let mut client = pubky::PubkyHttpClient::builder();
+        client.pkarr(|pkarr| {
+            pkarr
+                .no_default_network()
+                .bootstrap(&["127.0.0.1:1"])
+                .cache(cache)
+        });
+        client.request_timeout(Duration::from_secs(30));
+        use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
+
+        let script = Arc::new(Mutex::new(Script {
+            next: next.to_vec(),
+            requests: Vec::new(),
+        }));
+        let (closed_sender, closed) = unbounded_channel();
+        let user = identity.public_key();
+        let tls =
+            tokio_rustls::TlsAcceptor::from(Arc::new(homeserver.to_rpk_rustls_server_config()));
+        let (state, record_of) = (script.clone(), user.clone());
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                // Unanswered connections stay open beside new ones.
+                tokio::spawn(serve(
+                    stream,
+                    tls.clone(),
+                    state.clone(),
+                    record_of.clone(),
+                    closed_sender.clone(),
+                ));
+            }
+        });
+        Self {
+            user: user.z32(),
+            script,
+            closed,
+        }
+    }
+
+    fn uri(&self) -> String {
+        format!("pubky://{}/pub/file", self.user)
+    }
+
+    fn secret(&self) -> String {
+        format!("{}:cookie", self.user)
+    }
+
+    fn requests(&self) -> Vec<String> {
+        self.script.lock().unwrap().requests.clone()
+    }
+
+    fn count(&self, line: &str) -> usize {
+        self.requests().iter().filter(|r| *r == line).count()
+    }
+
+    async fn read(&self, timeout_ms: Option<u64>) -> Result<Option<Vec<u8>>, PubkyError> {
+        // Room for the body [`Answer::Trickle`] announces.
+        fetch_pubky_file_bounded(self.uri(), 2_000_000, timeout_ms).await
+    }
+
+    async fn session_read(&self, timeout_ms: Option<u64>) -> Result<Option<Vec<u8>>, PubkyError> {
+        pubky_session_get(self.secret(), "/priv/file".into(), 64, timeout_ms).await
+    }
+}
+
+/// Wait for the server to report the connection of `line` closed, and check
+/// that the client closed it at the limit of the call made at `called`.
+async fn assert_closed_at_limit(
+    closed: &mut UnboundedReceiver<Closed>,
+    called: Instant,
+    line: &str,
+    case: &str,
+) {
+    let closed = tokio::time::timeout(CLOSED_BY, closed.recv())
+        .await
+        .expect("connection left open")
+        .unwrap();
+    assert_eq!(closed.line, line);
+    let after = closed.at.duration_since(called);
+    eprintln!(
+        "server: {case}: limit {} ms, {} after {} ms, writes refused {} ms later, {}",
+        LIMIT.as_millis(),
+        closed.how,
+        after.as_millis(),
+        closed.refused_after.as_millis(),
+        sent(closed.body_sent)
+    );
+    assert!(after >= LIMIT && after < CLOSED_BY, "{case}: {after:?}");
+}
+
+fn sent(body_sent: Option<usize>) -> String {
+    match body_sent {
+        Some(bytes) => format!("answer headers and {bytes} body bytes sent"),
+        None => "no answer sent".to_string(),
+    }
+}
+
+async fn default_client() {
+    pubky_configure_client(PubkyClientConfig::default())
+        .await
+        .unwrap();
+}
+
+#[track_caller]
+fn assert_over_limit(result: Result<Option<Vec<u8>>, PubkyError>) {
+    assert!(
+        matches!(&result, Err(PubkyError::Transport { reason })
+            if reason == "Pubky read exceeded its time limit of 500 ms"),
+        "{result:?}"
+    );
+}
+
+/// Where a public read is left without an answer: the connection, `/info`, the
+/// request, and the body, stalled or slow.
+const PUBLIC_STALLS: [(&str, Answer); 5] = [
+    (INFO, Answer::NoHandshake),
+    (INFO, Answer::Silence),
+    (PUBLIC_FILE, Answer::Silence),
+    (PUBLIC_FILE, Answer::HalfABody),
+    (PUBLIC_FILE, Answer::Trickle),
+];
+
+/// The same for a session read, which restores its session first.
+const SESSION_STALLS: [(&str, Answer); 4] = [
+    (SESSION, Answer::Silence),
+    (INFO, Answer::Silence),
+    (PRIVATE_FILE, Answer::Silence),
+    (PRIVATE_FILE, Answer::HalfABody),
+];
+
+#[tokio::test]
+async fn a_read_ends_at_its_limit_and_holds_up_no_later_read() {
+    let _client = CLIENT_CONFIG.lock().await;
+    for (line, answer) in PUBLIC_STALLS {
+        let mut homeserver = Homeserver::start(&[(line, answer)]).await;
+        let case = format!("{line}, {answer:?}");
+        let called = Instant::now();
+        assert_over_limit(homeserver.read(LIMIT_MS).await);
+        assert_closed_at_limit(&mut homeserver.closed, called, line, &case).await;
+        // A read stopped before its file request never sends it.
+        assert_eq!(homeserver.count(PUBLIC_FILE), usize::from(line != INFO));
+
+        // The per-host locks are free.
+        let called = Instant::now();
+        assert_eq!(homeserver.read(PROMPT).await.unwrap().unwrap(), CONTENT);
+        eprintln!(
+            "server: {case}: next read done in {} ms",
+            called.elapsed().as_millis()
+        );
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_read_without_a_limit_keeps_its_connection() {
+    let _client = CLIENT_CONFIG.lock().await;
+    for (line, answer) in PUBLIC_STALLS {
+        let mut homeserver = Homeserver::start(&[(line, answer)]).await;
+        let called = Instant::now();
+        let read = tokio::spawn(fetch_pubky_file_bounded(homeserver.uri(), 2_000_000, None));
+        let still_open = tokio::time::timeout(LIMIT * 2, homeserver.closed.recv()).await;
+        assert!(still_open.is_err(), "{line}, {answer:?}: {still_open:?}");
+        assert!(!read.is_finished(), "{line}, {answer:?}");
+        eprintln!(
+            "server: {line}, {answer:?}, no limit: open after {} ms",
+            (LIMIT * 2).as_millis()
+        );
+        // Dropping the call stops it, as a cancelled Kotlin coroutine does.
+        read.abort();
+        let closed = tokio::time::timeout(CLOSED_BY, homeserver.closed.recv()).await;
+        let closed = closed.expect("connection left open").unwrap();
+        eprintln!(
+            "server: {line}, {answer:?}, no limit: {} after {} ms, once the call was dropped, {}",
+            closed.how,
+            closed.at.duration_since(called).as_millis(),
+            sent(closed.body_sent)
+        );
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_session_read_ends_at_its_limit_and_holds_up_no_later_read() {
+    let _client = CLIENT_CONFIG.lock().await;
+    for (line, answer) in SESSION_STALLS {
+        let mut homeserver = Homeserver::start(&[(line, answer)]).await;
+        let case = format!("session read, {line}, {answer:?}");
+        let called = Instant::now();
+        assert_over_limit(homeserver.session_read(LIMIT_MS).await);
+        assert_closed_at_limit(&mut homeserver.closed, called, line, &case).await;
+        let restoring = line == SESSION;
+        let asked_for_file = usize::from(line == PRIVATE_FILE);
+        assert_eq!(homeserver.count(PRIVATE_FILE), asked_for_file);
+        // Only a restored session is kept. `/info` comes after the restore.
+        let restored = has_session_slot(&homeserver.secret());
+        assert_eq!(restored, !restoring, "{case}");
+
+        assert_eq!(
+            homeserver.session_read(PROMPT).await.unwrap().unwrap(),
+            CONTENT
+        );
+        assert_eq!(
+            homeserver.count(SESSION),
+            if restoring { 2 } else { 1 },
+            "{case}"
+        );
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn the_limit_covers_a_session_reads_second_try() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let mut homeserver = Homeserver::start(&[]).await;
+    homeserver.session_read(PROMPT).await.unwrap();
+    // The homeserver drops the session, and restoring it again gets no answer.
+    homeserver.script.lock().unwrap().next = vec![
+        (PRIVATE_FILE, Answer::Status(401)),
+        (SESSION, Answer::Status(401)),
+        (SESSION, Answer::Silence),
+    ];
+
+    let called = Instant::now();
+    assert_over_limit(homeserver.session_read(LIMIT_MS).await);
+    assert_closed_at_limit(&mut homeserver.closed, called, SESSION, "second restore").await;
+    assert_eq!(homeserver.count(SESSION), 3);
+    assert!(!has_session_slot(&homeserver.secret()));
+
+    assert_eq!(
+        homeserver.session_read(PROMPT).await.unwrap().unwrap(),
+        CONTENT
+    );
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_read_ends_at_its_limit_during_the_address_look_up() {
+    let _client = CLIENT_CONFIG.lock().await;
+    // A PKARR relay that never answers.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = format!("http://{}", listener.local_addr().unwrap());
+    let (asked_sender, mut asked) = unbounded_channel();
+    let (closed_sender, mut closed) = unbounded_channel();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (asked, closed) = (asked_sender.clone(), closed_sender.clone());
+            tokio::spawn(async move {
+                if let Some(line) = request_line(&mut stream).await {
+                    let _ = asked.send(line.clone());
+                    let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
+                }
+            });
+        }
+    });
+    let mut client = pubky::PubkyHttpClient::builder();
+    client.pkarr(|pkarr| {
+        pkarr
+            .no_default_network()
+            .relays(&[relay.as_str()])
+            .unwrap()
+    });
+    use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
+    let user = pubky::Keypair::random().public_key().z32();
+    let secret = format!("{user}:cookie");
+    let asks_for_user = format!("GET /{user}");
+
+    for read in ["public", "public again", "session"] {
+        let called = Instant::now();
+        assert_over_limit(if read == "session" {
+            pubky_session_get(secret.clone(), "/priv/file".into(), 64, LIMIT_MS).await
+        } else {
+            fetch_pubky_file_bounded(format!("pubky://{user}/pub/file"), 64, LIMIT_MS).await
+        });
+        // Each call asks the relay anew: none waits for the one stopped before.
+        let line = asked.try_recv().unwrap();
+        assert!(line.starts_with(&asks_for_user), "{line}");
+        let case = format!("relay look-up, {read}");
+        assert_closed_at_limit(&mut closed, called, &line, &case).await;
+        assert!(asked.try_recv().is_err());
+    }
+    assert!(!has_session_slot(&secret));
+    default_client().await;
+}
+
+#[tokio::test]
+async fn the_read_is_dropped_before_the_caller_hears_of_the_limit() {
+    struct Guard(Arc<AtomicBool>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let dropped = Arc::new(AtomicBool::new(false));
+    let guard = Guard(dropped.clone());
+
+    let result = crate::read_pubky_within::<(), _>(Some(100), async move {
+        let _guard = guard;
+        std::future::pending().await
+    })
+    .await;
+
+    assert!(matches!(result, Err(PubkyError::Transport { .. })));
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+/// Counts the tasks of the shared runtime, which every other test uses too, so
+/// run it alone: `cargo test --lib -- --ignored --exact <this test's path>`.
+/// The stand-in's own tasks run on the test's runtime and are not counted.
+#[tokio::test]
+#[ignore = "counts every task of the shared runtime, so it runs alone"]
+async fn a_read_over_its_limit_leaves_no_task() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let tasks = || {
+        crate::ffi_guard::runtime()
+            .unwrap()
+            .metrics()
+            .num_alive_tasks()
+    };
+    let cases = PUBLIC_STALLS
+        .iter()
+        .map(|stall| (false, *stall))
+        .chain(SESSION_STALLS.iter().map(|stall| (true, *stall)));
+    for (session, (line, answer)) in cases {
+        let homeserver = Homeserver::start(&[(line, answer)]).await;
+        assert_eq!(tasks(), 0);
+        assert_over_limit(if session {
+            homeserver.session_read(LIMIT_MS).await
+        } else {
+            homeserver.read(LIMIT_MS).await
+        });
+        let returned = Instant::now();
+        while tasks() > 0 {
+            assert!(
+                returned.elapsed() < LIMIT,
+                "{line}, {answer:?}: {}",
+                tasks()
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        eprintln!(
+            "tasks: session read {session}, {line}, {answer:?}: none {} ms after the error",
+            returned.elapsed().as_millis()
+        );
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_read_within_its_limit_or_without_one_is_unchanged() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = Homeserver::start(&[]).await;
+    for timeout_ms in [None, PROMPT, Some(u64::MAX)] {
+        assert_eq!(homeserver.read(timeout_ms).await.unwrap().unwrap(), CONTENT);
+        assert_eq!(
+            homeserver.session_read(timeout_ms).await.unwrap().unwrap(),
+            CONTENT
+        );
+        let missing = format!("pubky://{}/pub/missing", homeserver.user);
+        assert_eq!(
+            fetch_pubky_file_bounded(missing, 64, timeout_ms)
+                .await
+                .unwrap(),
+            None
+        );
+        assert!(matches!(
+            fetch_pubky_file_bounded(homeserver.uri(), 1, timeout_ms).await,
+            Err(PubkyError::InvalidInput { .. })
+        ));
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_read_refuses_a_zero_limit() {
+    let uri = format!("pubky://{}/pub/file", pubky::Keypair::random().public_key());
+    for result in [
+        fetch_pubky_file_bounded(uri, 64, Some(0)).await,
+        pubky_session_get("secret".into(), "/pub/file".into(), 64, Some(0)).await,
+    ] {
+        assert!(
+            matches!(result, Err(PubkyError::InvalidInput { .. })),
+            "{result:?}"
+        );
+    }
+}

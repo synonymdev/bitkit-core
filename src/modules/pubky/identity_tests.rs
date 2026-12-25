@@ -258,7 +258,7 @@ async fn the_cookie_approval_refuses_a_grant_request() {
 
 /// Tests that start grant requests share the process-wide Pubky client, whose
 /// relay one of them swaps for a local one.
-static CLIENT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(super) static CLIENT_CONFIG: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Point the shared client at a local relay until the returned task is
 /// aborted. With `reply`, the relay answers every request with it; without,
