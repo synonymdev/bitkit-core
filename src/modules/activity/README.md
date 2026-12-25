@@ -15,6 +15,13 @@ The Activity module is responsible for storing and managing transaction/activity
 ## Available Methods
 
 ```rust
+// Apply the events of an OnchainWallet (list_pending_events) to the on-chain activities
+// of a wallet, in order and in one transaction. Returns the ids of the activities it created.
+fn apply_onchain_wallet_events(
+  wallet_id: String,
+  events: Vec<OnchainWalletEvent>
+) -> Result<Vec<String>, ActivityError>
+
 // Initialize the database with a specified path
 fn init_db(base_path: String) -> Result<String, DbError>
 
@@ -112,6 +119,35 @@ fn wipe_all_transaction_details() -> Result<(), ActivityError>
 // Database wipe
 fn activity_wipe_all() -> Result<(), ActivityError>
 ```
+
+### On-chain wallet events
+
+`apply_onchain_wallet_events` is the one write an app needs for the events of
+`OnchainWallet`. Applying an event again changes nothing more, so call it, then
+`acknowledge_events`, and repeat both after a crash between the two.
+
+- An activity is found by its txid, whatever its id. A new one has the txid as its id and
+  takes the pre-activity metadata of its address or txid, as `upsert_onchain_activities`
+  does.
+- `Received` and `Confirmed` store the transaction details and create or update the
+  activity. `value` and `fee` are what ldk-node's payments gave: a payment's value is
+  what left the wallet less the fee (0 for a payment to an own address or a CPFP child),
+  an incoming one's is what arrived, and an unknown fee is 0. `Confirmed` sets
+  `confirmed`, `confirm_timestamp` (the block's time) and `does_exist`. `Received` sets
+  `does_exist` and clears the confirmation: the transaction is unconfirmed.
+- An existing activity keeps its id, contact, tags, transfer flag, channel id, transfer
+  txid, seen time, boost list, timestamp (lowered to the block time when that is
+  earlier), an address other than `Loading...`, a fee rate above 0 and a value larger
+  than the event's. So the activity of a channel open or close keeps what the app stored.
+  One value is lowered: the one stored for a payment while its fee was unknown, once the
+  fee is known.
+- `Replaced` sets the old activity's `does_exist` and `is_boosted` to false. Each
+  replacement that has an activity and does not list the old txid in `boost_tx_ids` gets
+  it there, `is_boosted`, the old contact when it has none, and the old tags. This happens
+  once, so tags the user removes afterwards stay removed.
+- `Reorged` clears `confirmed` and `confirm_timestamp`. `Evicted` clears `does_exist`.
+- It returns the ids of the activities it created. Whether to announce one is the event's
+  `own` and `history` flags.
 
 ### RBF fee rates and linkage
 

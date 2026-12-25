@@ -677,6 +677,25 @@ pub fn upsert_onchain_activity_preserving_fee_rate(
     db.upsert_onchain_activity_preserving_fee_rate(&activity)
 }
 
+/// Applies events read from `OnchainWallet::list_pending_events` to the on-chain activities
+/// of `wallet_id`, in order and in one transaction, and returns the ids of the activities it
+/// created. Applying the same events again changes nothing more, so acknowledge them after
+/// this returned.
+#[uniffi::export]
+pub fn apply_onchain_wallet_events(
+    wallet_id: String,
+    events: Vec<OnchainWalletEvent>,
+) -> Result<Vec<String>, ActivityError> {
+    let mut guard = get_activity_db()?;
+    let db = guard
+        .activity_db
+        .as_mut()
+        .ok_or(ActivityError::ConnectionError {
+            error_details: "Database not initialized. Call init_db first.".to_string(),
+        })?;
+    db.apply_onchain_wallet_events(&wallet_id, &events)
+}
+
 #[uniffi::export]
 pub fn insert_activity(activity: Activity) -> Result<(), ActivityError> {
     let mut guard = get_activity_db()?;
