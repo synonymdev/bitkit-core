@@ -1712,7 +1712,7 @@ pub async fn pubky_session_list_files(
 /// homeserver that the identity has left.
 ///
 /// `false` when the record names another homeserver or none, or when a newer
-/// record seen before does. When it can't be fetched, isn't found or doesn't
+/// record in the caches does. When it can't be fetched, isn't found or doesn't
 /// verify, the call fails with [`PubkyError::Transport`]. It doesn't show
 /// whether the homeserver still accepts the session. A cookie session is
 /// refused with [`PubkyError::Identity`].

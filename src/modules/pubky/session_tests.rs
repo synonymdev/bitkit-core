@@ -9,7 +9,7 @@ use pubky::pkarr::dns::rdata::SVCB;
 use pubky::pkarr::{Cache, InMemoryCache, SignedPacket, Timestamp};
 use pubky::{Keypair, PublicKey};
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 use super::client::use_test_client;
 use super::identity_tests::{grant_secret, CLIENT_CONFIG};
@@ -285,8 +285,8 @@ fn record(user: &Keypair, target: Option<&str>, age: Duration) -> SignedPacket {
 }
 
 /// Point the shared client at the PKARR relay at `address` and at a cache that
-/// holds `cached`. Hold [`CLIENT_CONFIG`].
-fn use_relay(address: &str, cached: Option<&SignedPacket>) {
+/// holds `cached`, and return that cache. Hold [`CLIENT_CONFIG`].
+fn use_relay(address: &str, cached: Option<&SignedPacket>) -> Arc<InMemoryCache> {
     let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
     if let Some(cached) = cached {
         cache.put(&cached.public_key().into(), cached);
@@ -297,13 +297,22 @@ fn use_relay(address: &str, cached: Option<&SignedPacket>) {
             .no_default_network()
             .relays(&[address])
             .unwrap()
-            .cache(cache)
+            .cache(cache.clone())
     });
     use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
+    cache
+}
+
+async fn answer(mut stream: TcpStream, status: u16, body: &[u8]) {
+    let head = format!(
+        "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(&[head.as_bytes(), body].concat()).await;
 }
 
 /// [`use_relay`] with one that gives this answer to every request, or none.
-async fn relay(answer: Option<(u16, Vec<u8>)>, cached: Option<&SignedPacket>) {
+async fn relay(answers: Option<(u16, Vec<u8>)>, cached: Option<&SignedPacket>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     use_relay(
         &format!("http://{}", listener.local_addr().unwrap()),
@@ -313,15 +322,10 @@ async fn relay(answer: Option<(u16, Vec<u8>)>, cached: Option<&SignedPacket>) {
         let mut open = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
             let _ = request_line(&mut stream).await;
-            let Some((status, body)) = &answer else {
-                open.push(stream);
-                continue;
-            };
-            let head = format!(
-                "HTTP/1.1 {status} X\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                body.len()
-            );
-            let _ = stream.write_all(&[head.as_bytes(), body].concat()).await;
+            match &answers {
+                Some((status, body)) => answer(stream, *status, body).await,
+                None => open.push(stream),
+            }
         }
     });
 }
@@ -396,6 +400,26 @@ async fn a_session_is_current_while_the_record_names_its_homeserver() {
         relay(Some(answer), cached.as_ref()).await;
         assert_eq!(session.is_current().await.unwrap(), current, "{case}");
     }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_move_seen_during_the_check_counts() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let session = Session::new();
+    let (here, moved) = (session.here(BEFORE), session.moved(NOW));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let cache = use_relay(&address, Some(&here));
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let _ = request_line(&mut stream).await;
+            // Another call learns of the move before this relay answers.
+            cache.put(&moved.public_key().into(), &moved);
+            answer(stream, 200, &here.to_relay_payload()).await;
+        }
+    });
+    assert!(!session.is_current().await.unwrap());
     default_client().await;
 }
 

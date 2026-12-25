@@ -798,8 +798,8 @@ async fn refresh_identity_record(identity: &PublicKey) -> Result<bool, PubkyErro
 /// now. A session keeps answering at a homeserver that the identity has left.
 ///
 /// The identity record is fetched past every cache. `false` when it names
-/// another homeserver or none, or when a newer record seen before does. When it
-/// can't be fetched, isn't found or its signature doesn't verify, the call
+/// another homeserver or none, or when a newer record in the caches does. When
+/// it can't be fetched, isn't found or its signature doesn't verify, the call
 /// fails with [`PubkyError::Transport`]: nothing then shows where the identity
 /// is.
 ///
@@ -814,20 +814,26 @@ pub async fn pubky_session_is_current(session_secret: String) -> Result<bool, Pu
     let client = get_pubky()?.client().clone();
     let identity = PubkySession::from_grant_credential(client.clone(), grant).public_key();
     let pkarr = client.pkarr();
-    // Read the caches before network resolution can refresh them.
-    let cached = pkarr.resolve(&identity, ResolvePolicy::CacheOnly).await;
+    // Right after a move the network can still answer with the record before it,
+    // and another call can see the move while this one waits for the network.
+    let before = pkarr.resolve(&identity, ResolvePolicy::CacheOnly).await;
     let fetched = pkarr
         .resolve(&identity, ResolvePolicy::NetworkOnly)
         .await
         .map_err(|e| retryable_or_identity("resolve Pubky identity record", e.into()))?;
+    let after = pkarr.resolve(&identity, ResolvePolicy::CacheOnly).await;
+    let mut newest = &fetched;
+    for cached in [&before, &after].into_iter().flatten() {
+        if cached.more_recent_than(newest) {
+            newest = cached;
+        }
+    }
     let names_homeserver = |record: &pubky::pkarr::SignedPacket| {
-        record_homeserver(record).and_then(|z32| PublicKey::try_from_z32(&z32).ok())
-            == Some(homeserver.clone())
+        record_homeserver(record)
+            .and_then(|z32| PublicKey::try_from_z32(&z32).ok())
+            .is_some_and(|named| named == homeserver)
     };
-    // Right after a move the network can still answer with the record before it.
-    let has_moved =
-        cached.is_ok_and(|cached| cached.more_recent_than(&fetched) && !names_homeserver(&cached));
-    Ok(names_homeserver(&fetched) && !has_moved)
+    Ok(names_homeserver(&fetched) && names_homeserver(newest))
 }
 
 /// Rebroadcast the newest signed identity record of `public_key` found on the
