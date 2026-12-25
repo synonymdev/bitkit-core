@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Add the wallet's side of Pubky Swaps on Pubky Dispatch, for swaps from Lightning to on-chain: `pubky_swaps_dispatch_new_keys`, `pubky_swaps_dispatch_lockup_sat`, `pubky_swaps_dispatch_check_quote`, `pubky_swaps_dispatch_check_contract` and `pubky_swaps_dispatch_advance`. The app exchanges the messages and keeps the swap's record with Paykit v0.2; nothing changes for swaps over iroh.
 - `decode`, `get_lnurl_invoice`, `get_lnurl_invoice_for_pay_data` and `lnurl_auth` give up on an LNURL server that has not answered a request within 30 seconds, instead of waiting for it without end.
 - `fetch_legacy_paykit_state` no longer returns `StateUnavailable` for good when an update stopped Bitkit 3.2 in the middle of a write. It waits at most ten seconds for such a write to end, then reads the state as it is.
 - `onchain_broadcast_raw_tx` sends the transaction at most once per call instead of trying again by itself after a lost reply, so an `ElectrumError` whose details start with `Broadcast failed: Electrum server error:` answers the only attempt that was made. After any other `Broadcast failed:`, which names the cause of that one attempt, the transaction may be out.

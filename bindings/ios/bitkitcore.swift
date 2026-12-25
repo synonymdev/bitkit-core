@@ -11526,6 +11526,592 @@ public func FfiConverterTypePubkyProfileUpdate_lower(_ value: PubkyProfileUpdate
 
 
 /**
+ * What the app knows about a swap beside its record.
+ */
+public struct PubkySwapClaimFacts {
+    /**
+     * The wallet's Lightning node shows the hold invoice's payment settled.
+     */
+    public var paymentSettled: Bool
+    /**
+     * The wallet's Lightning node shows that payment failed back.
+     */
+    public var paymentFailed: Bool
+    /**
+     * The record as read is an upload after a provider loss, or copies of it conflict
+     * (`upload_current` or `divergent` in Paykit's `SwapRecordRead`).
+     */
+    public var recordInDoubt: Bool
+    /**
+     * The user answered `NeedsConfirmation` and wants the swap claimed.
+     */
+    public var userConfirmed: Bool
+    /**
+     * Another device, or this one before a restore, may have broadcast a claim of this swap that
+     * its record doesn't show (swap spec Section 6, a lost claim).
+     */
+    public var claimMayBeLost: Bool
+    /**
+     * This app holds the swap's Dispatch claim with its own open attempt (swap spec Section 6, One
+     * driver), as a verified answer showed. No first claim goes out without it, also where the
+     * record names its txid already, as another device on the same seed signs the same claim.
+     */
+    public var claimHeld: Bool
+    /**
+     * This device funded the swap, has written no claim attempt for it, and can't reach its
+     * Dispatch: the claim goes out with its txid in this device's store alone. Write the txid to
+     * the record as soon as the Dispatch answers again.
+     */
+    public var dispatchUnreachable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The wallet's Lightning node shows the hold invoice's payment settled.
+         */paymentSettled: Bool, 
+        /**
+         * The wallet's Lightning node shows that payment failed back.
+         */paymentFailed: Bool, 
+        /**
+         * The record as read is an upload after a provider loss, or copies of it conflict
+         * (`upload_current` or `divergent` in Paykit's `SwapRecordRead`).
+         */recordInDoubt: Bool, 
+        /**
+         * The user answered `NeedsConfirmation` and wants the swap claimed.
+         */userConfirmed: Bool, 
+        /**
+         * Another device, or this one before a restore, may have broadcast a claim of this swap that
+         * its record doesn't show (swap spec Section 6, a lost claim).
+         */claimMayBeLost: Bool, 
+        /**
+         * This app holds the swap's Dispatch claim with its own open attempt (swap spec Section 6, One
+         * driver), as a verified answer showed. No first claim goes out without it, also where the
+         * record names its txid already, as another device on the same seed signs the same claim.
+         */claimHeld: Bool, 
+        /**
+         * This device funded the swap, has written no claim attempt for it, and can't reach its
+         * Dispatch: the claim goes out with its txid in this device's store alone. Write the txid to
+         * the record as soon as the Dispatch answers again.
+         */dispatchUnreachable: Bool) {
+        self.paymentSettled = paymentSettled
+        self.paymentFailed = paymentFailed
+        self.recordInDoubt = recordInDoubt
+        self.userConfirmed = userConfirmed
+        self.claimMayBeLost = claimMayBeLost
+        self.claimHeld = claimHeld
+        self.dispatchUnreachable = dispatchUnreachable
+    }
+}
+
+#if compiler(>=6)
+extension PubkySwapClaimFacts: Sendable {}
+#endif
+
+
+extension PubkySwapClaimFacts: Equatable, Hashable {
+    public static func ==(lhs: PubkySwapClaimFacts, rhs: PubkySwapClaimFacts) -> Bool {
+        if lhs.paymentSettled != rhs.paymentSettled {
+            return false
+        }
+        if lhs.paymentFailed != rhs.paymentFailed {
+            return false
+        }
+        if lhs.recordInDoubt != rhs.recordInDoubt {
+            return false
+        }
+        if lhs.userConfirmed != rhs.userConfirmed {
+            return false
+        }
+        if lhs.claimMayBeLost != rhs.claimMayBeLost {
+            return false
+        }
+        if lhs.claimHeld != rhs.claimHeld {
+            return false
+        }
+        if lhs.dispatchUnreachable != rhs.dispatchUnreachable {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(paymentSettled)
+        hasher.combine(paymentFailed)
+        hasher.combine(recordInDoubt)
+        hasher.combine(userConfirmed)
+        hasher.combine(claimMayBeLost)
+        hasher.combine(claimHeld)
+        hasher.combine(dispatchUnreachable)
+    }
+}
+
+extension PubkySwapClaimFacts: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapClaimFacts: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapClaimFacts {
+        return
+            try PubkySwapClaimFacts(
+                paymentSettled: FfiConverterBool.read(from: &buf), 
+                paymentFailed: FfiConverterBool.read(from: &buf), 
+                recordInDoubt: FfiConverterBool.read(from: &buf), 
+                userConfirmed: FfiConverterBool.read(from: &buf), 
+                claimMayBeLost: FfiConverterBool.read(from: &buf), 
+                claimHeld: FfiConverterBool.read(from: &buf), 
+                dispatchUnreachable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkySwapClaimFacts, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.paymentSettled, into: &buf)
+        FfiConverterBool.write(value.paymentFailed, into: &buf)
+        FfiConverterBool.write(value.recordInDoubt, into: &buf)
+        FfiConverterBool.write(value.userConfirmed, into: &buf)
+        FfiConverterBool.write(value.claimMayBeLost, into: &buf)
+        FfiConverterBool.write(value.claimHeld, into: &buf)
+        FfiConverterBool.write(value.dispatchUnreachable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapClaimFacts_lift(_ buf: RustBuffer) throws -> PubkySwapClaimFacts {
+    return try FfiConverterTypePubkySwapClaimFacts.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapClaimFacts_lower(_ value: PubkySwapClaimFacts) -> RustBuffer {
+    return FfiConverterTypePubkySwapClaimFacts.lower(value)
+}
+
+
+/**
+ * A contract that passed its checks. Write it and `lockup` into the record before paying.
+ */
+public struct PubkySwapDispatchContract {
+    /**
+     * The record's `swap_id`.
+     */
+    public var swapId: String
+    /**
+     * The record's `lockup`, as JSON.
+     */
+    public var lockup: String
+    /**
+     * The hold invoice to pay.
+     */
+    public var invoice: String
+    public var debitSat: UInt64
+    public var paymentHashHex: String
+    public var timeoutBlockHeight: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The record's `swap_id`.
+         */swapId: String, 
+        /**
+         * The record's `lockup`, as JSON.
+         */lockup: String, 
+        /**
+         * The hold invoice to pay.
+         */invoice: String, debitSat: UInt64, paymentHashHex: String, timeoutBlockHeight: UInt32) {
+        self.swapId = swapId
+        self.lockup = lockup
+        self.invoice = invoice
+        self.debitSat = debitSat
+        self.paymentHashHex = paymentHashHex
+        self.timeoutBlockHeight = timeoutBlockHeight
+    }
+}
+
+#if compiler(>=6)
+extension PubkySwapDispatchContract: Sendable {}
+#endif
+
+
+extension PubkySwapDispatchContract: Equatable, Hashable {
+    public static func ==(lhs: PubkySwapDispatchContract, rhs: PubkySwapDispatchContract) -> Bool {
+        if lhs.swapId != rhs.swapId {
+            return false
+        }
+        if lhs.lockup != rhs.lockup {
+            return false
+        }
+        if lhs.invoice != rhs.invoice {
+            return false
+        }
+        if lhs.debitSat != rhs.debitSat {
+            return false
+        }
+        if lhs.paymentHashHex != rhs.paymentHashHex {
+            return false
+        }
+        if lhs.timeoutBlockHeight != rhs.timeoutBlockHeight {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(swapId)
+        hasher.combine(lockup)
+        hasher.combine(invoice)
+        hasher.combine(debitSat)
+        hasher.combine(paymentHashHex)
+        hasher.combine(timeoutBlockHeight)
+    }
+}
+
+extension PubkySwapDispatchContract: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapDispatchContract: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapDispatchContract {
+        return
+            try PubkySwapDispatchContract(
+                swapId: FfiConverterString.read(from: &buf), 
+                lockup: FfiConverterString.read(from: &buf), 
+                invoice: FfiConverterString.read(from: &buf), 
+                debitSat: FfiConverterUInt64.read(from: &buf), 
+                paymentHashHex: FfiConverterString.read(from: &buf), 
+                timeoutBlockHeight: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkySwapDispatchContract, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.swapId, into: &buf)
+        FfiConverterString.write(value.lockup, into: &buf)
+        FfiConverterString.write(value.invoice, into: &buf)
+        FfiConverterUInt64.write(value.debitSat, into: &buf)
+        FfiConverterString.write(value.paymentHashHex, into: &buf)
+        FfiConverterUInt32.write(value.timeoutBlockHeight, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchContract_lift(_ buf: RustBuffer) throws -> PubkySwapDispatchContract {
+    return try FfiConverterTypePubkySwapDispatchContract.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchContract_lower(_ value: PubkySwapDispatchContract) -> RustBuffer {
+    return FfiConverterTypePubkySwapDispatchContract.lower(value)
+}
+
+
+/**
+ * What a quote costs, for the review screen.
+ */
+public struct PubkySwapDispatchCost {
+    /**
+     * What the wallet pays over Lightning.
+     */
+    public var debitSat: UInt64
+    public var serviceFeeSat: UInt64
+    public var providerOnchainFeeSat: UInt64
+    public var claimFeeSat: UInt64
+    /**
+     * What the claim pays the wallet: the lockup less the payee's amount and the claim's fee.
+     */
+    public var toWalletSat: UInt64
+    /**
+     * The three fees together.
+     */
+    public var totalFeeSat: UInt64
+    public var validUntilUnix: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * What the wallet pays over Lightning.
+         */debitSat: UInt64, serviceFeeSat: UInt64, providerOnchainFeeSat: UInt64, claimFeeSat: UInt64, 
+        /**
+         * What the claim pays the wallet: the lockup less the payee's amount and the claim's fee.
+         */toWalletSat: UInt64, 
+        /**
+         * The three fees together.
+         */totalFeeSat: UInt64, validUntilUnix: UInt64) {
+        self.debitSat = debitSat
+        self.serviceFeeSat = serviceFeeSat
+        self.providerOnchainFeeSat = providerOnchainFeeSat
+        self.claimFeeSat = claimFeeSat
+        self.toWalletSat = toWalletSat
+        self.totalFeeSat = totalFeeSat
+        self.validUntilUnix = validUntilUnix
+    }
+}
+
+#if compiler(>=6)
+extension PubkySwapDispatchCost: Sendable {}
+#endif
+
+
+extension PubkySwapDispatchCost: Equatable, Hashable {
+    public static func ==(lhs: PubkySwapDispatchCost, rhs: PubkySwapDispatchCost) -> Bool {
+        if lhs.debitSat != rhs.debitSat {
+            return false
+        }
+        if lhs.serviceFeeSat != rhs.serviceFeeSat {
+            return false
+        }
+        if lhs.providerOnchainFeeSat != rhs.providerOnchainFeeSat {
+            return false
+        }
+        if lhs.claimFeeSat != rhs.claimFeeSat {
+            return false
+        }
+        if lhs.toWalletSat != rhs.toWalletSat {
+            return false
+        }
+        if lhs.totalFeeSat != rhs.totalFeeSat {
+            return false
+        }
+        if lhs.validUntilUnix != rhs.validUntilUnix {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(debitSat)
+        hasher.combine(serviceFeeSat)
+        hasher.combine(providerOnchainFeeSat)
+        hasher.combine(claimFeeSat)
+        hasher.combine(toWalletSat)
+        hasher.combine(totalFeeSat)
+        hasher.combine(validUntilUnix)
+    }
+}
+
+extension PubkySwapDispatchCost: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapDispatchCost: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapDispatchCost {
+        return
+            try PubkySwapDispatchCost(
+                debitSat: FfiConverterUInt64.read(from: &buf), 
+                serviceFeeSat: FfiConverterUInt64.read(from: &buf), 
+                providerOnchainFeeSat: FfiConverterUInt64.read(from: &buf), 
+                claimFeeSat: FfiConverterUInt64.read(from: &buf), 
+                toWalletSat: FfiConverterUInt64.read(from: &buf), 
+                totalFeeSat: FfiConverterUInt64.read(from: &buf), 
+                validUntilUnix: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkySwapDispatchCost, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.debitSat, into: &buf)
+        FfiConverterUInt64.write(value.serviceFeeSat, into: &buf)
+        FfiConverterUInt64.write(value.providerOnchainFeeSat, into: &buf)
+        FfiConverterUInt64.write(value.claimFeeSat, into: &buf)
+        FfiConverterUInt64.write(value.toWalletSat, into: &buf)
+        FfiConverterUInt64.write(value.totalFeeSat, into: &buf)
+        FfiConverterUInt64.write(value.validUntilUnix, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchCost_lift(_ buf: RustBuffer) throws -> PubkySwapDispatchCost {
+    return try FfiConverterTypePubkySwapDispatchCost.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchCost_lower(_ value: PubkySwapDispatchCost) -> RustBuffer {
+    return FfiConverterTypePubkySwapDispatchCost.lower(value)
+}
+
+
+/**
+ * A new swap's public values, for the `swap.commit` body. The wallet derives the secrets again
+ * from its seed and `owner_ref`.
+ */
+public struct PubkySwapDispatchKeys {
+    public var ownerRef: String
+    public var paymentHashHex: String
+    public var claimPubkeyHex: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(ownerRef: String, paymentHashHex: String, claimPubkeyHex: String) {
+        self.ownerRef = ownerRef
+        self.paymentHashHex = paymentHashHex
+        self.claimPubkeyHex = claimPubkeyHex
+    }
+}
+
+#if compiler(>=6)
+extension PubkySwapDispatchKeys: Sendable {}
+#endif
+
+
+extension PubkySwapDispatchKeys: Equatable, Hashable {
+    public static func ==(lhs: PubkySwapDispatchKeys, rhs: PubkySwapDispatchKeys) -> Bool {
+        if lhs.ownerRef != rhs.ownerRef {
+            return false
+        }
+        if lhs.paymentHashHex != rhs.paymentHashHex {
+            return false
+        }
+        if lhs.claimPubkeyHex != rhs.claimPubkeyHex {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(ownerRef)
+        hasher.combine(paymentHashHex)
+        hasher.combine(claimPubkeyHex)
+    }
+}
+
+extension PubkySwapDispatchKeys: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapDispatchKeys: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapDispatchKeys {
+        return
+            try PubkySwapDispatchKeys(
+                ownerRef: FfiConverterString.read(from: &buf), 
+                paymentHashHex: FfiConverterString.read(from: &buf), 
+                claimPubkeyHex: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkySwapDispatchKeys, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.ownerRef, into: &buf)
+        FfiConverterString.write(value.paymentHashHex, into: &buf)
+        FfiConverterString.write(value.claimPubkeyHex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchKeys_lift(_ buf: RustBuffer) throws -> PubkySwapDispatchKeys {
+    return try FfiConverterTypePubkySwapDispatchKeys.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchKeys_lower(_ value: PubkySwapDispatchKeys) -> RustBuffer {
+    return FfiConverterTypePubkySwapDispatchKeys.lower(value)
+}
+
+
+/**
+ * An exact output the claim pays someone else: the record's `paykit.pay_to`.
+ */
+public struct PubkySwapPayTo {
+    public var address: String
+    public var amountSat: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(address: String, amountSat: UInt64) {
+        self.address = address
+        self.amountSat = amountSat
+    }
+}
+
+#if compiler(>=6)
+extension PubkySwapPayTo: Sendable {}
+#endif
+
+
+extension PubkySwapPayTo: Equatable, Hashable {
+    public static func ==(lhs: PubkySwapPayTo, rhs: PubkySwapPayTo) -> Bool {
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.amountSat != rhs.amountSat {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(address)
+        hasher.combine(amountSat)
+    }
+}
+
+extension PubkySwapPayTo: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapPayTo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapPayTo {
+        return
+            try PubkySwapPayTo(
+                address: FfiConverterString.read(from: &buf), 
+                amountSat: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: PubkySwapPayTo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterUInt64.write(value.amountSat, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapPayTo_lift(_ buf: RustBuffer) throws -> PubkySwapPayTo {
+    return try FfiConverterTypePubkySwapPayTo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapPayTo_lower(_ value: PubkySwapPayTo) -> RustBuffer {
+    return FfiConverterTypePubkySwapPayTo.lower(value)
+}
+
+
+/**
  * What `pubky_swaps_restore` found, by swap id.
  */
 public struct PubkySwapRestoreReport {
@@ -25778,6 +26364,218 @@ extension PubkyError: Foundation.LocalizedError {
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Where a swap stands, and what the app does.
+ */
+
+public enum PubkySwapDispatchState {
+    
+    /**
+     * Waiting for the provider's lockup or its confirmations. `funding_txid` is the lockup's
+     * txid once seen, for the record's `observed.funding_txid`.
+     */
+    case awaitingLockup(fundingTxid: String?, confirmations: UInt32, required: UInt32
+    )
+    /**
+     * The claim is signed and saved, and not broadcast. Take the swap's Dispatch claim, write
+     * `txid` to the record's `observed.claim_txid` unless it is there, then call again with
+     * `claim_held` set and the record as read after that.
+     */
+    case commitClaim(txid: String
+    )
+    /**
+     * The record can't rule out another claim, also this close to the timeout. Ask the user
+     * whether another device, or this one before a restore, was claiming the swap. Then set
+     * `user_confirmed`, and `claim_may_be_lost` unless the user says none was.
+     */
+    case needsConfirmation
+    /**
+     * The claim is due, but no server took it this time: call again.
+     */
+    case claimPending(txid: String
+    )
+    /**
+     * The claim is in the mempool.
+     */
+    case claimBroadcast(txid: String
+    )
+    /**
+     * A claim is in a block, of this device or another. It is final at 6 confirmations.
+     */
+    case claimed(txid: String, confirmations: UInt32, 
+        /**
+         * Whether it has an output with the exact address and amount of the `pay_to` passed:
+         * Paykit's `PaidPayee`, else its `PaidOther`. None when no `pay_to` was passed.
+         */paidPayee: Bool?, 
+        /**
+         * The 32-byte `evidence_ref` that closes the swap's Dispatch claim (swap spec Section 6,
+         * `done`): the BLAKE3 hash of the transaction with its witness.
+         */evidenceRef: Data
+    )
+    /**
+     * The provider took its lockup back. The payment returns, unless a claim made the preimage
+     * public and the provider settled it before. It is final at 6 confirmations.
+     */
+    case refunded(txid: String, confirmations: UInt32, 
+        /**
+         * As for `Claimed`.
+         */evidenceRef: Data
+    )
+    /**
+     * The Lightning payment failed back, so the lockup is the provider's and this device sends no
+     * claim. One another device sent can still confirm: the payee's attempt has failed only as
+     * swap spec Section 6 (`failed_back`) says.
+     */
+    case paymentReturned
+    /**
+     * Too close to the timeout to reveal the preimage: nothing is claimed and the payment
+     * returns.
+     */
+    case tooLate(timeoutBlockHeight: UInt32
+    )
+    /**
+     * The timeout passed and the chain shows no lockup.
+     */
+    case noLockup(timeoutBlockHeight: UInt32
+    )
+}
+
+
+#if compiler(>=6)
+extension PubkySwapDispatchState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypePubkySwapDispatchState: FfiConverterRustBuffer {
+    typealias SwiftType = PubkySwapDispatchState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> PubkySwapDispatchState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .awaitingLockup(fundingTxid: try FfiConverterOptionString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf), required: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 2: return .commitClaim(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 3: return .needsConfirmation
+        
+        case 4: return .claimPending(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 5: return .claimBroadcast(txid: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 6: return .claimed(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf), paidPayee: try FfiConverterOptionBool.read(from: &buf), evidenceRef: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 7: return .refunded(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf), evidenceRef: try FfiConverterData.read(from: &buf)
+        )
+        
+        case 8: return .paymentReturned
+        
+        case 9: return .tooLate(timeoutBlockHeight: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        case 10: return .noLockup(timeoutBlockHeight: try FfiConverterUInt32.read(from: &buf)
+        )
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: PubkySwapDispatchState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .awaitingLockup(fundingTxid,confirmations,required):
+            writeInt(&buf, Int32(1))
+            FfiConverterOptionString.write(fundingTxid, into: &buf)
+            FfiConverterUInt32.write(confirmations, into: &buf)
+            FfiConverterUInt32.write(required, into: &buf)
+            
+        
+        case let .commitClaim(txid):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case .needsConfirmation:
+            writeInt(&buf, Int32(3))
+        
+        
+        case let .claimPending(txid):
+            writeInt(&buf, Int32(4))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .claimBroadcast(txid):
+            writeInt(&buf, Int32(5))
+            FfiConverterString.write(txid, into: &buf)
+            
+        
+        case let .claimed(txid,confirmations,paidPayee,evidenceRef):
+            writeInt(&buf, Int32(6))
+            FfiConverterString.write(txid, into: &buf)
+            FfiConverterUInt32.write(confirmations, into: &buf)
+            FfiConverterOptionBool.write(paidPayee, into: &buf)
+            FfiConverterData.write(evidenceRef, into: &buf)
+            
+        
+        case let .refunded(txid,confirmations,evidenceRef):
+            writeInt(&buf, Int32(7))
+            FfiConverterString.write(txid, into: &buf)
+            FfiConverterUInt32.write(confirmations, into: &buf)
+            FfiConverterData.write(evidenceRef, into: &buf)
+            
+        
+        case .paymentReturned:
+            writeInt(&buf, Int32(8))
+        
+        
+        case let .tooLate(timeoutBlockHeight):
+            writeInt(&buf, Int32(9))
+            FfiConverterUInt32.write(timeoutBlockHeight, into: &buf)
+            
+        
+        case let .noLockup(timeoutBlockHeight):
+            writeInt(&buf, Int32(10))
+            FfiConverterUInt32.write(timeoutBlockHeight, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchState_lift(_ buf: RustBuffer) throws -> PubkySwapDispatchState {
+    return try FfiConverterTypePubkySwapDispatchState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypePubkySwapDispatchState_lower(_ value: PubkySwapDispatchState) -> RustBuffer {
+    return FfiConverterTypePubkySwapDispatchState.lower(value)
+}
+
+
+extension PubkySwapDispatchState: Equatable, Hashable {}
+
+extension PubkySwapDispatchState: Codable {}
+
+
+
+
+
+
 
 /**
  * Errors surfaced by the Pubky Swaps route module.
@@ -29407,6 +30205,30 @@ fileprivate struct FfiConverterOptionTypePubkyProfileSnapshot: FfiConverterRustB
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypePubkyProfileSnapshot.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypePubkySwapPayTo: FfiConverterRustBuffer {
+    typealias SwiftType = PubkySwapPayTo?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypePubkySwapPayTo.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypePubkySwapPayTo.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -33617,6 +34439,95 @@ public func pubkySwapsCommitRoute(quoteId: String, electrumUrl: String, mnemonic
         )
 }
 /**
+ * Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
+ * `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
+ * one signs and saves it and answers `CommitClaim`, and once the app holds the swap's Dispatch
+ * claim and the record holds the txid, the next one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
+ * its address and amount must match the record's. The rest of the lockup goes to `payout_address`, the wallet's own. Call again
+ * until the claim or the provider's refund has 6 confirmations.
+ */
+public func pubkySwapsDispatchAdvance(record: String, facts: PubkySwapClaimFacts, payTo: PubkySwapPayTo?, payoutAddress: String, electrumUrl: String, mnemonic: String, bip39Passphrase: String?)async throws  -> PubkySwapDispatchState  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_advance(FfiConverterString.lower(record),FfiConverterTypePubkySwapClaimFacts_lower(facts),FfiConverterOptionTypePubkySwapPayTo.lower(payTo),FfiConverterString.lower(payoutAddress),FfiConverterString.lower(electrumUrl),FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(bip39Passphrase)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePubkySwapDispatchState_lift,
+            errorHandler: FfiConverterTypePubkySwapError_lift
+        )
+}
+/**
+ * Check a provider's new contract before recording and paying it. `record` is the swap's record
+ * as JSON. `contract` is the kept `swap.contract` as the record will hold it: an answer of Paykit's
+ * `swap_held` as it is where its kind is `swap.contract`, and the `contract` in its body where it
+ * is a `swap.status`. The lockup is derived
+ * from the wallet's own keys, and the hold invoice, amount and timeout are checked against the
+ * quote and the chain. Write the contract, the `swap_id` and the `lockup` into the record, and pay
+ * only as Paykit's `swap_fund_payment` says. Not for a contract recovered after a provider loss,
+ * whose timeout belongs to an earlier tip.
+ */
+public func pubkySwapsDispatchCheckContract(record: String, contract: String, electrumUrl: String, mnemonic: String, bip39Passphrase: String?)async throws  -> PubkySwapDispatchContract  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_check_contract(FfiConverterString.lower(record),FfiConverterString.lower(contract),FfiConverterString.lower(electrumUrl),FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(bip39Passphrase)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypePubkySwapDispatchContract_lift,
+            errorHandler: FfiConverterTypePubkySwapError_lift
+        )
+}
+/**
+ * Check the price of a quote Paykit's `swap_quote` returned (its `body`) before committing to it,
+ * and get what it costs. Refused when its total isn't its parts, its fees are over the wallet's
+ * bound, or its lockup can't pay `pay_to` and the claim's fee at the quoted rate: then ask for a
+ * larger one. `pay_to` is `None` for a swap that pays the wallet itself.
+ */
+public func pubkySwapsDispatchCheckQuote(quoteBody: String, payTo: PubkySwapPayTo?, payoutAddress: String)throws  -> PubkySwapDispatchCost  {
+    return try  FfiConverterTypePubkySwapDispatchCost_lift(try rustCallWithError(FfiConverterTypePubkySwapError_lift) {
+    uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_check_quote(
+        FfiConverterString.lower(quoteBody),
+        FfiConverterOptionTypePubkySwapPayTo.lower(payTo),
+        FfiConverterString.lower(payoutAddress),$0
+    )
+})
+}
+/**
+ * The lockup to ask swap providers a quote for (`amount_sat` of Paykit's `swap_quote`), so that
+ * its claim pays `pay_to` exactly. It holds the claim's fee at `fee_rate_sat_vb`, the highest
+ * rate the wallet accepts; what the claim doesn't spend of it comes back to `payout_address`, the
+ * wallet's own.
+ */
+public func pubkySwapsDispatchLockupSat(payTo: PubkySwapPayTo, payoutAddress: String, feeRateSatVb: UInt64, network: Network)throws  -> UInt64  {
+    return try  FfiConverterUInt64.lift(try rustCallWithError(FfiConverterTypePubkySwapError_lift) {
+    uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_lockup_sat(
+        FfiConverterTypePubkySwapPayTo_lower(payTo),
+        FfiConverterString.lower(payoutAddress),
+        FfiConverterUInt64.lower(feeRateSatVb),
+        FfiConverterTypeNetwork_lower(network),$0
+    )
+})
+}
+/**
+ * The public values of a new swap on Pubky Dispatch, for its `swap.commit`: a fresh `owner_ref`,
+ * and the payment hash and claim key the wallet derives from it and the seed.
+ */
+public func pubkySwapsDispatchNewKeys(mnemonic: String, bip39Passphrase: String?)throws  -> PubkySwapDispatchKeys  {
+    return try  FfiConverterTypePubkySwapDispatchKeys_lift(try rustCallWithError(FfiConverterTypePubkySwapError_lift) {
+    uniffi_bitkitcore_fn_func_pubky_swaps_dispatch_new_keys(
+        FfiConverterString.lower(mnemonic),
+        FfiConverterOptionString.lower(bip39Passphrase),$0
+    )
+})
+}
+/**
  * The `swap/1` edges a Pubky Swaps provider advertises right now, read from its live offer
  * over iroh. The wallet's swap identity is derived from `mnemonic`.
  */
@@ -35300,6 +36211,21 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_commit_route() != 4882) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_advance() != 63446) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_contract() != 21533) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_quote() != 37141) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_lockup_sat() != 36403) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_new_keys() != 34370) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_provider_edges() != 4359) {
