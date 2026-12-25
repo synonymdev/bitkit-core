@@ -1285,6 +1285,12 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
     func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAddress: String?) async throws  -> OnchainSendResult
     
     /**
+     * Deletes the events with an id up to `up_to_id`. An id that is unknown or was
+     * acknowledged before is not an error.
+     */
+    func acknowledgeEvents(upToId: UInt64) async throws 
+    
+    /**
      * Loads another address type of account 0 from the store, or creates it. The next sync
      * full scans a new one.
      */
@@ -1415,6 +1421,16 @@ public protocol OnchainWalletProtocol: AnyObject, Sendable {
      * the ones a sync marked `Dropped`.
      */
     func listPendingBroadcasts() async throws  -> [OnchainPendingBroadcast]
+    
+    /**
+     * The oldest events that are not acknowledged, oldest first, at most `limit` (and at
+     * most 1,000). Read from the store, with no network call and without waiting for a
+     * sync. Read after `sync`, after every call that sends or bumps, and at start.
+     *
+     * Handle the events in order and acknowledge the last one handled. An app that stops
+     * between the two reads the same events again.
+     */
+    func listPendingEvents(limit: UInt32) async throws  -> [OnchainWalletEvent]
     
     /**
      * The outputs a send may spend now.
@@ -1671,6 +1687,27 @@ open func accelerateByCpfp(txid: String, feeRate: OnchainFeeRate?, destinationAd
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypeOnchainSendResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Deletes the events with an id up to `up_to_id`. An id that is unknown or was
+     * acknowledged before is not an error.
+     */
+open func acknowledgeEvents(upToId: UInt64)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_acknowledge_events(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt64.lower(upToId)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -2118,6 +2155,31 @@ open func listPendingBroadcasts()async throws  -> [OnchainPendingBroadcast]  {
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterSequenceTypeOnchainPendingBroadcast.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The oldest events that are not acknowledged, oldest first, at most `limit` (and at
+     * most 1,000). Read from the store, with no network call and without waiting for a
+     * sync. Read after `sync`, after every call that sends or bumps, and at start.
+     *
+     * Handle the events in order and acknowledge the last one handled. An app that stops
+     * between the two reads the same events again.
+     */
+open func listPendingEvents(limit: UInt32)async throws  -> [OnchainWalletEvent]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_pending_events(
+                    self.uniffiClonePointer(),
+                    FfiConverterUInt32.lower(limit)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletEvent.lift,
             errorHandler: FfiConverterTypeOnchainWalletError_lift
         )
 }
@@ -11580,6 +11642,152 @@ public func FfiConverterTypeOnchainAddressTypeBalance_lower(_ value: OnchainAddr
 
 
 /**
+ * A transaction as an event carries it: what an activity needs, taken when the event was
+ * made, so that handling the event later does not depend on what the wallet holds then.
+ */
+public struct OnchainEventTransaction {
+    /**
+     * Received minus sent, over the accounts the app has. Negative for a payment, fee
+     * included.
+     */
+    public var amountSats: Int64
+    /**
+     * Known when the wallet knows every input's previous output.
+     */
+    public var feeSats: UInt64?
+    public var feeRate: OnchainFeeRate?
+    /**
+     * For an incoming payment the wallet's address it pays, for an outgoing one the first
+     * address that is not the wallet's.
+     */
+    public var address: String?
+    /**
+     * When the wallet first saw the transaction unconfirmed, or else when the event was
+     * made, in seconds.
+     */
+    public var firstSeen: UInt64
+    public var inputs: [TxInput]
+    public var outputs: [TxOutput]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Received minus sent, over the accounts the app has. Negative for a payment, fee
+         * included.
+         */amountSats: Int64, 
+        /**
+         * Known when the wallet knows every input's previous output.
+         */feeSats: UInt64?, feeRate: OnchainFeeRate?, 
+        /**
+         * For an incoming payment the wallet's address it pays, for an outgoing one the first
+         * address that is not the wallet's.
+         */address: String?, 
+        /**
+         * When the wallet first saw the transaction unconfirmed, or else when the event was
+         * made, in seconds.
+         */firstSeen: UInt64, inputs: [TxInput], outputs: [TxOutput]) {
+        self.amountSats = amountSats
+        self.feeSats = feeSats
+        self.feeRate = feeRate
+        self.address = address
+        self.firstSeen = firstSeen
+        self.inputs = inputs
+        self.outputs = outputs
+    }
+}
+
+#if compiler(>=6)
+extension OnchainEventTransaction: Sendable {}
+#endif
+
+
+extension OnchainEventTransaction: Equatable, Hashable {
+    public static func ==(lhs: OnchainEventTransaction, rhs: OnchainEventTransaction) -> Bool {
+        if lhs.amountSats != rhs.amountSats {
+            return false
+        }
+        if lhs.feeSats != rhs.feeSats {
+            return false
+        }
+        if lhs.feeRate != rhs.feeRate {
+            return false
+        }
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.firstSeen != rhs.firstSeen {
+            return false
+        }
+        if lhs.inputs != rhs.inputs {
+            return false
+        }
+        if lhs.outputs != rhs.outputs {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(amountSats)
+        hasher.combine(feeSats)
+        hasher.combine(feeRate)
+        hasher.combine(address)
+        hasher.combine(firstSeen)
+        hasher.combine(inputs)
+        hasher.combine(outputs)
+    }
+}
+
+extension OnchainEventTransaction: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainEventTransaction: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainEventTransaction {
+        return
+            try OnchainEventTransaction(
+                amountSats: FfiConverterInt64.read(from: &buf), 
+                feeSats: FfiConverterOptionUInt64.read(from: &buf), 
+                feeRate: FfiConverterOptionTypeOnchainFeeRate.read(from: &buf), 
+                address: FfiConverterOptionString.read(from: &buf), 
+                firstSeen: FfiConverterUInt64.read(from: &buf), 
+                inputs: FfiConverterSequenceTypeTxInput.read(from: &buf), 
+                outputs: FfiConverterSequenceTypeTxOutput.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainEventTransaction, into buf: inout [UInt8]) {
+        FfiConverterInt64.write(value.amountSats, into: &buf)
+        FfiConverterOptionUInt64.write(value.feeSats, into: &buf)
+        FfiConverterOptionTypeOnchainFeeRate.write(value.feeRate, into: &buf)
+        FfiConverterOptionString.write(value.address, into: &buf)
+        FfiConverterUInt64.write(value.firstSeen, into: &buf)
+        FfiConverterSequenceTypeTxInput.write(value.inputs, into: &buf)
+        FfiConverterSequenceTypeTxOutput.write(value.outputs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainEventTransaction_lift(_ buf: RustBuffer) throws -> OnchainEventTransaction {
+    return try FfiConverterTypeOnchainEventTransaction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainEventTransaction_lower(_ value: OnchainEventTransaction) -> RustBuffer {
+    return FfiConverterTypeOnchainEventTransaction.lower(value)
+}
+
+
+/**
  * A server's fee estimate for confirmation within `target_blocks`.
  */
 public struct OnchainFeeEstimate {
@@ -12555,6 +12763,130 @@ public func FfiConverterTypeOnchainWalletConfig_lift(_ buf: RustBuffer) throws -
 #endif
 public func FfiConverterTypeOnchainWalletConfig_lower(_ value: OnchainWalletConfig) -> RustBuffer {
     return FfiConverterTypeOnchainWalletConfig.lower(value)
+}
+
+
+/**
+ * A change to the wallet's list of transactions, kept in the store until
+ * `acknowledge_events` names its id.
+ */
+public struct OnchainWalletEvent {
+    /**
+     * Rises with every event of a store and is never used twice.
+     */
+    public var id: UInt64
+    public var txid: String
+    /**
+     * The app's own doing, which it need not announce: a transaction this wallet made,
+     * also when a sync finds it again after it was dropped, a transaction replaced only
+     * by ones this wallet made, or a dropped one the app dismissed.
+     */
+    public var own: Bool
+    /**
+     * Found by a full scan, so it can be old: the app builds its activity from it and
+     * does not announce it.
+     */
+    public var history: Bool
+    public var kind: OnchainWalletEventKind
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Rises with every event of a store and is never used twice.
+         */id: UInt64, txid: String, 
+        /**
+         * The app's own doing, which it need not announce: a transaction this wallet made,
+         * also when a sync finds it again after it was dropped, a transaction replaced only
+         * by ones this wallet made, or a dropped one the app dismissed.
+         */own: Bool, 
+        /**
+         * Found by a full scan, so it can be old: the app builds its activity from it and
+         * does not announce it.
+         */history: Bool, kind: OnchainWalletEventKind) {
+        self.id = id
+        self.txid = txid
+        self.own = own
+        self.history = history
+        self.kind = kind
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletEvent: Sendable {}
+#endif
+
+
+extension OnchainWalletEvent: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletEvent, rhs: OnchainWalletEvent) -> Bool {
+        if lhs.id != rhs.id {
+            return false
+        }
+        if lhs.txid != rhs.txid {
+            return false
+        }
+        if lhs.own != rhs.own {
+            return false
+        }
+        if lhs.history != rhs.history {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(id)
+        hasher.combine(txid)
+        hasher.combine(own)
+        hasher.combine(history)
+        hasher.combine(kind)
+    }
+}
+
+extension OnchainWalletEvent: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletEvent: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletEvent {
+        return
+            try OnchainWalletEvent(
+                id: FfiConverterUInt64.read(from: &buf), 
+                txid: FfiConverterString.read(from: &buf), 
+                own: FfiConverterBool.read(from: &buf), 
+                history: FfiConverterBool.read(from: &buf), 
+                kind: FfiConverterTypeOnchainWalletEventKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletEvent, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.id, into: &buf)
+        FfiConverterString.write(value.txid, into: &buf)
+        FfiConverterBool.write(value.own, into: &buf)
+        FfiConverterBool.write(value.history, into: &buf)
+        FfiConverterTypeOnchainWalletEventKind.write(value.kind, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletEvent_lift(_ buf: RustBuffer) throws -> OnchainWalletEvent {
+    return try FfiConverterTypeOnchainWalletEvent.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletEvent_lower(_ value: OnchainWalletEvent) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletEvent.lower(value)
 }
 
 
@@ -30001,6 +30333,131 @@ extension OnchainWalletError: Foundation.LocalizedError {
 // Note that we don't yet support `indirect` for enums.
 // See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
 
+public enum OnchainWalletEventKind {
+    
+    /**
+     * The transaction is in the wallet's list, unconfirmed: a new one, or one that was
+     * evicted and is back.
+     */
+    case received(transaction: OnchainEventTransaction
+    )
+    /**
+     * The transaction is in a block: for the first time, or in another block than before.
+     */
+    case confirmed(transaction: OnchainEventTransaction, blockHash: String, blockHeight: UInt32, 
+        /**
+         * The block's time, in seconds.
+         */blockTime: UInt64
+    )
+    /**
+     * The transaction left the list, and `conflicts` are the listed transactions that spend
+     * one of its inputs.
+     */
+    case replaced(conflicts: [String]
+    )
+    /**
+     * The transaction was confirmed and is unconfirmed again.
+     */
+    case reorged
+    /**
+     * The transaction left the list and nothing listed spends its inputs.
+     */
+    case evicted
+}
+
+
+#if compiler(>=6)
+extension OnchainWalletEventKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletEventKind: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainWalletEventKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletEventKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .received(transaction: try FfiConverterTypeOnchainEventTransaction.read(from: &buf)
+        )
+        
+        case 2: return .confirmed(transaction: try FfiConverterTypeOnchainEventTransaction.read(from: &buf), blockHash: try FfiConverterString.read(from: &buf), blockHeight: try FfiConverterUInt32.read(from: &buf), blockTime: try FfiConverterUInt64.read(from: &buf)
+        )
+        
+        case 3: return .replaced(conflicts: try FfiConverterSequenceString.read(from: &buf)
+        )
+        
+        case 4: return .reorged
+        
+        case 5: return .evicted
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainWalletEventKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .received(transaction):
+            writeInt(&buf, Int32(1))
+            FfiConverterTypeOnchainEventTransaction.write(transaction, into: &buf)
+            
+        
+        case let .confirmed(transaction,blockHash,blockHeight,blockTime):
+            writeInt(&buf, Int32(2))
+            FfiConverterTypeOnchainEventTransaction.write(transaction, into: &buf)
+            FfiConverterString.write(blockHash, into: &buf)
+            FfiConverterUInt32.write(blockHeight, into: &buf)
+            FfiConverterUInt64.write(blockTime, into: &buf)
+            
+        
+        case let .replaced(conflicts):
+            writeInt(&buf, Int32(3))
+            FfiConverterSequenceString.write(conflicts, into: &buf)
+            
+        
+        case .reorged:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .evicted:
+            writeInt(&buf, Int32(5))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletEventKind_lift(_ buf: RustBuffer) throws -> OnchainWalletEventKind {
+    return try FfiConverterTypeOnchainWalletEventKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletEventKind_lower(_ value: OnchainWalletEventKind) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletEventKind.lower(value)
+}
+
+
+extension OnchainWalletEventKind: Equatable, Hashable {}
+
+extension OnchainWalletEventKind: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
 public enum PassphraseResponse {
     
     /**
@@ -36593,6 +37050,31 @@ fileprivate struct FfiConverterSequenceTypeOnchainWalletAccountConfig: FfiConver
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeOnchainWalletEvent: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainWalletEvent]
+
+    public static func write(_ value: [OnchainWalletEvent], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainWalletEvent.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainWalletEvent] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainWalletEvent]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainWalletEvent.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeOnchainWalletTransaction: FfiConverterRustBuffer {
     typealias SwiftType = [OnchainWalletTransaction]
 
@@ -37712,6 +38194,20 @@ public func addTags(walletId: String, activityId: String, tags: [String])throws 
         FfiConverterSequenceString.lower(tags),$0
     )
 }
+}
+/**
+ * Applies events read from `OnchainWallet::list_pending_events` to the on-chain activities
+ * of `wallet_id`, in order and in one transaction, and returns the ids of the activities it
+ * created. Applying the same events again changes nothing more, so acknowledge them after
+ * this returned.
+ */
+public func applyOnchainWalletEvents(walletId: String, events: [OnchainWalletEvent])throws  -> [String]  {
+    return try  FfiConverterSequenceString.lift(try rustCallWithError(FfiConverterTypeActivityError_lift) {
+    uniffi_bitkitcore_fn_func_apply_onchain_wallet_events(
+        FfiConverterString.lower(walletId),
+        FfiConverterSequenceTypeOnchainWalletEvent.lower(events),$0
+    )
+})
 }
 /**
  * Approve a Pubky cookie auth URL with the identity's key and post its
@@ -40978,6 +41474,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_add_tags() != 61276) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_apply_onchain_wallet_events() != 32742) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_approve_pubky_auth() != 18749) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -41716,6 +42215,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_onchainwallet_accelerate_by_cpfp() != 38831) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_acknowledge_events() != 38097) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_add_address_type_to_monitor() != 38035) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -41777,6 +42279,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_pending_broadcasts() != 41607) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_pending_events() != 54080) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_onchainwallet_list_spendable_outputs() != 58563) {
