@@ -933,6 +933,74 @@ async fn cached_wallet_follows_the_server() {
     );
 }
 
+/// A replacement that reaches the server during a scan can be listed next to what it replaced.
+/// The account has one of them: the one with the higher fee, or the one in a block.
+#[tokio::test]
+async fn one_of_two_conflicting_transactions_counts() {
+    // Txids decide nothing: several amounts give both orders.
+    for extra in 0..6 {
+        let account = account_with_coins(AccountType::NativeSegwit, &[100_000]);
+        let server = &account.server;
+        let key = account.keys.account_xpub(AccountType::NativeSegwit, 0);
+        let to = foreign(&account.keys, AccountType::NativeSegwit, 3);
+        let regtest = Some(Network::Regtest);
+        let listed = || async {
+            let url = server.url();
+            let history =
+                get_transaction_history(&key, &url, regtest, Some(AccountType::NativeSegwit))
+                    .await
+                    .unwrap();
+            let mut txids: Vec<String> = history
+                .transactions
+                .iter()
+                .map(|tx| tx.txid.clone())
+                .collect();
+            txids.sort();
+            txids
+        };
+        let all_of = || async {
+            let everything = compose(account.wallet(true), vec![send_max(&to)], &[1.0], None).await;
+            spent_by(&everything[0])
+        };
+        let before = listed().await;
+        assert_eq!(before.len(), 1);
+        let coin = OutPoint::new(before[0].parse().unwrap(), 0);
+        let with = |more: &[Txid]| {
+            let mut txids = before.clone();
+            txids.extend(more.iter().map(|txid| txid.to_string()));
+            txids.sort();
+            txids
+        };
+        let paying = |change: u32, fee: u64| {
+            let rest = 70_000 - extra - fee;
+            FakeElectrum::tx(
+                &[coin],
+                &[(to.clone(), 30_000 + extra), (account.int(change), rest)],
+            )
+        };
+
+        let first = server.to_mempool(&paying(0, 1_000));
+        assert_eq!(all_of().await, 69_000 - extra);
+        // The change of the first one is spent, with a fee above the replacement's.
+        let child = server.to_mempool(&FakeElectrum::tx(
+            &[OutPoint::new(first, 1)],
+            &[(account.int(2), 60_000)],
+        ));
+        assert_eq!(listed().await, with(&[first, child]));
+        assert_eq!(all_of().await, 60_000);
+
+        let second = server.to_mempool(&paying(1, 2_000));
+        assert_eq!(listed().await, with(&[second]));
+        assert_eq!(all_of().await, 68_000 - extra);
+
+        // The first one is in a block after all, and its child counts again.
+        server.unlist(&first);
+        server.mine(&[paying(0, 1_000)]);
+        assert_eq!(listed().await, with(&[first, child]));
+        assert_eq!(all_of().await, 60_000);
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // Sweep
 // ---------------------------------------------------------------------------------------------
