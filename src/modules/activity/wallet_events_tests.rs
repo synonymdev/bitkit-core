@@ -554,8 +554,30 @@ fn an_incoming_payment_react_native_boosted_stays_incoming() {
         received_event("transfer", 0, 10_000, None),
         confirmed("transfer", details(10_300, 10_000, Some(300)), 2_000),
     ];
-    db.apply_onchain_wallet_events(WALLET, &events).unwrap();
-    assert_eq!(get(&db, "transfer").tx_type, PaymentType::Sent);
+    for _ in 0..2 {
+        db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+        let after = get(&db, "transfer");
+        // As ldk-node counts a payment to the wallet itself.
+        assert_eq!((after.tx_type, after.value), (PaymentType::Sent, 0));
+    }
+}
+
+#[test]
+fn a_payment_first_seen_by_its_change_is_the_payment_in_the_end() {
+    for change in [20_000, 60_000] {
+        let (_dir, mut db) = new_db();
+        let events = [
+            received_event("paid", 0, change, None),
+            confirmed("paid", details(change + 30_300, change, Some(300)), 2_000),
+        ];
+        for _ in 0..2 {
+            db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+            let after = get(&db, "paid");
+            assert_eq!((after.tx_type, after.value), (PaymentType::Sent, 30_000));
+            assert_eq!(after.fee, 300);
+            assert_eq!(after.address, THEIRS);
+        }
+    }
 }
 
 #[test]
@@ -606,14 +628,21 @@ fn coins_moved_from_an_address_type_turned_off_since_have_come_in() {
         .unwrap();
     let before = get(&db, "moved");
     assert_eq!((before.tx_type, before.value), (PaymentType::Sent, 0));
-    db.apply_onchain_wallet_events(WALLET, &events[1..])
-        .unwrap();
-    let after = get(&db, "moved");
-    assert_eq!(
-        (after.tx_type, after.value),
-        (PaymentType::Received, 49_700)
-    );
-    assert_eq!(after.address, OURS);
+    // The second time is the batch read again after a crash.
+    for events in [&events[1..], &events[..]] {
+        db.apply_onchain_wallet_events(WALLET, events).unwrap();
+        let after = get(&db, "moved");
+        assert_eq!(
+            (after.tx_type, after.value),
+            (PaymentType::Received, 49_700)
+        );
+        assert_eq!(after.address, OURS);
+        let details = db
+            .get_transaction_details(WALLET, "moved")
+            .unwrap()
+            .unwrap();
+        assert_eq!(details.amount_sats, 49_700);
+    }
 }
 
 #[test]

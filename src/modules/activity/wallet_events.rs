@@ -25,7 +25,8 @@ impl ActivityDB {
     ///
     /// An activity is found by its txid, whatever its id, and keeps its id, contact, tags,
     /// transfer flag, channel, transfer txid, seen time, boost list, a fee rate it has and
-    /// a value larger than the event's. A new one has the txid as its id and takes the
+    /// a value larger than the event's. The value and address of one that came in are not
+    /// kept when the transaction turns out to be the wallet's own. A new one has the txid as its id and takes the
     /// pre-activity metadata of its address or txid. When another transaction's activity
     /// already has that id, no activity is made.
     ///
@@ -144,12 +145,21 @@ impl ActivityDB {
                 .unsigned_abs()
                 .saturating_sub(if sent { fee } else { 0 }),
         };
+        // The entry React Native made for the CPFP of an incoming payment stays incoming:
+        // its child pays the wallet itself, which counts as sent. No other activity has an
+        // id that is not its txid.
+        let boosted_incoming = existing.as_ref().is_some_and(|activity| {
+            activity.id != txid && activity.tx_type == PaymentType::Received
+        });
         // A larger stored value stays: the app wrote it, for a channel's transaction. The
-        // one exception is the value this function stored while the fee was not known.
+        // exceptions are the value this function stored while the fee was not known, and what
+        // came in with a transaction that turns out to be the wallet's own.
         let stored_value = existing
             .as_ref()
             .filter(|activity| {
-                !sent || activity.is_transfer || activity.fee > 0 || activity.value != value + fee
+                let was_sent = activity.tx_type == PaymentType::Sent || boosted_incoming;
+                let with_fee = activity.fee == 0 && activity.value == value + fee;
+                !sent || activity.is_transfer || (was_sent && !with_fee)
             })
             .map_or(0, |activity| activity.value);
         let known_address = |activity: &OnchainActivity| {
@@ -157,18 +167,22 @@ impl ActivityDB {
         };
         let stored_address = existing.as_ref().and_then(known_address);
         // An address the activity has stays: the app stored the one it paid, or the one
-        // of a channel's transaction.
-        let address = stored_address.or(found.address.clone().filter(|_| !half_seen));
+        // of a channel's transaction. One that came in has the wallet's own address, which is
+        // that of the change when the transaction turns out to be a payment.
+        let own_address = sent
+            && !boosted_incoming
+            && existing.as_ref().is_some_and(|activity| {
+                activity.tx_type == PaymentType::Received && !activity.is_transfer
+            });
+        let found_address = found.address.clone().filter(|_| !half_seen);
+        let address = match own_address {
+            true => found_address.or(stored_address),
+            false => stored_address.or(found_address),
+        };
         let seen = existing
             .as_ref()
             .map_or(found.first_seen, |activity| activity.timestamp);
         let was = |get: fn(&OnchainActivity) -> bool| existing.as_ref().is_some_and(get);
-        // The entry React Native made for the CPFP of an incoming payment stays incoming:
-        // its child pays the wallet itself, which counts as sent. No other activity has an
-        // id that is not its txid.
-        let boosted_incoming = existing.as_ref().is_some_and(|activity| {
-            activity.id != txid && activity.tx_type == PaymentType::Received
-        });
         let activity = OnchainActivity {
             wallet_id: wallet_id.to_string(),
             id: existing
