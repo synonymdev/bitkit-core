@@ -263,6 +263,20 @@ impl Model {
                             free_of.extend(replaced.free_of.iter().copied());
                         }
                     }
+                    // The other way round too: what did not have to share a coin with a
+                    // transaction that was dismissed, and that a server listed again, does
+                    // not have to share one with its fee bump.
+                    let replaced: Vec<Txid> = self
+                        .handed
+                        .iter()
+                        .filter(|handed| shares_input(tx, &handed.tx))
+                        .map(|handed| handed.tx.compute_txid())
+                        .collect();
+                    for other in &mut self.handed {
+                        if replaced.iter().any(|txid| other.free_of.contains(txid)) {
+                            other.free_of.insert(txid);
+                        }
+                    }
                     self.by_txid.insert(txid, self.handed.len());
                     self.handed.push(Handed {
                         tx: tx.clone(),
@@ -2064,7 +2078,12 @@ async fn no_history_pays_a_payment_twice_3() {
 /// - 300265, 301057, 300826, 311067: other shapes of these;
 /// - 720044: a payment of a type that was turned off, in a block, was listed as dropped;
 /// - 604033: a lost payment stayed accepted while a later child of it waited for its own
-///   second miss.
+///   second miss;
+/// - 960437: a payment the server had lost stayed accepted after a rebroadcast whose answer
+///   was lost;
+/// - 960225, 960774: no fault of the wallet. A dismissed payment that a server listed again
+///   was bumped, and the check asked the bump to share a coin with the payment made after
+///   the dismissal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_histories_that_found_something_hold() {
     let as_found = Options {
@@ -2082,7 +2101,9 @@ async fn the_histories_that_found_something_hold() {
         ..PROMISED
     };
     histories(720_044, 1, as_found).await;
-    histories(604_033, 1, PROMISED).await;
+    for seed in [604_033, 960_437, 960_225, 960_774] {
+        histories(seed, 1, PROMISED).await;
+    }
 }
 
 /// More histories, for a run after a change to how payments are guarded:

@@ -2184,7 +2184,7 @@ async fn short_session(dir: &std::path::Path, chain: &Arc<FakeChain>) -> String 
     wallet.clone().sync().await.unwrap();
     wallet.clone().sync().await.unwrap();
     let rows = stored_rows(&wallet);
-    wallet.age_misses_for_test(59);
+    wallet.age_misses_for_test(50);
     wallet.clone().stop().await.unwrap();
     rows
 }
@@ -2201,7 +2201,7 @@ async fn a_lost_send_is_dropped_by_an_app_that_is_never_open_for_a_minute() {
 
     // The first session misses it, and the miss is stored with its time.
     assert_eq!(short_session(dir.path(), &chain).await, "accepted:send:1");
-    // The next one comes 59 seconds after that miss: still too early.
+    // The next one comes 50 seconds after that miss: still too early.
     assert_eq!(short_session(dir.path(), &chain).await, "accepted:send:1");
     // And the one after it is the second miss, more than a minute after the first.
     assert_eq!(short_session(dir.path(), &chain).await, "dropped:send:1");
@@ -2243,6 +2243,56 @@ async fn a_stored_miss_is_forgotten_with_the_server_it_came_from() {
     assert!(chain.relay(&chain.last_broadcast()));
     wallet.clone().sync().await.unwrap();
     assert_eq!(missed(&wallet), "0");
+}
+
+#[tokio::test]
+async fn a_missed_payment_sent_again_without_an_answer_is_not_accepted() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 90_000, 80_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let sent = accepted(&send(&wallet, recipient(), 30_000).await);
+    let tx = chain.last_broadcast();
+    let state = |rows: &[OnchainPendingBroadcast]| state_in(rows, sent);
+
+    // The server loses it, a sync misses it, and the next broadcast never arrives.
+    chain.drop_tx(sent);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state(&pending(&wallet).await),
+        Some(OnchainBroadcastState::Accepted)
+    );
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    wallet
+        .clone()
+        .rebroadcast_transaction(sent.to_string())
+        .await
+        .unwrap();
+    assert_eq!(
+        state(&pending(&wallet).await),
+        Some(OnchainBroadcastState::Unknown)
+    );
+    // No server is known to have it, so a payment to the same address does not go out
+    // beside it.
+    let beside = wallet
+        .clone()
+        .send_to_address(recipient(), 20_000, rate(2), None)
+        .await;
+    assert!(
+        matches!(
+            beside,
+            Err(OnchainWalletError::UnsettledBroadcastPaysAddress { .. })
+        ),
+        "{beside:?}"
+    );
+
+    assert!(chain.relay(&tx));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        state(&pending(&wallet).await),
+        Some(OnchainBroadcastState::Accepted)
+    );
 }
 
 #[tokio::test]
