@@ -97,11 +97,6 @@ pub async fn list_pubky_directory_page(
     directory_page(&directory, cursor.as_ref(), limit, entries)
 }
 
-/// Entries asked for in each page of a listing that is read whole.
-pub(super) const LIST_PAGE_LIMIT: u16 = 100;
-/// Pages after which a listing that is read whole fails.
-pub(super) const LIST_MAX_PAGES: usize = 100;
-
 /// Longest directory entry line read from a homeserver, in bytes.
 const MAX_LIST_LINE_BYTES: usize = 4096;
 
@@ -127,6 +122,16 @@ pub(super) async fn list_page(
         .send()
         .await
         .map_err(|e| PubkyError::transport(format!("{context}: {}", e.without_url())))?;
+    read_page(response, limit, context).await
+}
+
+/// Read one page of a listing, at most `limit` entries' worth of bytes, or an
+/// empty page for a missing directory.
+pub(super) async fn read_page(
+    response: reqwest13::Response,
+    limit: u16,
+    context: &str,
+) -> Result<Vec<PubkyResource>, PubkyError> {
     let max_bytes = usize::from(limit) * MAX_LIST_LINE_BYTES;
     let Some(body) = read_response(response, max_bytes, context).await? else {
         return Ok(Vec::new());

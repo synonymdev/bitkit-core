@@ -246,7 +246,10 @@ async fn serve(
         format!("HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
             .into_bytes();
     reply.extend_from_slice(&body[..sent]);
-    write(&mut stream, &reply).await.unwrap();
+    if write(&mut stream, &reply).await.is_err() {
+        // The client hung up on an answer that is too long for it.
+        return;
+    }
     if sent == length {
         let _ = stream.shutdown().await;
         // Closing with an unread request body would reset the connection.

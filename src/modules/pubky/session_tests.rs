@@ -17,6 +17,7 @@ use super::read_limit_tests::{
     assert_closed_at_limit, assert_over_limit, default_client, request_line, Answer, Folder,
     Homeserver, FOLDER, GRANT_SESSION, LIMIT_MS, SESSION,
 };
+use super::session::list_files;
 use super::PubkyError;
 use crate::{pubky_session_is_current, pubky_session_list_files};
 
@@ -47,7 +48,7 @@ async fn a_list_has_the_files_of_every_page() {
         (100, None, 2),
         (101, None, 3),
         (250, None, 4),
-        (100, Some(1), 101),
+        (101, Some(1), 102),
     ] {
         let homeserver = holding(files).await;
         homeserver.script.lock().unwrap().folder.page = page;
@@ -101,9 +102,33 @@ async fn only_a_missing_folder_is_an_empty_list() {
                 PubkyError::FetchFailed { .. } => matches!(status, 404 | 410),
                 _ => false,
             };
-            let names_status = error.to_string().contains(&format!("HTTP {status}"));
-            assert!(as_expected && names_status, "{status}: {error:?}");
+            // Both apps match on the reason of a refusal.
+            let context = match status {
+                401 | 403 => "Pubky session rejected",
+                _ => "list Pubky directory",
+            };
+            let reason = format!("{context} (HTTP {status})");
+            assert!(
+                as_expected && error.to_string().ends_with(&format!(": {reason}")),
+                "{status}: {error:?}"
+            );
         }
+    }
+    // Refused before the folder was asked for.
+    for status in [401, 403] {
+        let homeserver = holding(3).await;
+        for (secret, restore) in [
+            (homeserver.secret(), SESSION),
+            (homeserver.grant(), GRANT_SESSION),
+        ] {
+            homeserver.script.lock().unwrap().next = vec![(restore, Answer::Status(status))];
+            let result = list(secret, None).await;
+            assert!(
+                matches!(result, Err(PubkyError::AuthFailed { .. })),
+                "{restore}, {status}: {result:?}"
+            );
+        }
+        assert_eq!(homeserver.count(FOLDER), 0);
     }
     default_client().await;
 }
@@ -121,34 +146,43 @@ async fn a_list_starts_over_with_a_restored_session() {
     ];
     let listed = list(homeserver.secret(), None).await.unwrap();
     assert_eq!(listed, names(150));
+    // Three for each whole list, and the two before the session was restored.
+    assert_eq!(homeserver.count(FOLDER), 3 + 2 + 3);
     default_client().await;
 }
 
 #[tokio::test]
 async fn a_failed_grant_renewal_is_no_missing_folder() {
     let _client = CLIENT_CONFIG.lock().await;
-    let homeserver = holding(150).await;
-    let grant = homeserver.grant();
-    assert_eq!(list(grant.clone(), None).await.unwrap(), names(150));
+    for status in [404, 410] {
+        let homeserver = holding(150).await;
+        let grant = homeserver.grant();
+        assert_eq!(list(grant.clone(), None).await.unwrap(), names(150));
 
-    // Refused once, the session is restored and the list starts over.
-    let refused = (GRANT_SESSION, Answer::Status(404));
-    homeserver.script.lock().unwrap().next = vec![refused];
-    assert_eq!(list(grant.clone(), None).await.unwrap(), names(150));
+        for renewals_before in [0, 1] {
+            let mut attempt = vec![(GRANT_SESSION, Answer::Usual); renewals_before];
+            attempt.push((GRANT_SESSION, Answer::Status(status)));
+            // Refused once, the session is restored and the list starts over.
+            homeserver.script.lock().unwrap().next = attempt.clone();
+            let listed = list(grant.clone(), None).await.unwrap();
+            assert_eq!(listed, names(150), "{status} after {renewals_before}");
 
-    for pages_before in [0, 1] {
-        // This bearer is renewed before each page and again with its request.
-        let mut attempt = vec![(GRANT_SESSION, Answer::Usual); 2 * pages_before];
-        attempt.push(refused);
-        let restore = [(GRANT_SESSION, Answer::Usual)];
-        homeserver.script.lock().unwrap().next = [&attempt[..], &restore, &attempt].concat();
-        let result = list(grant.clone(), None).await;
-        assert!(
-            matches!(&result, Err(PubkyError::Identity { reason })
-                if reason == "renew Pubky grant session (HTTP 404)"),
-            "{pages_before}: {result:?}"
-        );
-        assert!(homeserver.script.lock().unwrap().next.is_empty());
+            let restore = [(GRANT_SESSION, Answer::Usual)];
+            homeserver.script.lock().unwrap().next = [&attempt[..], &restore, &attempt].concat();
+            let result = list(grant.clone(), None).await;
+            assert!(
+                matches!(&result, Err(PubkyError::Identity { reason })
+                    if *reason == format!("renew Pubky grant session (HTTP {status})")),
+                "{status} after {renewals_before}: {result:?}"
+            );
+            assert!(homeserver.script.lock().unwrap().next.is_empty());
+        }
+
+        // Restored, then renewed before each of its three pages and never with
+        // the listing request, whose 404 has to be the folder's.
+        let before = homeserver.count(GRANT_SESSION);
+        assert_eq!(list(grant, None).await.unwrap(), names(150));
+        assert_eq!(homeserver.count(GRANT_SESSION) - before, 3);
     }
     default_client().await;
 }
@@ -166,13 +200,32 @@ async fn a_list_that_does_not_end_fails() {
     );
     assert_eq!(homeserver.count(FOLDER), 2);
 
-    let homeserver = holding(101).await;
+    let homeserver = holding(3).await;
     homeserver.script.lock().unwrap().folder.page = Some(1);
+    let list_pages = |max| list_files(homeserver.secret(), "/priv/folder/".into(), max);
+    assert_eq!(list_pages(3).await.unwrap(), names(3));
+    let result = list_pages(2).await;
+    assert!(
+        matches!(&result, Err(PubkyError::InvalidInput { reason })
+            if reason.contains("exceeded 2 pages")),
+        "{result:?}"
+    );
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_list_refuses_a_page_over_its_size_limit() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = Homeserver::start(&[]).await;
+    let long = "a".repeat(5_000);
+    let entries = names(100).into_iter().map(|name| name + &long).collect();
+    homeserver.script.lock().unwrap().folder.entries = entries;
     let result = list(homeserver.secret(), None).await;
     assert!(
         matches!(&result, Err(PubkyError::InvalidInput { reason })
-            if reason.contains("exceeded 100 pages")),
-        "{result:?}"
+            if reason == "list Pubky directory: response exceeds 409600 bytes"),
+        "{:?}",
+        result.map(|names| names.len())
     );
     default_client().await;
 }
