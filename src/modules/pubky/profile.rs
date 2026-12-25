@@ -156,7 +156,7 @@ use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
 use super::lock::{lock_error, missing_scope, with_write_lock};
 use super::profile_json::*;
-use super::resolve::{decode_pubky_uri, list_page, read_response};
+use super::resolve::{decode_pubky_uri, list_page, read_response, LIST_MAX_PAGES, LIST_PAGE_LIMIT};
 
 const MAX_PUBKY_PROFILE_BYTES: usize = 256 * 1024;
 // The flag lists every migrated object path; pubky.app reads it up to 64 MiB.
@@ -164,8 +164,6 @@ const MAX_MIGRATION_FLAG_BYTES: usize = 64 * 1024 * 1024;
 const MAX_PUBKY_APP_AVATAR_BYTES: usize = 5 * 1024 * 1024;
 const PUBKY_APP_PATH_PREFIX: &str = "/pub/pubky.app/";
 const SOCIAL_V1_MIGRATION_FLAG_CAPABILITY: &str = "/priv/social/v1/_migrated.json:r";
-const LIST_PAGE_LIMIT: u16 = 100;
-const LIST_MAX_PAGES: usize = 100;
 
 /// A Pubky app profile with the revision of the exact bytes it was read from.
 #[derive(uniffi::Record, Debug, Clone)]

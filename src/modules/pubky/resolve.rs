@@ -97,6 +97,11 @@ pub async fn list_pubky_directory_page(
     directory_page(&directory, cursor.as_ref(), limit, entries)
 }
 
+/// Entries asked for in each page of a listing that is read whole.
+pub(super) const LIST_PAGE_LIMIT: u16 = 100;
+/// Pages after which a listing that is read whole fails.
+pub(super) const LIST_MAX_PAGES: usize = 100;
+
 /// Longest directory entry line read from a homeserver, in bytes.
 const MAX_LIST_LINE_BYTES: usize = 4096;
 

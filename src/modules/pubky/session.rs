@@ -1,12 +1,15 @@
 //! Legacy cookie-session helpers. Grant sessions live in `grant.rs`.
 #![allow(deprecated)]
 
-use pubky::{PubkySession, PublicKey, ResourcePath};
+use pubky::{PubkyResource, PubkySession, PublicKey, ResourcePath};
 
 use super::client::{get_pubky, with_session};
 use super::errors::{is_not_found, PubkyError};
 use super::keys::keypair_from_hex;
-use super::resolve::{read_response, MAX_PUBKY_FILE_BYTES};
+use super::resolve::{
+    decode_pubky_uri, directory_page, read_response, LIST_MAX_PAGES, LIST_PAGE_LIMIT,
+    MAX_PUBKY_FILE_BYTES,
+};
 
 pub(super) fn export_cookie_secret(session: &PubkySession) -> Result<String, PubkyError> {
     session
@@ -201,6 +204,71 @@ pub async fn pubky_session_list(
             .await
             .map_err(|e| session_error(e, |reason| PubkyError::FetchFailed { reason }))?;
         Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
+    })
+    .await
+}
+
+/// The names of all files directly in `dir_path`, read through the user's
+/// session, so `/priv/` directories can be listed too. `dir_path` must end with
+/// `/`. Directories in it are left out.
+///
+/// The names come from every page of the listing, or the call fails: a list is
+/// never cut off. It is empty only when the homeserver answers that the
+/// directory is missing or holds no file; a refused session or path is an
+/// error. Accepts cookie and grant session secrets.
+pub async fn pubky_session_list_files(
+    session_secret: String,
+    dir_path: String,
+) -> Result<Vec<String>, PubkyError> {
+    const CONTEXT: &str = "list Pubky directory";
+    plain_session_path(&dir_path)?;
+    if !dir_path.ends_with('/') {
+        return Err(PubkyError::invalid(format!(
+            "{CONTEXT}: path must end with /"
+        )));
+    }
+    let dir_path = dir_path.as_str();
+    with_session(&session_secret, |session| async move {
+        let invalid = |e: pubky::Error| PubkyError::invalid(format!("{CONTEXT}: {e}"));
+        let directory = PubkyResource::new(session.public_key(), dir_path).map_err(invalid)?;
+        let storage = session.storage();
+        let mut files = Vec::new();
+        let mut last: Option<PubkyResource> = None;
+        // Homeservers may return short pages, so only an empty one ends the
+        // list, one request after the last page.
+        for _ in 0..=LIST_MAX_PAGES {
+            // Due in the middle of a long list too.
+            renew_grant(&session).await?;
+            let mut page = storage
+                .list(dir_path)
+                .map_err(invalid)?
+                .shallow(true)
+                .limit(LIST_PAGE_LIMIT);
+            if let Some(last) = &last {
+                // The homeserver expects a decoded storage cursor.
+                page = page.cursor(&decode_pubky_uri(&last.to_pubky_url(), CONTEXT)?);
+            }
+            let entries = match page.send().await {
+                Ok(entries) => entries,
+                // After the first page the names read so far would be a cut list.
+                Err(e) if last.is_none() && is_not_found(&e) => return Ok(files),
+                Err(e) => return Err(session_read_error(CONTEXT, e)),
+            };
+            let Some(next) = entries.last().cloned() else {
+                return Ok(files);
+            };
+            for uri in directory_page(&directory, last.as_ref(), LIST_PAGE_LIMIT, entries)? {
+                let uri = decode_pubky_uri(&uri, CONTEXT)?;
+                // A directory ends with `/`, which leaves no name.
+                if let Some(name) = uri.rsplit('/').next().filter(|name| !name.is_empty()) {
+                    files.push(name.to_string());
+                }
+            }
+            last = Some(next);
+        }
+        Err(PubkyError::invalid(format!(
+            "{CONTEXT}: listing exceeded {LIST_MAX_PAGES} pages"
+        )))
     })
     .await
 }
