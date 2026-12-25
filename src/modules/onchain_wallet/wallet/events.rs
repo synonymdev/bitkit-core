@@ -151,14 +151,15 @@ fn event_transaction(state: &WalletState, listed: &Listed, now: u64) -> OnchainE
             }
         })
         .collect();
-    // The wallet's address an incoming payment pays, the first other one for a payment.
+    // The wallet's address an incoming payment pays, the first other one for a payment:
+    // the first such output that has an address.
     let incoming = amount_sats >= 0;
     let address = tx
         .output
         .iter()
         .zip(&outputs)
-        .find(|(output, _)| mine(&output.script_pubkey) == incoming)
-        .and_then(|(_, output)| output.scriptpubkey_address.clone());
+        .filter(|(output, _)| mine(&output.script_pubkey) == incoming)
+        .find_map(|(_, output)| output.scriptpubkey_address.clone());
     OnchainEventTransaction {
         amount_sats,
         fee_sats,
@@ -234,6 +235,22 @@ pub(super) fn changes(
             history: before.is_none() && listed.scanned,
             kind,
         });
+        // A fee bump of a transaction that had left the list before, as a dropped one:
+        // nothing else tells that the new one stands in its place.
+        let replaced = state.sends.replaces(txid).filter(|old| {
+            before.is_none() && !now.contains_key(old) && !state.reported.contains_key(old)
+        });
+        if let Some(old) = replaced {
+            events.push(OnchainWalletEvent {
+                id: 0,
+                txid: old.to_string(),
+                own: true,
+                history: false,
+                kind: OnchainWalletEventKind::Replaced {
+                    conflicts: vec![txid.to_string()],
+                },
+            });
+        }
     }
     for txid in &held {
         if let Some(reported) = state.reported.get(txid) {
@@ -308,15 +325,24 @@ pub(super) fn reported_at_open(state: &WalletState) -> Reported {
             (*txid, (Arc::clone(&listed.tx), block))
         })
         .collect();
-    for (txid, replaces) in state.sends.unanswered(false) {
-        if reported.remove(&txid).is_none() {
-            continue;
-        }
-        // What it replaced was listed until then, unless its row says it was dropped.
-        let replaced =
-            replaces.and_then(|replaced| Some((replaced, state.sends.standing(&replaced)?)));
-        if let Some((replaced, tx)) = replaced {
-            reported.entry(replaced).or_insert((tx, None));
+    let unanswered: HashMap<Txid, Option<Txid>> =
+        state.sends.unanswered(false).into_iter().collect();
+    // First every unanswered transaction leaves, then what they replaced comes back, so
+    // the order of the rows does not matter.
+    let untold: Vec<Txid> = unanswered
+        .keys()
+        .filter(|txid| reported.remove(*txid).is_some())
+        .copied()
+        .collect();
+    for txid in untold {
+        // What it replaced was listed until then, unless its row says it was dropped. An
+        // unanswered one it replaced may have been told as well, and so on down the bumps.
+        let mut replaces = unanswered.get(&txid).copied().flatten();
+        while let Some(replaced) = replaces {
+            if let Some(tx) = state.sends.standing(&replaced) {
+                reported.entry(replaced).or_insert((tx, None));
+            }
+            replaces = unanswered.get(&replaced).copied().flatten();
         }
     }
     reported
