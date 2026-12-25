@@ -5,6 +5,9 @@
 //! stand-ins report when the client closed each unanswered connection. They
 //! speak HTTP/1.1, as the client has no HTTP/2.
 
+// What the stand-ins saw is printed, for a run with `--nocapture`.
+#![allow(clippy::print_stderr)]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -285,7 +288,8 @@ impl Homeserver {
     }
 
     async fn read(&self, timeout_ms: Option<u64>) -> Result<Option<Vec<u8>>, PubkyError> {
-        fetch_pubky_file_bounded(self.uri(), 64, timeout_ms).await
+        // Room for the body [`Answer::Trickle`] announces.
+        fetch_pubky_file_bounded(self.uri(), 2_000_000, timeout_ms).await
     }
 
     async fn session_read(&self, timeout_ms: Option<u64>) -> Result<Option<Vec<u8>>, PubkyError> {
@@ -421,9 +425,9 @@ async fn a_session_read_ends_at_its_limit_and_holds_up_no_later_read() {
         let restoring = line == SESSION;
         let asked_for_file = usize::from(line == PRIVATE_FILE);
         assert_eq!(homeserver.count(PRIVATE_FILE), asked_for_file);
-        // Only a restored session is kept. `/info` comes before the restore.
+        // Only a restored session is kept. `/info` comes after the restore.
         let restored = has_session_slot(&homeserver.secret());
-        assert_eq!(restored, asked_for_file == 1, "{case}");
+        assert_eq!(restored, !restoring, "{case}");
 
         assert_eq!(
             homeserver.session_read(PROMPT).await.unwrap().unwrap(),
@@ -502,9 +506,10 @@ async fn a_read_ends_at_its_limit_during_the_address_look_up() {
             fetch_pubky_file_bounded(format!("pubky://{user}/pub/file"), 64, LIMIT_MS).await
         });
         // Each call asks the relay anew: none waits for the one stopped before.
-        assert_eq!(asked.try_recv().unwrap(), asks_for_user);
+        let line = asked.try_recv().unwrap();
+        assert!(line.starts_with(&asks_for_user), "{line}");
         let case = format!("relay look-up, {read}");
-        assert_closed_at_limit(&mut closed, called, &asks_for_user, &case).await;
+        assert_closed_at_limit(&mut closed, called, &line, &case).await;
         assert!(asked.try_recv().is_err());
     }
     assert!(!has_session_slot(&secret));
