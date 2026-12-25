@@ -1,5 +1,3 @@
-// Not used until the module moves onto them.
-#[allow(dead_code)]
 mod coin_selection;
 mod compose;
 mod errors;
@@ -7,7 +5,6 @@ mod extended_pubkey;
 mod implementation;
 mod listener;
 mod psbt;
-#[allow(dead_code)]
 mod synced_wallet;
 mod types;
 mod wallet_cache;
