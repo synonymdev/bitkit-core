@@ -705,6 +705,9 @@ fn a_claim_goes_out_only_once_the_record_names_it() {
     let txid = wallet.commits(&swap, 2);
     // Another address of the wallet doesn't change a claim the record may name already.
     assert_eq!(wallet.commits(&swap, 5), txid);
+    // The Dispatch claim alone isn't enough.
+    let unrecorded = PubkySwapDispatchState::CommitClaim { txid: txid.clone() };
+    assert_eq!(advance(&swap), unrecorded);
     assert!(wallet.chain().sent.is_empty());
 
     swap.record["observed"] = json!({ "claim_txid": txid });
