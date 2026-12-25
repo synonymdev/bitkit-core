@@ -5,11 +5,13 @@ mod tests {
         get_lnurl_invoice_for_pay_data, lnurl_auth, validate_lnurl_pay_invoice,
     };
     use crate::lnurl::{ChannelRequestParams, LnurlAuthParams, LnurlError, WithdrawCallbackParams};
-    use crate::LnurlPayData;
+    use crate::{DecodingError, LnurlPayData, Scanner};
     use bitcoin::hashes::{sha256, Hash as _};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
     use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
     use lnurl::get_derivation_path;
+    use lnurl::lnurl::LnUrl;
+    use std::time::Duration;
 
     const TEST_MNEMONIC: &str = "stable inch effort skull suggest circle charge lemon amazing clean giant quantum party grow visa best rule icon gown disagree win drop smile love";
     const TEST_METADATA: &str = "[[\"text/plain\",\"test payment\"]]";
@@ -526,5 +528,48 @@ mod tests {
             result.contains("pr=lnbc1230n1pjqqqqqqpp5abcdef..."),
             "Payment request should be added"
         );
+    }
+
+    // The paused clock runs ahead whenever everything waits, so these don't take the real time.
+    const LONGER_THAN_THE_TIMEOUT: Duration = Duration::from_secs(60);
+
+    /// A server that takes connections and never answers, as long as the listener lives.
+    fn silent_server() -> (std::net::TcpListener, String) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/lnurl", listener.local_addr().unwrap());
+        (listener, url)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_decode_gives_up_on_a_silent_lnurl_server() {
+        let (_listener, url) = silent_server();
+        let lnurl = LnUrl { url }.encode();
+
+        let result = tokio::time::timeout(LONGER_THAN_THE_TIMEOUT, Scanner::decode(lnurl)).await;
+
+        assert!(matches!(result, Ok(Err(DecodingError::InvalidFormat))));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn test_get_lnurl_invoice_for_pay_data_gives_up_on_a_silent_server() {
+        let (_listener, callback) = silent_server();
+        let data = LnurlPayData {
+            uri: callback.clone(),
+            callback,
+            min_sendable: 1,
+            max_sendable: TEST_AMOUNT_MSATS,
+            metadata_str: TEST_METADATA.to_string(),
+            comment_allowed: None,
+            allows_nostr: false,
+            nostr_pubkey: None,
+        };
+
+        let result = tokio::time::timeout(
+            LONGER_THAN_THE_TIMEOUT,
+            get_lnurl_invoice_for_pay_data(data, TEST_AMOUNT_MSATS, None),
+        )
+        .await;
+
+        assert!(matches!(result, Ok(Err(LnurlError::RequestFailed))));
     }
 }

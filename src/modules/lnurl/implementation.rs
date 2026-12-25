@@ -8,7 +8,11 @@ use lnurl::lnurl::LnUrl;
 use lnurl::{get_derivation_path, AsyncClient, Builder, LnUrlResponse, Response};
 use serde::Deserialize;
 use std::str::FromStr;
+use std::time::Duration;
 use url::Url;
+
+/// How long an LNURL server may take to answer one request.
+const HTTP_TIMEOUT_SECS: u64 = 30;
 
 #[derive(Deserialize)]
 struct LnurlPayCallbackResponse {
@@ -41,7 +45,13 @@ pub async fn get_lnurl_invoice_for_pay_data(
     let callback_url =
         build_lnurl_pay_callback_url(&data.callback, amount_msats, comment.as_deref())?;
 
-    let response = reqwest::get(callback_url)
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .build()
+        .map_err(|_| LnurlError::ClientCreationFailed)?;
+    let response = client
+        .get(callback_url)
+        .send()
         .await
         .map_err(|_| LnurlError::RequestFailed)?
         .error_for_status()
@@ -62,8 +72,9 @@ fn parse_lightning_address(address: &str) -> Result<LightningAddress, LnurlError
     LightningAddress::from_str(address).map_err(|_| LnurlError::InvalidAddress)
 }
 
-fn create_async_client() -> Result<AsyncClient, LnurlError> {
+pub(crate) fn create_async_client() -> Result<AsyncClient, LnurlError> {
     Builder::default()
+        .timeout(HTTP_TIMEOUT_SECS)
         .build_async()
         .map_err(|_| LnurlError::ClientCreationFailed)
 }
