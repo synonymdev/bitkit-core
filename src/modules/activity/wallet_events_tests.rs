@@ -454,23 +454,69 @@ fn events_read_again_after_a_crash_end_in_the_same_activities() {
             .collect();
         assert!(created.iter().all(|txid| !known.contains(&txid.as_str())));
     }
+}
 
-    // A failure inside one call leaves nothing of it.
+#[test]
+fn an_activity_with_the_txid_of_another_transaction_as_its_id_follows_its_own_txid() {
+    // React Native stored a CPFP as one activity: the parent's txid as id, the child's as
+    // txid. The apps update it from the child's payment today.
+    let entry = || {
+        let mut entry = app_made("parent", "child", PaymentType::Sent, 40_000, 300);
+        entry.confirmed = false;
+        entry.confirm_timestamp = None;
+        entry.is_boosted = true;
+        entry
+    };
+    let parent = || confirmed("parent", details(100_000, 59_700, Some(300)), 2_000);
+    let child = || confirmed("child", details(59_700, 57_000, Some(2_700)), 2_100);
+    let mut ends = Vec::new();
+    for events in [
+        vec![parent(), child()],
+        vec![child(), parent()],
+        vec![parent(), child(), parent(), child()],
+        vec![
+            received_event("parent", 100_000, 59_700, Some(300)),
+            child(),
+            event("parent", OnchainWalletEventKind::Reorged),
+            event("parent", OnchainWalletEventKind::Evicted),
+        ],
+    ] {
+        let (_dir, mut db) = new_db();
+        db.insert_onchain_activity(&entry()).unwrap();
+        db.add_tags(WALLET, "parent", &["rent".to_string()])
+            .unwrap();
+        let created = db.apply_onchain_wallet_events(WALLET, &events).unwrap();
+        assert_eq!(created, Vec::<String>::new());
+        // No activity was made for the parent, and the entry is the child's.
+        assert!(db
+            .get_activity_by_tx_id(WALLET, "parent")
+            .unwrap()
+            .is_none());
+        let after = get(&db, "child");
+        assert_eq!(after.id, "parent");
+        assert!(after.confirmed && after.does_exist && after.is_boosted);
+        assert_eq!(after.confirm_timestamp, Some(2_100));
+        // The child's fee, as iOS stores it today, and the value React Native stored.
+        assert_eq!((after.value, after.fee), (40_000, 2_700));
+        assert_eq!(after.tx_type, PaymentType::Sent);
+        assert_eq!(after.address, "bcrt1qstored");
+        assert_eq!(db.get_tags(WALLET, "parent").unwrap(), ["rent"]);
+        ends.push(state(&db, &["child"]));
+    }
+    assert!(ends.iter().all(|end| end == &ends[0]));
+
+    // The same for an id a Lightning activity has, a blank txid and a block without a time.
     let (_dir, mut db) = new_db();
-    let mut other = app_made("x", "x", PaymentType::Sent, 1, 1);
-    other.tx_id = "x".to_string();
-    db.insert_onchain_activity(&other).unwrap();
-    // The id `e` is taken by an activity of another transaction.
-    let mut taken = app_made("e", "other-tx", PaymentType::Sent, 1, 1);
-    taken.tx_id = "other-tx".to_string();
-    db.insert_onchain_activity(&taken).unwrap();
-    let mut events = a_history();
-    events.push(received_event("e", 0, 9_000, None));
-    assert!(db.apply_onchain_wallet_events(WALLET, &events).is_err());
+    let events = [
+        received_event("", 0, 5_000, None),
+        confirmed("zero", details(0, 5_000, None), 0),
+    ];
     assert_eq!(
-        state(&db, &HISTORY_TXIDS),
-        ["a: none", "b: none", "c: none", "d: none"]
+        db.apply_onchain_wallet_events(WALLET, &events).unwrap(),
+        ["zero"]
     );
+    assert_eq!(get(&db, "zero").confirm_timestamp, Some(1));
+    assert!(db.apply_onchain_wallet_events(" ", &events).is_err());
 }
 
 #[test]

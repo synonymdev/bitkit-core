@@ -26,7 +26,11 @@ impl ActivityDB {
     /// An activity is found by its txid, whatever its id, and keeps its id, contact, tags,
     /// transfer flag, channel, transfer txid, seen time, boost list, a fee rate it has and
     /// a value larger than the event's. A new one has the txid as its id and takes the
-    /// pre-activity metadata of its address or txid.
+    /// pre-activity metadata of its address or txid. When another transaction's activity
+    /// already has that id, no activity is made.
+    ///
+    /// Only a database error or a blank wallet id fails the call: nothing an activity
+    /// holds does.
     pub fn apply_onchain_wallet_events(
         &mut self,
         wallet_id: &str,
@@ -50,7 +54,7 @@ impl ActivityDB {
                     block_time,
                     ..
                 } => {
-                    let confirmed = Some(*block_time);
+                    let confirmed = Some((*block_time).max(1));
                     if Self::apply_found(&tx, &wallet_id, &event.txid, transaction, confirmed)? {
                         created.push(event.txid.clone());
                     }
@@ -99,6 +103,22 @@ impl ActivityDB {
         .map_err(failed("store transaction details"))?;
 
         let existing = Self::onchain_activity_by_tx_id(tx, wallet_id, txid)?;
+        if existing.is_none() {
+            // An activity of another transaction has this txid as its id: the one React
+            // Native made for a CPFP, with the parent's txid as id and the child's as txid.
+            // It follows the child, so the parent's events leave it alone.
+            let taken: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM activities WHERE wallet_id = ?1 AND id = ?2",
+                    rusqlite::params![wallet_id, txid],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(failed("find an activity"))?;
+            if taken.is_some() || txid.trim().is_empty() {
+                return Ok(false);
+            }
+        }
         let sent = found.amount_sats < 0;
         // As ldk-node counted, so that an activity an app made from its payments keeps its
         // numbers: a payment's value is what left the wallet less the fee, which is nothing
