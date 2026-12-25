@@ -8,7 +8,7 @@
 //! transactions and signs.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use bdk_chain::{BlockId, ConfirmationBlockTime, TxUpdate};
@@ -592,7 +592,7 @@ fn scan(
             .filter(|input| !input.previous_output.is_null())
             .map(|input| input.previous_output.txid)
             .filter(|txid| !fetched.contains_key(txid))
-            .collect::<std::collections::BTreeSet<_>>()
+            .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
         let parent_txs = fetch_transactions(client, &parents)?;
@@ -618,7 +618,7 @@ fn scan(
 
     // 0.30 kept the block time of a transaction for as long as the server gave the same height
     // for it, and asked for the header otherwise.
-    let mut unknown_heights = std::collections::BTreeSet::new();
+    let mut unknown_heights = BTreeSet::new();
     for (txid, height) in &listed {
         let Some(height) = *height else { continue };
         let known = previous
@@ -651,7 +651,71 @@ fn scan(
     let tip = client.block_headers_subscribe()?;
     let tip_height = u32::try_from(tip.height).map_err(|_| ScanError::Misbehaving)?;
     result.tip = Some((tip_height, tip.header.block_hash()));
+    drop_conflicts(&mut result);
     Ok(result)
+}
+
+/// Of the transactions that spend the same coin, keeps one: the one in a block, or else the
+/// one with the highest fee. What spends an output of a dropped one is dropped too.
+///
+/// A server answers for some scripts before a replacement reaches it and for others after, so
+/// one scan can list both. 0.30 kept the higher fee as well, even over a confirmed one.
+fn drop_conflicts(scan: &mut ScanResult) {
+    let mut best_first: Vec<(bool, u64, Txid)> = scan
+        .transactions
+        .iter()
+        .map(|(txid, (tx, height))| {
+            let inputs: u64 = tx
+                .input
+                .iter()
+                .filter_map(|input| scan.prevouts.get(&input.previous_output))
+                .map(|prevout| prevout.value.to_sat())
+                .sum();
+            let outputs: u64 = tx.output.iter().map(|output| output.value.to_sat()).sum();
+            (height.is_some(), inputs.saturating_sub(outputs), *txid)
+        })
+        .collect();
+    best_first.sort_unstable_by(|a, b| b.cmp(a));
+
+    // Children of dropped transactions, which take no coin from another one.
+    let mut orphans = BTreeSet::<Txid>::new();
+    loop {
+        let mut spent = HashSet::<OutPoint>::new();
+        let mut dropped = orphans.clone();
+        for (_, _, txid) in &best_first {
+            if orphans.contains(txid) {
+                continue;
+            }
+            // A coinbase input spends nothing.
+            let coins = || {
+                let inputs = scan.transactions[txid].0.input.iter();
+                inputs
+                    .map(|input| input.previous_output)
+                    .filter(|coin| !coin.is_null())
+            };
+            if coins().any(|coin| spent.contains(&coin)) {
+                dropped.insert(*txid);
+            } else {
+                spent.extend(coins());
+            }
+        }
+        let found: Vec<Txid> = scan
+            .transactions
+            .iter()
+            .filter(|(txid, _)| !dropped.contains(*txid))
+            .filter(|(_, (tx, _))| {
+                tx.input
+                    .iter()
+                    .any(|input| dropped.contains(&input.previous_output.txid))
+            })
+            .map(|(txid, _)| *txid)
+            .collect();
+        if found.is_empty() {
+            scan.transactions.retain(|txid, _| !dropped.contains(txid));
+            return;
+        }
+        orphans.extend(found);
+    }
 }
 
 fn fetch_transactions(
