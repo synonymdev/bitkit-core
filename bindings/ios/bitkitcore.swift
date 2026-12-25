@@ -34343,7 +34343,7 @@ public func pubkySessionGet(sessionSecret: String, path: String, maxBytes: UInt6
  * homeserver that the identity has left.
  *
  * `false` when the record names another homeserver or none, or when a newer
- * record seen before does. When it can't be fetched, isn't found or doesn't
+ * record in the caches does. When it can't be fetched, isn't found or doesn't
  * verify, the call fails with [`PubkyError::Transport`]. It doesn't show
  * whether the homeserver still accepts the session. A cookie session is
  * refused with [`PubkyError::Identity`].
@@ -34383,9 +34383,15 @@ public func pubkySessionList(sessionSecret: String, dirPath: String)async throws
  * read from every page of the listing through the user's session, `/priv/`
  * directories included. Directories in it are left out.
  *
- * The list is whole or the call fails, as it does for more than 100 pages of
- * 100 entries. It is empty only for a missing directory or one without files;
- * a refusal is an error.
+ * Every page is read or the call fails, as it does after 10,000 pages of up to
+ * 100 entries, a stop against a homeserver that never ends. The list is empty
+ * only for a missing directory or one without files. A refusal is
+ * [`PubkyError::Identity`] with HTTP 401 or 403 in its reason, or
+ * [`PubkyError::AuthFailed`] when the homeserver refuses to restore the
+ * session, which says nothing about the directory.
+ *
+ * The list isn't a snapshot: a file written or deleted while the pages are
+ * read can be missing.
  *
  * `timeout_ms` limits the whole call, as for [`pubky_session_get`].
  */
@@ -36254,13 +36260,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_session_get() != 54758) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_session_is_current() != 54501) {
+    if (uniffi_bitkitcore_checksum_func_pubky_session_is_current() != 23454) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_list() != 7225) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_session_list_files() != 58309) {
+    if (uniffi_bitkitcore_checksum_func_pubky_session_list_files() != 58996) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_put() != 25203) {
