@@ -158,17 +158,19 @@ if let last = events.last { try await wallet.acknowledgeEvents(upToId: last.id) 
 | `Received` | is new in the list, unconfirmed. Carries its details. |
 | `Confirmed` | is in a block: for the first time, or in another block than the last event said. One first found in a block gives only this. Carries its details and the block's hash, height and time. |
 | `Reorged` | was confirmed and is unconfirmed again. |
-| `Replaced` | left the list, and `conflicts` are the listed transactions that spend its inputs. |
+| `Replaced` | left the list, and `conflicts` are the listed transactions that spend its inputs. Also told for the transaction a fee bump of this wallet replaces when that one had left the list before (a dropped one, already told as `Evicted`): `conflicts` is the bump. |
 | `Evicted` | left the list, and nothing listed spends its inputs. |
 
 - The details (`OnchainEventTransaction`) are the amount (received minus sent, over the
   accounts the app sees), the fee and fee rate when every input's previous output is known,
-  the wallet's own address an incoming payment pays or the first other address a payment
-  pays, the time it was first seen, and its inputs and outputs in the shape of the
+  the wallet's own address an incoming payment pays or, for a payment, the address of the
+  first other output that has one, the time it was first seen, and its inputs and outputs in the shape of the
   activity module's `TransactionDetails`.
 - A transaction over two accounts is one event. Only the accounts the app sees count.
   Adding or removing an account or address type and changing the primary type change the
-  list and give no events: read `list_transactions` again after those calls.
+  list and give no events: read `list_transactions` again after those calls. A payment
+  that arrived at an address type while it was switched off is told as new, without
+  `history`, by the first sync after the type is switched on again.
 - `own` marks the app's own doing: a transaction this wallet made (also when a sync finds
   it again after it was dropped), a transaction replaced only by ones this wallet made,
   and a dropped one the app dismissed. `history` marks a transaction new to the list that
@@ -185,9 +187,12 @@ if let last = events.last { try await wallet.acknowledgeEvents(upToId: last.id) 
   write that fails stores neither the change nor its events, and the next write that
   succeeds stores both. One event can repeat: when the app ends while a send's first
   broadcast waits for its answer, the next start tells that transaction (`Received`, and
-  `Replaced` for what it replaced) at every start until a sync or an answer settles its
+  `Replaced` for what it replaced, down a chain of such bumps) at every start until a sync or an answer settles its
   row. Events are never lost, so apply them in a way that holds when repeated:
   `apply_onchain_wallet_events` of the activity module does.
+- Apply events with one reader at a time, in the order they are read. A single old event
+  applied after a later one can undo it: an old `Received` after a `Confirmed` leaves the
+  activity unconfirmed until the `Confirmed` is applied again.
 - `onchain_wallet_delete_store` deletes the events with the store. The scan that follows
   tells every transaction again, with `history`.
 

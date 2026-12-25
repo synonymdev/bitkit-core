@@ -248,6 +248,41 @@ async fn a_payment_the_server_lost_is_evicted_and_received_when_it_is_back() {
 }
 
 #[tokio::test]
+async fn a_payments_address_is_the_first_foreign_output_that_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = synced(dir.path(), &chain).await;
+    let coin = fund(&wallet, &chain, 100_000).await;
+    wallet.clone().sync().await.unwrap();
+    take(&wallet).await;
+    // Another device of the seed pays, with a data output in front.
+    let pays = |script: bitcoin::ScriptBuf, sats: u64| bitcoin::TxOut {
+        value: bitcoin::Amount::from_sat(sats),
+        script_pubkey: script,
+    };
+    let data = bitcoin::ScriptBuf::new_op_return([7u8; 8]);
+    let txid = chain.add_tx(bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: coin,
+            ..Default::default()
+        }],
+        output: vec![pays(data, 0), pays(recipient_script(), 99_000)],
+    });
+    wallet.clone().sync().await.unwrap();
+    let events = take_events(&wallet).await;
+    assert_eq!(
+        events.iter().map(told).collect::<Vec<_>>(),
+        [format!("{} received", id(txid))]
+    );
+    let sent = transaction(&events[0]);
+    assert_eq!(sent.amount_sats, -100_000);
+    assert_eq!(sent.address, Some(recipient()));
+    assert_eq!(sent.outputs[0].scriptpubkey_address, None);
+}
+
+#[tokio::test]
 async fn a_transaction_over_two_accounts_is_one_event() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();
@@ -441,6 +476,93 @@ async fn a_send_with_no_answer_is_told_again_at_each_start_until_it_is_settled()
     wallet.clone().stop().await.unwrap();
 
     let wallet = open(dir.path(), &chain);
+    assert_eq!(take(&wallet).await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn unanswered_bumps_of_an_unanswered_send_are_told_at_every_start_in_any_order() {
+    for bumps in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let chain = FakeChain::new();
+        let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
+        take(&wallet).await;
+        // No send gets an answer, so every row stays unanswered.
+        chain.plan_broadcasts(&[FakeBroadcast::AcceptAndLoseReply; 3]);
+        let mut versions = vec![txid(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 40_000, rate(2), None)
+                .await
+                .unwrap(),
+        )];
+        for bump in 1..=bumps {
+            let last = versions.last().unwrap().to_string();
+            versions.push(txid(
+                &wallet
+                    .clone()
+                    .bump_fee_by_rbf(last, rate(10 * bump))
+                    .await
+                    .unwrap(),
+            ));
+        }
+        let told = take(&wallet).await;
+        assert_eq!(told.len(), 1 + 2 * bumps as usize, "{told:?}");
+        wallet.clone().stop().await.unwrap();
+
+        // The newest is told again, and so is every one it stands for: the app may have
+        // an activity of each. The rows are kept in a map, whose order changes from one
+        // start to the next.
+        let newest = *versions.last().unwrap();
+        let mut expected = vec![format!("{} received own", id(newest))];
+        for old in &versions[..versions.len() - 1] {
+            expected.push(format!("{} replaced by {} own", id(*old), id(newest)));
+        }
+        expected.sort();
+        for _ in 0..24 {
+            let wallet = open(dir.path(), &chain);
+            let mut told = take(&wallet).await;
+            told.sort();
+            assert_eq!(told, expected);
+            wallet.clone().stop().await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fee_bump_of_a_dropped_send_is_told_as_its_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let (wallet, _) = with_a_dropped_send(dir.path(), &chain, &[100_000, 100_000]).await;
+    let told = take(&wallet).await;
+    let dropped = told.last().unwrap()[..6].to_string();
+    assert_eq!(told.last().unwrap(), &format!("{dropped} evicted"));
+    let dropped_txid = pending(&wallet).await[0].txid.clone();
+    assert_eq!(&dropped_txid[..6], dropped);
+
+    // Refused, the bump leaves nothing. Accepted, it is told in place of the dropped one,
+    // which no event would link to it otherwise.
+    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::FeeTooLow)]);
+    wallet
+        .clone()
+        .bump_fee_by_rbf(dropped_txid.clone(), rate(8))
+        .await
+        .unwrap();
+    assert_eq!(take(&wallet).await, Vec::<String>::new());
+    let bump = accepted(
+        &wallet
+            .clone()
+            .bump_fee_by_rbf(dropped_txid, rate(10))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        take(&wallet).await,
+        [
+            format!("{} received own", id(bump)),
+            format!("{dropped} replaced by {} own", id(bump)),
+        ]
+    );
+    wallet.clone().sync().await.unwrap();
     assert_eq!(take(&wallet).await, Vec::<String>::new());
 }
 

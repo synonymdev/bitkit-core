@@ -403,6 +403,10 @@ pub enum OnchainWalletEventKind {
     },
     /// The transaction left the list, and `conflicts` are the listed transactions that spend
     /// one of its inputs.
+    ///
+    /// Also told for the transaction a new fee bump of this wallet replaces when that one
+    /// had left the list before, as a dropped one whose `Evicted` was told: `conflicts` is
+    /// the bump.
     Replaced { conflicts: Vec<String> },
     /// The transaction was confirmed and is unconfirmed again.
     Reorged,

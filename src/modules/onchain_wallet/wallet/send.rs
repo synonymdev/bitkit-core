@@ -215,6 +215,11 @@ impl SendBook {
         self.broadcasts.contains_key(txid) || self.retired.contains_key(txid)
     }
 
+    /// The transaction the tracked `txid` was made to replace.
+    pub(super) fn replaces(&self, txid: &Txid) -> Option<Txid> {
+        self.broadcasts.get(txid).and_then(|row| row.replaces)
+    }
+
     /// Whether the app dismissed `txid`.
     pub(super) fn dismissed(&self, txid: &Txid) -> bool {
         self.retired
