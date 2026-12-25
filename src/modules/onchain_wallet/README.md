@@ -383,8 +383,8 @@ An unknown transaction may be in the network, so it and its inputs stay. Then:
   that got an answer for only some of the transactions it asked about. So **an entry is
   `Accepted` only while a server lists its transaction**, and a payment whose transactions
   the server all lost has none. A lost one that the wallets still count, because a
-  transaction that spends from it was broadcast in the last 30 seconds, is `Unknown` until
-  a later sync drops both. An entry that was `Dropped` already and comes to count
+  transaction that spends from it is being broadcast or was in the last 30 seconds, is
+  `Unknown` until a sync finds it listed again or drops both. An entry that was `Dropped` already and comes to count
   again this way is taken out at once, without two more misses.
 - `rebroadcast_transaction` sends the same signed transaction again.
 
