@@ -30,6 +30,7 @@ use crate::onchain::Network as CoreNetwork;
 
 mod build;
 mod coins;
+mod events;
 mod rivals;
 mod select;
 mod send;
@@ -124,6 +125,10 @@ struct WalletState {
     store: Arc<Store>,
     /// Prepared sends, the coins they hold, and the stored broadcasts.
     sends: send::SendBook,
+    network: Network,
+    /// The list of transactions as the stored events tell it: the list at the last write
+    /// that succeeded. The next write stores what changed since.
+    reported: events::Reported,
 }
 
 struct ServerState {
@@ -634,10 +639,13 @@ impl OnchainWallet {
             changes: 0,
             store,
             sends,
+            network,
+            reported: events::Reported::new(),
         };
         for (account, row, created) in rows {
             state.register(account, row, created);
         }
+        state.reported = events::reported_at_open(&state);
         log::info!(
             "onchain wallet: opened with {} accounts from the store",
             state.meta.len()
@@ -724,6 +732,22 @@ impl OnchainWallet {
         catch_panic(|| work(state), OnchainWalletError::internal)
     }
 
+    /// [`Self::with_state`] for a change to the accounts the app sees. Such a change moves
+    /// transactions in and out of the list without anything happening to them, so it gives
+    /// no events: what is staged is written first, with its events, and afterwards the
+    /// list as it is counts as reported.
+    fn change_accounts<T>(
+        &self,
+        work: impl FnOnce(&mut WalletState) -> Result<T, OnchainWalletError>,
+    ) -> Result<T, OnchainWalletError> {
+        self.with_state(|state| {
+            Self::commit(state, Vec::new())?;
+            let result = work(state);
+            state.reported = events::changes(state, &events::listed(state)).1;
+            result
+        })
+    }
+
     // ── Blocking bodies of the exported calls ───────────────────────────
 
     fn balance_blocking(&self) -> Result<OnchainWalletBalance, OnchainWalletError> {
@@ -772,7 +796,7 @@ impl OnchainWallet {
             // When the write fails the address is not handed out; its index stays staged
             // and goes out with the next write, so it is skipped and never given to two
             // payers.
-            Self::commit(state, Vec::new(), Vec::new())?;
+            Self::commit(state, Vec::new())?;
             Ok(address_info(info))
         })
     }
@@ -827,7 +851,7 @@ impl OnchainWallet {
             let _ = wallet
                 .reveal_addresses_to(KeychainKind::External, index)
                 .count();
-            Self::commit(state, Vec::new(), Vec::new())
+            Self::commit(state, Vec::new())
         })
     }
 
@@ -835,7 +859,7 @@ impl OnchainWallet {
         &self,
         address_type: OnchainAddressType,
     ) -> Result<(), OnchainWalletError> {
-        self.with_state(|state| {
+        self.change_accounts(|state| {
             if state.primary == address_type {
                 return Err(OnchainWalletError::AddressTypeIsPrimary);
             }
@@ -883,7 +907,7 @@ impl OnchainWallet {
                 return Ok(());
             }
             // A change an earlier failed write left staged would be lost with the wallet.
-            Self::commit(state, Vec::new(), Vec::new())?;
+            Self::commit(state, Vec::new())?;
         }
         use bdk_wallet_aggregate::Error;
         match state.aggregate.remove_wallet(account) {
@@ -911,7 +935,7 @@ impl OnchainWallet {
         &self,
         address_type: OnchainAddressType,
     ) -> Result<(), OnchainWalletError> {
-        self.with_state(|state| {
+        self.change_accounts(|state| {
             if state.primary == address_type {
                 return Err(OnchainWalletError::AddressTypeIsPrimary);
             }
@@ -930,7 +954,7 @@ impl OnchainWallet {
         &self,
         address_type: OnchainAddressType,
     ) -> Result<(), OnchainWalletError> {
-        self.with_state(|state| {
+        self.change_accounts(|state| {
             let old_primary = state.primary;
             if address_type == old_primary {
                 return Ok(());
@@ -957,7 +981,7 @@ impl OnchainWallet {
         config: OnchainWalletAccountConfig,
     ) -> Result<(), OnchainWalletError> {
         let account = Self::verified_account(&self.seed, self.network, &config)?;
-        self.with_state(|state| {
+        self.change_accounts(|state| {
             self.load_into(state, account)?;
             if !state.derived_accounts.contains(&account) {
                 state.derived_accounts.push(account);
@@ -971,7 +995,7 @@ impl OnchainWallet {
         account: OnchainWalletAccount,
     ) -> Result<(), OnchainWalletError> {
         validate_account_index(account.account_index)?;
-        self.with_state(|state| {
+        self.change_accounts(|state| {
             if !state.derived_accounts.contains(&account) {
                 return Err(OnchainWalletError::AccountNotRegistered);
             }
@@ -1016,95 +1040,20 @@ impl OnchainWallet {
         &self,
     ) -> Result<Vec<OnchainWalletTransaction>, OnchainWalletError> {
         self.read_state(|state| {
-            // A transaction between two accounts is in both wallets; it is listed once, as
-            // confirmed only when every wallet that has it agrees on the block.
-            //
-            struct Listed {
-                tx: Arc<Transaction>,
-                entry: OnchainWalletTransaction,
-            }
-            let shown: Vec<&AccountWallet> = state
-                .aggregate
-                .wallets()
-                .iter()
-                .filter(|(account, _)| state.shown(account))
-                .map(|(_, wallet)| wallet)
-                .collect();
-            let mut by_txid: HashMap<bitcoin::Txid, Listed> = HashMap::new();
-            for wallet in &shown {
-                for wallet_tx in wallet.transactions() {
-                    let txid = wallet_tx.tx_node.txid;
-                    let (confirmation, first_seen, last_seen) = match wallet_tx.chain_position {
-                        ChainPosition::Confirmed { anchor, .. } => (Some(anchor), None, None),
-                        ChainPosition::Unconfirmed {
-                            first_seen,
-                            last_seen,
-                        } => (None, first_seen, last_seen),
-                    };
-                    match by_txid.get_mut(&txid) {
-                        None => {
-                            let entry = OnchainWalletTransaction {
-                                txid: txid.to_string(),
-                                amount_sats: 0,
-                                fee_sats: None,
-                                is_confirmed: confirmation.is_some(),
-                                confirmation_height: confirmation
-                                    .map(|anchor| anchor.block_id.height),
-                                confirmation_block_hash: confirmation
-                                    .map(|anchor| anchor.block_id.hash.to_string()),
-                                confirmation_time: confirmation
-                                    .map(|anchor| anchor.confirmation_time),
-                                first_seen,
-                                last_seen,
-                            };
-                            by_txid.insert(
-                                txid,
-                                Listed {
-                                    tx: Arc::clone(&wallet_tx.tx_node.tx),
-                                    entry,
-                                },
-                            );
-                        }
-                        Some(listed) => {
-                            let known = &mut listed.entry;
-                            let same_block = known.confirmation_block_hash
-                                == confirmation.map(|anchor| anchor.block_id.hash.to_string());
-                            if !same_block {
-                                known.is_confirmed = false;
-                                known.confirmation_height = None;
-                                known.confirmation_block_hash = None;
-                                known.confirmation_time = None;
-                            }
-                            known.first_seen = match (known.first_seen, first_seen) {
-                                (Some(a), Some(b)) => Some(a.min(b)),
-                                (a, b) => a.or(b),
-                            };
-                            known.last_seen = known.last_seen.max(last_seen);
-                        }
-                    }
-                }
-            }
-            let mut transactions: Vec<OnchainWalletTransaction> = by_txid
-                .into_values()
-                .map(|listed| {
-                    let Listed { tx, mut entry } = listed;
-                    // Every account the app sees is asked, also one that does not list the
-                    // transaction: an account that has not synced a spend of its coin yet
-                    // still knows the coin. Each counts only its own scripts, one lookup
-                    // per input and output, so the sums are the whole wallet's. Looking the
-                    // transaction up by txid would walk each history again every time.
-                    let (mut sent, mut received) = (0u128, 0u128);
-                    for wallet in &shown {
-                        let (wallet_sent, wallet_received) = wallet.sent_and_received(&tx);
-                        sent += u128::from(wallet_sent.to_sat());
-                        received += u128::from(wallet_received.to_sat());
-                    }
-                    let net = i128::try_from(received).unwrap_or(i128::MAX)
-                        - i128::try_from(sent).unwrap_or(i128::MAX);
-                    entry.amount_sats =
-                        i64::try_from(net).unwrap_or(if net < 0 { i64::MIN } else { i64::MAX });
-                    entry.fee_sats = transaction_fee(&state.aggregate, &tx);
-                    entry
+            let mut transactions: Vec<OnchainWalletTransaction> = events::listed(state)
+                .into_iter()
+                .map(|(txid, listed)| OnchainWalletTransaction {
+                    txid: txid.to_string(),
+                    amount_sats: events::net_amount(state, &listed.tx),
+                    fee_sats: transaction_fee(&state.aggregate, &listed.tx),
+                    is_confirmed: listed.block.is_some(),
+                    confirmation_height: listed.block.map(|anchor| anchor.block_id.height),
+                    confirmation_block_hash: listed
+                        .block
+                        .map(|anchor| anchor.block_id.hash.to_string()),
+                    confirmation_time: listed.block.map(|anchor| anchor.confirmation_time),
+                    first_seen: listed.first_seen,
+                    last_seen: listed.last_seen,
                 })
                 .collect();
             // Unconfirmed first, then newest block first; the txid makes the order stable.
@@ -1156,7 +1105,7 @@ impl OnchainWallet {
                 // What the old server missed says nothing of the new one. A write that
                 // fails is repeated with the next one.
                 let forgotten = state.sends.forget_misses();
-                if Self::commit(state, forgotten, Vec::new()).is_err() {
+                if Self::commit(state, forgotten).is_err() {
                     log::warn!("onchain wallet: the misses of the old server are not stored as forgotten yet");
                 }
                 server.url = url;
@@ -1182,7 +1131,7 @@ impl OnchainWallet {
         if let Some(mut state) = state {
             if !whole {
                 log::warn!("onchain wallet: stopping after a panic, staged changes not written");
-            } else if let Err(error) = Self::commit(&mut state, Vec::new(), Vec::new()) {
+            } else if let Err(error) = Self::commit(&mut state, Vec::new()) {
                 // Last chance for a change that an earlier failed write left staged.
                 log::warn!("onchain wallet: stopping with an unwritten change: {error}");
             }
@@ -1391,10 +1340,10 @@ impl OnchainWallet {
             .wallets_mut()
             .get_mut(&account)
             .ok_or(OnchainWalletError::AccountNotRegistered)?;
-        // The events are dropped until the wallet stores them; they will be queued on the
-        // persister here, so they commit with the change set that caused them.
+        // BDK's own events are per account and not used: the wallet compares its whole
+        // list when it writes ([`events::changes`]).
         wallet
-            .apply_update_events(update)
+            .apply_update(update)
             .map_err(|error| OnchainWalletError::SyncFailed {
                 reason: error.to_string(),
             })?;

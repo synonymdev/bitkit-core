@@ -344,6 +344,7 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
                 side_writes: incremental.to_vec(),
             }],
             &[],
+            &[],
         )
         .unwrap();
     let row = store.ensure_account(ACCOUNT).unwrap();
@@ -383,13 +384,13 @@ fn a_batch_commits_side_writes_with_their_change_set_and_the_broadcasts() {
 
     // A commit that fails stores none of the three.
     store.fail_commits(true);
-    assert!(store.write_batch(&[synced(111)], &put).is_err());
+    assert!(store.write_batch(&[synced(111)], &put, &[]).is_err());
     store.fail_commits(false);
     assert_eq!(store.changeset_rows(account.id), 0);
     assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
     assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
 
-    store.write_batch(&[synced(111)], &put).unwrap();
+    store.write_batch(&[synced(111)], &put, &[]).unwrap();
     assert_eq!(store.changeset_rows(account.id), 1);
     let stored = store.ensure_account(ACCOUNT).unwrap();
     assert_eq!(
@@ -407,7 +408,7 @@ fn a_batch_commits_side_writes_with_their_change_set_and_the_broadcasts() {
             at: 222,
         }],
     };
-    store.write_batch(&[alone], &[]).unwrap();
+    store.write_batch(&[alone], &[], &[]).unwrap();
     assert_eq!(store.changeset_rows(account.id), 1);
     assert_eq!(
         store.ensure_account(ACCOUNT).unwrap().last_sync_at,
@@ -566,7 +567,7 @@ fn broadcasts_are_stored_replaced_and_deleted() {
         broadcast_row(4, Accepted, Cpfp),
     ];
     let puts: Vec<BroadcastWrite> = rows.iter().cloned().map(BroadcastWrite::Put).collect();
-    store.write_batch(&[], &puts).unwrap();
+    store.write_batch(&[], &puts, &[]).unwrap();
     assert_eq!(store.load_broadcasts().unwrap(), rows);
 
     // A second put of a txid replaces its row; a delete of an unknown txid is nothing.
@@ -581,6 +582,7 @@ fn broadcasts_are_stored_replaced_and_deleted() {
                 BroadcastWrite::Delete(rows[1].txid),
                 BroadcastWrite::Delete(Txid::from_byte_array([0xee; 32])),
             ],
+            &[],
         )
         .unwrap();
     let expected = vec![updated, rows[2].clone(), rows[3].clone()];
@@ -601,6 +603,7 @@ fn broadcasts_are_stored_replaced_and_deleted() {
                 BroadcastWrite::Retire(rows[2].txid),
                 BroadcastWrite::Retire(Txid::from_byte_array([0xee; 32])),
             ],
+            &[],
         )
         .unwrap();
     drop(store);
@@ -623,7 +626,7 @@ fn broadcasts_are_stored_replaced_and_deleted() {
     );
     // Dismissed, it is still kept, and marked.
     store
-        .write_batch(&[], &[BroadcastWrite::Dismiss(rows[2].txid)])
+        .write_batch(&[], &[BroadcastWrite::Dismiss(rows[2].txid)], &[])
         .unwrap();
     assert_eq!(
         store.load_retired_broadcasts().unwrap(),
@@ -633,15 +636,15 @@ fn broadcasts_are_stored_replaced_and_deleted() {
         }]
     );
     store
-        .write_batch(&[], &[BroadcastWrite::Delete(rows[2].txid)])
+        .write_batch(&[], &[BroadcastWrite::Delete(rows[2].txid)], &[])
         .unwrap();
     assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
     // A row put again under a retired txid is tracked again.
     store
-        .write_batch(&[], &[BroadcastWrite::Retire(rows[3].txid)])
+        .write_batch(&[], &[BroadcastWrite::Retire(rows[3].txid)], &[])
         .unwrap();
     store
-        .write_batch(&[], &[BroadcastWrite::Put(rows[3].clone())])
+        .write_batch(&[], &[BroadcastWrite::Put(rows[3].clone())], &[])
         .unwrap();
     assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
     assert_eq!(
@@ -665,24 +668,28 @@ fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
     // The write fails at its start, at its end, and on a change set no account takes.
     store.fail_writes(true);
     assert!(matches!(
-        store.write_batch(&[account_write(account.id, 1)], &put),
+        store.write_batch(&[account_write(account.id, 1)], &put, &[]),
         Err(OnchainWalletError::Persistence { .. })
     ));
     store.fail_writes(false);
     store.fail_commits(true);
     assert!(matches!(
-        store.write_batch(&[account_write(account.id, 1)], &put),
+        store.write_batch(&[account_write(account.id, 1)], &put, &[]),
         Err(OnchainWalletError::Persistence { .. })
     ));
     store.fail_commits(false);
     assert!(store
-        .write_batch(&[account_write(account.id, 1), account_write(99, 2)], &put)
+        .write_batch(
+            &[account_write(account.id, 1), account_write(99, 2)],
+            &put,
+            &[]
+        )
         .is_err());
     assert_eq!(store.changeset_rows(account.id), 0);
     assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
 
     store
-        .write_batch(&[account_write(account.id, 1)], &put)
+        .write_batch(&[account_write(account.id, 1)], &put, &[])
         .unwrap();
     assert_eq!(store.changeset_rows(account.id), 1);
     assert_eq!(store.load_broadcasts().unwrap(), vec![row.clone()]);
@@ -692,7 +699,8 @@ fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
     assert!(store
         .write_batch(
             &[account_write(account.id, 2)],
-            &[BroadcastWrite::Delete(row.txid)]
+            &[BroadcastWrite::Delete(row.txid)],
+            &[]
         )
         .is_err());
     store.fail_commits(false);
@@ -700,7 +708,7 @@ fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
     assert_eq!(store.load_broadcasts().unwrap(), vec![row]);
     // Nothing to write is no write.
     store.fail_writes(true);
-    assert_eq!(store.write_batch(&[], &[]), Ok(()));
+    assert_eq!(store.write_batch(&[], &[], &[]), Ok(()));
 }
 
 #[test]
@@ -724,7 +732,9 @@ fn a_stored_broadcast_that_cannot_be_read_is_corrupt() {
             OnchainBroadcastState::Unknown,
             OnchainBroadcastKind::Send,
         );
-        store.write_batch(&[], &[BroadcastWrite::Put(row)]).unwrap();
+        store
+            .write_batch(&[], &[BroadcastWrite::Put(row)], &[])
+            .unwrap();
         store.execute_for_test(damage);
         assert!(
             matches!(

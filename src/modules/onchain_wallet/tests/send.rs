@@ -4718,56 +4718,6 @@ async fn a_send_stores_the_sync_time_an_earlier_failed_write_left_behind() {
     assert_eq!(listed(&reopened).await.len(), 3);
 }
 
-#[tokio::test]
-async fn what_a_send_does_to_the_pending_transactions_is_reported_with_its_write() {
-    let dir = tempfile::tempdir().unwrap();
-    let chain = FakeChain::new();
-    let wallet = funded(dir.path(), &chain, &[100_000, 100_000]).await;
-    let short = |txid: Txid| txid.to_string()[..6].to_string();
-
-    // A send that cannot be stored reports nothing.
-    wallet.store_for_test().fail_writes(true);
-    assert!(wallet
-        .clone()
-        .send_to_address(recipient(), 40_000, rate(2), None)
-        .await
-        .is_err());
-    wallet.store_for_test().fail_writes(false);
-    assert_eq!(wallet.send_effects_for_test(), Vec::<String>::new());
-
-    let sent = accepted(
-        &wallet
-            .clone()
-            .send_to_address(recipient(), 40_000, rate(2), None)
-            .await
-            .unwrap(),
-    );
-    chain.plan_broadcasts(&[FakeBroadcast::Reject(Rejection::FeeTooLow)]);
-    let refused = txid(
-        &wallet
-            .clone()
-            .bump_fee_by_rbf(sent.to_string(), rate(8))
-            .await
-            .unwrap(),
-    );
-    let bump = accepted(
-        &wallet
-            .clone()
-            .bump_fee_by_rbf(sent.to_string(), rate(10))
-            .await
-            .unwrap(),
-    );
-    assert_eq!(
-        wallet.send_effects_for_test(),
-        vec![
-            format!("added {}", short(sent)),
-            format!("replaced {} by {}", short(sent), short(refused)),
-            format!("evicted {} restored {}", short(refused), short(sent)),
-            format!("replaced {} by {}", short(sent), short(bump)),
-        ]
-    );
-}
-
 // ── Checks that only one line guards ────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
