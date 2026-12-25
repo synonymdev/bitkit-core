@@ -3341,8 +3341,8 @@ pub async fn pubky_swaps_dispatch_check_contract(
 
 /// Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
 /// `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
-/// one signs and saves it and answers `CommitClaim`, and once the record holds its txid the next
-/// one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
+/// one signs and saves it and answers `CommitClaim`, and once the app holds the swap's Dispatch
+/// claim and the record holds the txid, the next one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
 /// its address and amount must match the record's. The rest of the lockup goes to `payout_address`, the wallet's own. Call again
 /// until the claim or the provider's refund has 6 confirmations.
 #[uniffi::export]

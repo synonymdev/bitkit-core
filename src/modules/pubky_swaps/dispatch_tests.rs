@@ -29,6 +29,14 @@ fn pay_to() -> PubkySwapPayTo {
     }
 }
 
+/// The app holds the swap's Dispatch claim.
+fn held() -> PubkySwapClaimFacts {
+    PubkySwapClaimFacts {
+        claim_held: true,
+        ..Default::default()
+    }
+}
+
 fn b64(value: &Value) -> String {
     URL_SAFE_NO_PAD.encode(value.to_string())
 }
@@ -394,6 +402,7 @@ fn step(standing: Standing, height: i32, tip: u32) -> Next {
         payment_hash: &swap.keys.payment_hash,
         timeout: TIMEOUT,
         required: 2,
+        pay_to: None,
     };
     next(
         &terms,
@@ -692,7 +701,7 @@ impl Drop for Wallet {
 fn a_claim_goes_out_only_once_the_record_names_it() {
     let mut swap = Swap::new();
     let wallet = Wallet::new(&swap);
-    let advance = |swap: &Swap| wallet.advance(swap, 2, Default::default());
+    let advance = |swap: &Swap| wallet.advance(swap, 2, held());
     let txid = wallet.commits(&swap, 2);
     // Another address of the wallet doesn't change a claim the record may name already.
     assert_eq!(wallet.commits(&swap, 5), txid);
@@ -720,12 +729,78 @@ fn a_claim_goes_out_only_once_the_record_names_it() {
     wallet.chain().refuse = false;
     assert_eq!(advance(&swap), broadcast);
     assert_eq!(wallet.chain().sent.len(), 2);
+    let evidence_ref = blake3::hash(&serialize(&claim)).as_bytes().to_vec();
     wallet.chain().history.push((TIP as i32 + 1, claim));
     let claimed = PubkySwapDispatchState::Claimed {
         txid,
         confirmations: 145,
+        paid_payee: Some(true),
+        evidence_ref,
     };
     assert_eq!(advance(&swap), claimed);
+}
+
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_claim_the_record_names_already_waits_for_the_apps_own_dispatch_claim() {
+    let mut swap = Swap::new();
+    let first = Wallet::new(&swap);
+    let txid = first.commits(&swap, 2);
+    swap.record["observed"] = json!({ "claim_txid": txid });
+    // A restored device has no file of the claim and signs the same one.
+    let restored = Wallet::new(&swap);
+    assert!(SavedClaim::load(&swap.keys.payment_hash).unwrap().is_none());
+    // Asked again after a stop: the first answer proves nothing.
+    for _ in 0..2 {
+        assert_eq!(restored.commits(&swap, 2), txid);
+    }
+    assert!(restored.chain().sent.is_empty());
+    let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid };
+    assert_eq!(restored.advance(&swap, 2, held()), broadcast);
+}
+
+#[test]
+fn a_confirmed_claim_says_whether_it_paid_the_payee() {
+    let swap = Swap::new();
+    let spk = swap.lockup_spk();
+    let script = sample_script().unwrap();
+    // Listed after one in the mempool, the lockup in a block still counts.
+    let funding = swap.funding(swap.lockup());
+    let mut unconfirmed = funding.clone();
+    unconfirmed.lock_time = LockTime::from_consensus(1);
+    let outpoint = OutPoint::new(funding.compute_txid(), 1);
+    let paid_payee = |payee: Option<(&str, u64)>, pay_to| {
+        let outputs = Outputs::new(payee, &address(2), Network::Regtest).unwrap();
+        let claim = outputs.claim(outpoint, swap.lockup(), &script, 1, &swap.keys);
+        let terms = Terms {
+            lockup_spk: &spk,
+            min_sat: swap.lockup(),
+            payment_hash: &swap.keys.payment_hash,
+            timeout: TIMEOUT,
+            required: 2,
+            pay_to,
+        };
+        let history = [
+            (0, unconfirmed.clone()),
+            (999, funding.clone()),
+            (1_000, claim.unwrap()),
+        ];
+        match next(&terms, Standing::default(), 1_005, &history) {
+            Next::Report(PubkySwapDispatchState::Claimed {
+                confirmations: 6,
+                paid_payee,
+                ..
+            }) => paid_payee,
+            other => panic!("expected a final claim, got {other:?}"),
+        }
+    };
+    let payee = parse_address(PAYEE, Network::Regtest).unwrap();
+    let verified = |sat| Some((payee.script_pubkey(), sat));
+    let paying = Some((PAYEE, DELIVERED));
+    assert_eq!(paid_payee(paying, verified(DELIVERED)), Some(true));
+    assert_eq!(paid_payee(paying, verified(DELIVERED + 1)), Some(false));
+    assert_eq!(paid_payee(None, verified(DELIVERED)), Some(false));
+    assert_eq!(paid_payee(paying, None), None);
 }
 
 #[test]
@@ -761,7 +836,7 @@ fn another_devices_claim_counts_as_sent_after_this_one_replaces_it() {
         let txid = wallet.commits(&swap, 2);
         swap.record["observed"] = json!({ "claim_txid": txid });
         let broadcast = PubkySwapDispatchState::ClaimBroadcast { txid };
-        assert_eq!(wallet.advance(&swap, 2, Default::default()), broadcast);
+        assert_eq!(wallet.advance(&swap, 2, held()), broadcast);
     }
 }
 
@@ -816,6 +891,7 @@ fn a_refund_and_a_missing_lockup_are_told_apart() {
         payment_hash: &swap.keys.payment_hash,
         timeout: TIMEOUT,
         required: 2,
+        pay_to: None,
     };
     let funding = swap.funding(swap.lockup());
     let mut refund = swap.funding(1);
@@ -823,6 +899,7 @@ fn a_refund_and_a_missing_lockup_are_told_apart() {
     let state = PubkySwapDispatchState::Refunded {
         txid: refund.compute_txid().to_string(),
         confirmations: 0,
+        evidence_ref: blake3::hash(&serialize(&refund)).as_bytes().to_vec(),
     };
     let history = [(999, funding), (0, refund)];
     let first = Standing::default();

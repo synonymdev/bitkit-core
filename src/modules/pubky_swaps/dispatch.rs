@@ -12,7 +12,7 @@ use std::str::FromStr;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bitcoin::absolute::LockTime;
-use bitcoin::consensus::encode::{deserialize_hex, serialize_hex};
+use bitcoin::consensus::encode::{deserialize_hex, serialize, serialize_hex};
 use bitcoin::hashes::Hash;
 use bitcoin::opcodes::all as op;
 use bitcoin::script::Builder;
@@ -114,6 +114,10 @@ pub struct PubkySwapClaimFacts {
     /// Another device, or this one before a restore, may have broadcast a claim of this swap that
     /// its record doesn't show (swap spec Section 6, a lost claim).
     pub claim_may_be_lost: bool,
+    /// This app holds the swap's Dispatch claim with its own open attempt (swap spec Section 6, One
+    /// driver), as a verified answer showed. No first claim goes out without it, also where the
+    /// record names its txid already, as another device on the same seed signs the same claim.
+    pub claim_held: bool,
     /// This device funded the swap, has written no claim attempt for it, and can't reach its
     /// Dispatch: the claim goes out with its txid in this device's store alone. Write the txid to
     /// the record as soon as the Dispatch answers again.
@@ -130,8 +134,9 @@ pub enum PubkySwapDispatchState {
         confirmations: u32,
         required: u32,
     },
-    /// The claim is signed and saved, and not broadcast. Take the swap's claim, write `txid` to
-    /// the record's `observed.claim_txid`, then call again with the record as written.
+    /// The claim is signed and saved, and not broadcast. Take the swap's Dispatch claim, write
+    /// `txid` to the record's `observed.claim_txid` unless it is there, then call again with
+    /// `claim_held` set and the record as read after that.
     CommitClaim { txid: String },
     /// The record can't rule out another claim, also this close to the timeout. Ask the user
     /// whether another device, or this one before a restore, was claiming the swap. Then set
@@ -141,10 +146,25 @@ pub enum PubkySwapDispatchState {
     ClaimPending { txid: String },
     /// The claim is in the mempool.
     ClaimBroadcast { txid: String },
-    /// The claim is in a block. It is final at 6 confirmations.
-    Claimed { txid: String, confirmations: u32 },
-    /// The provider took its lockup back, so the payment returns. It is final at 6 confirmations.
-    Refunded { txid: String, confirmations: u32 },
+    /// A claim is in a block, of this device or another. It is final at 6 confirmations.
+    Claimed {
+        txid: String,
+        confirmations: u32,
+        /// Whether it has an output with the exact address and amount of the `pay_to` passed:
+        /// Paykit's `PaidPayee`, else its `PaidOther`. None when no `pay_to` was passed.
+        paid_payee: Option<bool>,
+        /// The 32-byte `evidence_ref` that closes the swap's Dispatch claim (swap spec Section 6,
+        /// `done`): the BLAKE3 hash of the transaction with its witness.
+        evidence_ref: Vec<u8>,
+    },
+    /// The provider took its lockup back. The payment returns, unless a claim made the preimage
+    /// public and the provider settled it before. It is final at 6 confirmations.
+    Refunded {
+        txid: String,
+        confirmations: u32,
+        /// As for `Claimed`.
+        evidence_ref: Vec<u8>,
+    },
     /// The Lightning payment failed back, so the lockup is the provider's and this device sends no
     /// claim. One another device sent can still confirm: the payee's attempt has failed only as
     /// swap spec Section 6 (`failed_back`) says.
@@ -818,6 +838,8 @@ struct Terms<'a> {
     payment_hash: &'a [u8; 32],
     timeout: u32,
     required: u32,
+    /// The payee's output as the app verified it.
+    pay_to: Option<(ScriptBuf, u64)>,
 }
 
 /// What decides whether the wallet may claim, beside the chain.
@@ -846,13 +868,15 @@ fn next(terms: &Terms, standing: Standing, tip: u32, history: &[(i32, Transactio
         _ => 0,
     };
     let timeout_block_height = terms.timeout;
-    let lockup = history.iter().find_map(|(height, tx)| {
+    let lockups = history.iter().filter_map(|(height, tx)| {
         let (vout, output) = tx.output.iter().enumerate().find(|(_, out)| {
             out.script_pubkey == *terms.lockup_spk && out.value.to_sat() >= terms.min_sat
         })?;
         let outpoint = OutPoint::new(tx.compute_txid(), u32::try_from(vout).ok()?);
         Some((outpoint, output.value.to_sat(), confirmations_at(*height)))
     });
+    // The first one in a block, wherever the server lists it.
+    let lockup = lockups.min_by_key(|(_, _, confirmations)| *confirmations == 0);
     let Some((outpoint, value, confirmations)) = lockup else {
         return Next::Report(if tip >= terms.timeout {
             State::NoLockup {
@@ -872,16 +896,23 @@ fn next(terms: &Terms, standing: Standing, tip: u32, history: &[(i32, Transactio
     if let Some((height, tx)) = spend {
         let txid = tx.compute_txid().to_string();
         let confirmations = confirmations_at(*height);
+        let evidence_ref = blake3::hash(&serialize(tx)).as_bytes().to_vec();
         // Only a claim's witness holds the preimage.
         return Next::Report(match extract_preimage(tx, &outpoint, terms.payment_hash) {
             None => State::Refunded {
                 txid,
                 confirmations,
+                evidence_ref,
             },
             Some(_) if confirmations == 0 => State::ClaimBroadcast { txid },
             Some(_) => State::Claimed {
                 txid,
                 confirmations,
+                paid_payee: terms.pay_to.as_ref().map(|(script, sat)| {
+                    let mut outputs = tx.output.iter();
+                    outputs.any(|o| o.script_pubkey == *script && o.value.to_sat() == *sat)
+                }),
+                evidence_ref,
             },
         });
     }
@@ -1047,6 +1078,13 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
         payment_hash: &payment_hash,
         timeout: contract.timeout_block_height,
         required: policy(network).effective_confirmations(quote.required_confirmations),
+        pay_to: match &request.pay_to {
+            Some(to) => Some((
+                parse_address(&to.address, network)?.script_pubkey(),
+                to.amount_sat,
+            )),
+            None => None,
+        },
     };
     let standing = standing_of(&record, &request.facts, saved.as_ref());
     let (outpoint, value) = match next(&terms, standing, tip, &history) {
@@ -1096,7 +1134,8 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
         }
     };
     let recorded = record.observed.as_ref().and_then(|o| o.claim_txid.as_ref());
-    if !claim.published && recorded != Some(&claim.txid) && !request.facts.dispatch_unreachable {
+    let committed = request.facts.claim_held && recorded == Some(&claim.txid);
+    if !claim.published && !committed && !request.facts.dispatch_unreachable {
         return Ok(PubkySwapDispatchState::CommitClaim { txid: claim.txid });
     }
     publish(&mut claim, &payment_hash, &request.electrum_url)

@@ -142,12 +142,17 @@ the record as JSON and does what needs the seed or the chain.
 | Claim | `pubky_swaps_dispatch_advance` | what its answer says, until 6 confirmations |
 
 - **The claim takes two calls.** The first signs it, saves it in `<base>/pubky_swaps/dispatch/` and
-  answers `CommitClaim`. The app writes that txid to the record's `observed.claim_txid`, and the next
-  call, given the record as written, broadcasts it. So no other device of the user gives a swap up
+  answers `CommitClaim`. The app takes the swap's Dispatch claim and writes that txid to the record's
+  `observed.claim_txid`, and the next call, given `claim_held` and the record as written, broadcasts
+  it. A restored or second device signs the same claim, so it is asked too where the record names
+  the txid already. So no other device of the user gives a swap up
   while its preimage may be public.
 - **The payee gets the exact amount.** The claim pays `paykit.pay_to` and the rest to the wallet, above
   dust. The app passes the payee's address and amount as it verified them, and a record that names
   another output is refused. A swap that pays no attempt, or that the user resolved, pays the wallet alone.
+- **The claim that confirms decides.** `Claimed` says in `paid_payee` whether it paid the payee,
+  since another device can have claimed to the wallet alone, and `Claimed` and `Refunded` give the
+  `evidence_ref` that closes the swap's Dispatch claim.
 - **When it doesn't claim.** Within 6 blocks of the timeout, once the payment failed back, or on a
   record from before a provider loss until the user confirms, which it asks also within the 6
   blocks. A preimage that may be public already lifts the first limit. A claim this device sent goes

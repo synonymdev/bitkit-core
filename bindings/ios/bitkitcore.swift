@@ -11552,6 +11552,12 @@ public struct PubkySwapClaimFacts {
      */
     public var claimMayBeLost: Bool
     /**
+     * This app holds the swap's Dispatch claim with its own open attempt (swap spec Section 6, One
+     * driver), as a verified answer showed. No first claim goes out without it, also where the
+     * record names its txid already, as another device on the same seed signs the same claim.
+     */
+    public var claimHeld: Bool
+    /**
      * This device funded the swap, has written no claim attempt for it, and can't reach its
      * Dispatch: the claim goes out with its txid in this device's store alone. Write the txid to
      * the record as soon as the Dispatch answers again.
@@ -11579,6 +11585,11 @@ public struct PubkySwapClaimFacts {
          * its record doesn't show (swap spec Section 6, a lost claim).
          */claimMayBeLost: Bool, 
         /**
+         * This app holds the swap's Dispatch claim with its own open attempt (swap spec Section 6, One
+         * driver), as a verified answer showed. No first claim goes out without it, also where the
+         * record names its txid already, as another device on the same seed signs the same claim.
+         */claimHeld: Bool, 
+        /**
          * This device funded the swap, has written no claim attempt for it, and can't reach its
          * Dispatch: the claim goes out with its txid in this device's store alone. Write the txid to
          * the record as soon as the Dispatch answers again.
@@ -11588,6 +11599,7 @@ public struct PubkySwapClaimFacts {
         self.recordInDoubt = recordInDoubt
         self.userConfirmed = userConfirmed
         self.claimMayBeLost = claimMayBeLost
+        self.claimHeld = claimHeld
         self.dispatchUnreachable = dispatchUnreachable
     }
 }
@@ -11614,6 +11626,9 @@ extension PubkySwapClaimFacts: Equatable, Hashable {
         if lhs.claimMayBeLost != rhs.claimMayBeLost {
             return false
         }
+        if lhs.claimHeld != rhs.claimHeld {
+            return false
+        }
         if lhs.dispatchUnreachable != rhs.dispatchUnreachable {
             return false
         }
@@ -11626,6 +11641,7 @@ extension PubkySwapClaimFacts: Equatable, Hashable {
         hasher.combine(recordInDoubt)
         hasher.combine(userConfirmed)
         hasher.combine(claimMayBeLost)
+        hasher.combine(claimHeld)
         hasher.combine(dispatchUnreachable)
     }
 }
@@ -11646,6 +11662,7 @@ public struct FfiConverterTypePubkySwapClaimFacts: FfiConverterRustBuffer {
                 recordInDoubt: FfiConverterBool.read(from: &buf), 
                 userConfirmed: FfiConverterBool.read(from: &buf), 
                 claimMayBeLost: FfiConverterBool.read(from: &buf), 
+                claimHeld: FfiConverterBool.read(from: &buf), 
                 dispatchUnreachable: FfiConverterBool.read(from: &buf)
         )
     }
@@ -11656,6 +11673,7 @@ public struct FfiConverterTypePubkySwapClaimFacts: FfiConverterRustBuffer {
         FfiConverterBool.write(value.recordInDoubt, into: &buf)
         FfiConverterBool.write(value.userConfirmed, into: &buf)
         FfiConverterBool.write(value.claimMayBeLost, into: &buf)
+        FfiConverterBool.write(value.claimHeld, into: &buf)
         FfiConverterBool.write(value.dispatchUnreachable, into: &buf)
     }
 }
@@ -26361,8 +26379,9 @@ public enum PubkySwapDispatchState {
     case awaitingLockup(fundingTxid: String?, confirmations: UInt32, required: UInt32
     )
     /**
-     * The claim is signed and saved, and not broadcast. Take the swap's claim, write `txid` to
-     * the record's `observed.claim_txid`, then call again with the record as written.
+     * The claim is signed and saved, and not broadcast. Take the swap's Dispatch claim, write
+     * `txid` to the record's `observed.claim_txid` unless it is there, then call again with
+     * `claim_held` set and the record as read after that.
      */
     case commitClaim(txid: String
     )
@@ -26383,14 +26402,26 @@ public enum PubkySwapDispatchState {
     case claimBroadcast(txid: String
     )
     /**
-     * The claim is in a block. It is final at 6 confirmations.
+     * A claim is in a block, of this device or another. It is final at 6 confirmations.
      */
-    case claimed(txid: String, confirmations: UInt32
+    case claimed(txid: String, confirmations: UInt32, 
+        /**
+         * Whether it has an output with the exact address and amount of the `pay_to` passed:
+         * Paykit's `PaidPayee`, else its `PaidOther`. None when no `pay_to` was passed.
+         */paidPayee: Bool?, 
+        /**
+         * The 32-byte `evidence_ref` that closes the swap's Dispatch claim (swap spec Section 6,
+         * `done`): the BLAKE3 hash of the transaction with its witness.
+         */evidenceRef: Data
     )
     /**
-     * The provider took its lockup back, so the payment returns. It is final at 6 confirmations.
+     * The provider took its lockup back. The payment returns, unless a claim made the preimage
+     * public and the provider settled it before. It is final at 6 confirmations.
      */
-    case refunded(txid: String, confirmations: UInt32
+    case refunded(txid: String, confirmations: UInt32, 
+        /**
+         * As for `Claimed`.
+         */evidenceRef: Data
     )
     /**
      * The Lightning payment failed back, so the lockup is the provider's and this device sends no
@@ -26440,10 +26471,10 @@ public struct FfiConverterTypePubkySwapDispatchState: FfiConverterRustBuffer {
         case 5: return .claimBroadcast(txid: try FfiConverterString.read(from: &buf)
         )
         
-        case 6: return .claimed(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf)
+        case 6: return .claimed(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf), paidPayee: try FfiConverterOptionBool.read(from: &buf), evidenceRef: try FfiConverterData.read(from: &buf)
         )
         
-        case 7: return .refunded(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf)
+        case 7: return .refunded(txid: try FfiConverterString.read(from: &buf), confirmations: try FfiConverterUInt32.read(from: &buf), evidenceRef: try FfiConverterData.read(from: &buf)
         )
         
         case 8: return .paymentReturned
@@ -26488,16 +26519,19 @@ public struct FfiConverterTypePubkySwapDispatchState: FfiConverterRustBuffer {
             FfiConverterString.write(txid, into: &buf)
             
         
-        case let .claimed(txid,confirmations):
+        case let .claimed(txid,confirmations,paidPayee,evidenceRef):
             writeInt(&buf, Int32(6))
             FfiConverterString.write(txid, into: &buf)
             FfiConverterUInt32.write(confirmations, into: &buf)
+            FfiConverterOptionBool.write(paidPayee, into: &buf)
+            FfiConverterData.write(evidenceRef, into: &buf)
             
         
-        case let .refunded(txid,confirmations):
+        case let .refunded(txid,confirmations,evidenceRef):
             writeInt(&buf, Int32(7))
             FfiConverterString.write(txid, into: &buf)
             FfiConverterUInt32.write(confirmations, into: &buf)
+            FfiConverterData.write(evidenceRef, into: &buf)
             
         
         case .paymentReturned:
@@ -34407,8 +34441,8 @@ public func pubkySwapsCommitRoute(quoteId: String, electrumUrl: String, mnemonic
 /**
  * Advance a paid swap on Pubky Dispatch, and get what to do next. Pass the record as Paykit's
  * `swap_read_record` just returned it, never a cached copy. The first claim takes two calls: this
- * one signs and saves it and answers `CommitClaim`, and once the record holds its txid the next
- * one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
+ * one signs and saves it and answers `CommitClaim`, and once the app holds the swap's Dispatch
+ * claim and the record holds the txid, the next one sends it. `pay_to` is the payee's output as the app verified it, not as the record says it:
  * its address and amount must match the record's. The rest of the lockup goes to `payout_address`, the wallet's own. Call again
  * until the claim or the provider's refund has 6 confirmations.
  */
@@ -36179,7 +36213,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_commit_route() != 4882) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_advance() != 16901) {
+    if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_advance() != 63446) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_swaps_dispatch_check_contract() != 21533) {
