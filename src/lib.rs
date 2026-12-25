@@ -1622,17 +1622,22 @@ pub async fn pubky_session_put(
 /// Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
 /// session, `/priv/` paths included. `None` only for a missing file; a refusal
 /// is an error.
-#[uniffi::export]
+///
+/// `timeout_ms` limits the whole call in milliseconds, restoring the session
+/// included. When it is over the read is stopped and its connection closed, and
+/// the call fails with [`PubkyError::Transport`]. `None` sets no limit of its
+/// own; zero is [`PubkyError::InvalidInput`].
+#[uniffi::export(default(timeout_ms = None))]
 pub async fn pubky_session_get(
     session_secret: String,
     path: String,
     max_bytes: u64,
+    timeout_ms: Option<u64>,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
-    read_pubky(crate::modules::pubky::pubky_session_get(
-        session_secret,
-        path,
-        max_bytes,
-    ))
+    read_pubky_within(
+        timeout_ms,
+        crate::modules::pubky::pubky_session_get(session_secret, path, max_bytes),
+    )
     .await
 }
 
@@ -1689,7 +1694,8 @@ where
 
 /// Run a Pubky read on the shared runtime, stopped when the caller drops the
 /// call (a cancelled Kotlin coroutine), so it issues no more requests. Swift
-/// bindings keep awaiting a cancelled task's call, so its read runs to the end.
+/// bindings keep awaiting a cancelled task's call, so its read runs to the end,
+/// or to the time limit of a read that takes one.
 /// Writes and grant requests use [`spawn_pubky`] and run to the end.
 async fn read_pubky<T, F>(future: F) -> Result<T, PubkyError>
 where
@@ -1708,6 +1714,35 @@ where
     };
     let mut task = AbortOnDrop(runtime.spawn(future));
     (&mut task.0).await.or_task_error(pubky_runtime_error)
+}
+
+/// [`read_pubky`], given up `timeout_ms` after the call: the read is dropped,
+/// which releases its locks and connection.
+async fn read_pubky_within<T, F>(timeout_ms: Option<u64>, future: F) -> Result<T, PubkyError>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T, PubkyError>> + Send + 'static,
+{
+    let Some(timeout_ms) = timeout_ms else {
+        return read_pubky(future).await;
+    };
+    if timeout_ms == 0 {
+        return Err(PubkyError::invalid(
+            "Pubky read time limit must be greater than zero",
+        ));
+    }
+    let called = std::time::Instant::now();
+    read_pubky(async move {
+        // The timer needs the runtime, so it starts here with what is left.
+        let left = std::time::Duration::from_millis(timeout_ms).saturating_sub(called.elapsed());
+        match tokio::time::timeout(left, future).await {
+            Ok(result) => result,
+            Err(_) => Err(PubkyError::transport(format!(
+                "Pubky read exceeded its time limit of {timeout_ms} ms"
+            ))),
+        }
+    })
+    .await
 }
 
 fn pubky_runtime_error(reason: String) -> PubkyError {
@@ -2064,14 +2099,21 @@ pub async fn fetch_pubky_follows(
 
 /// Fetch a public `pubky://` file of at most `max_bytes` (capped at 5 MiB), or
 /// `None` when it is missing.
-#[uniffi::export]
+///
+/// `timeout_ms` limits the whole call in milliseconds, the address look-up
+/// included. When it is over the read is stopped and its connection closed, and
+/// the call fails with [`PubkyError::Transport`]. `None` sets no limit of its
+/// own; zero is [`PubkyError::InvalidInput`].
+#[uniffi::export(default(timeout_ms = None))]
 pub async fn fetch_pubky_file_bounded(
     uri: String,
     max_bytes: u64,
+    timeout_ms: Option<u64>,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
-    read_pubky(crate::modules::pubky::fetch_pubky_file_bounded(
-        uri, max_bytes,
-    ))
+    read_pubky_within(
+        timeout_ms,
+        crate::modules::pubky::fetch_pubky_file_bounded(uri, max_bytes),
+    )
     .await
 }
 

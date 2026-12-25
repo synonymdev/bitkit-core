@@ -11,6 +11,8 @@ mod keys;
 mod lock;
 mod profile;
 mod profile_json;
+#[cfg(test)]
+mod read_limit_tests;
 mod resolve;
 mod revoke_grants;
 mod session;

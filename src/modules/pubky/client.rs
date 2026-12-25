@@ -88,6 +88,18 @@ pub async fn pubky_configure_client(config: PubkyClientConfig) -> Result<(), Pub
     Ok(())
 }
 
+/// Use `pubky` as the shared client until the next configure call.
+#[cfg(test)]
+pub(super) fn use_test_client(pubky: Pubky) {
+    let state = ClientState {
+        pubky,
+        auth_relay_url: None,
+        request_timeout: Duration::from_secs(DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS),
+    };
+    *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
+    sessions().clear();
+}
+
 fn build_client(config: &PubkyClientConfig) -> Result<ClientState, PubkyError> {
     if config.request_timeout_secs == 0 {
         return Err(PubkyError::invalid(
