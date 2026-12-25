@@ -32067,12 +32067,17 @@ public func fetchPubkyFile(uri: String)async throws  -> Data  {
 /**
  * Fetch a public `pubky://` file of at most `max_bytes` (capped at 5 MiB), or
  * `None` when it is missing.
+ *
+ * `timeout_ms` limits the whole call in milliseconds, the address look-up
+ * included. When it is over the read is stopped and its connection closed, and
+ * the call fails with [`PubkyError::Transport`]. `None` sets no limit of its
+ * own; zero is [`PubkyError::InvalidInput`].
  */
-public func fetchPubkyFileBounded(uri: String, maxBytes: UInt64)async throws  -> Data?  {
+public func fetchPubkyFileBounded(uri: String, maxBytes: UInt64, timeoutMs: UInt64? = nil)async throws  -> Data?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_fetch_pubky_file_bounded(FfiConverterString.lower(uri),FfiConverterUInt64.lower(maxBytes)
+                uniffi_bitkitcore_fn_func_fetch_pubky_file_bounded(FfiConverterString.lower(uri),FfiConverterUInt64.lower(maxBytes),FfiConverterOptionUInt64.lower(timeoutMs)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -33490,12 +33495,17 @@ public func pubkySessionDelete(sessionSecret: String, path: String)async throws 
  * Read a file of at most `max_bytes` (capped at 5 MiB) through the user's
  * session, `/priv/` paths included. `None` only for a missing file; a refusal
  * is an error.
+ *
+ * `timeout_ms` limits the whole call in milliseconds, restoring the session
+ * included. When it is over the read is stopped and its connection closed, and
+ * the call fails with [`PubkyError::Transport`]. `None` sets no limit of its
+ * own; zero is [`PubkyError::InvalidInput`].
  */
-public func pubkySessionGet(sessionSecret: String, path: String, maxBytes: UInt64)async throws  -> Data?  {
+public func pubkySessionGet(sessionSecret: String, path: String, maxBytes: UInt64, timeoutMs: UInt64? = nil)async throws  -> Data?  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
-                uniffi_bitkitcore_fn_func_pubky_session_get(FfiConverterString.lower(sessionSecret),FfiConverterString.lower(path),FfiConverterUInt64.lower(maxBytes)
+                uniffi_bitkitcore_fn_func_pubky_session_get(FfiConverterString.lower(sessionSecret),FfiConverterString.lower(path),FfiConverterUInt64.lower(maxBytes),FfiConverterOptionUInt64.lower(timeoutMs)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -34963,7 +34973,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_fetch_pubky_file() != 24890) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_fetch_pubky_file_bounded() != 22859) {
+    if (uniffi_bitkitcore_checksum_func_fetch_pubky_file_bounded() != 61926) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_fetch_pubky_file_string() != 47799) {
@@ -35278,7 +35288,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_session_delete() != 39070) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_session_get() != 3767) {
+    if (uniffi_bitkitcore_checksum_func_pubky_session_get() != 54758) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_list() != 7225) {
