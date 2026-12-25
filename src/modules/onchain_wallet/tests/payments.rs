@@ -986,7 +986,7 @@ impl Run {
         let answered = rough.then(|| self.rough.below(4));
         *self.chain.lookups_before_failure.lock().unwrap() = answered;
         self.chain.lookups.lock().unwrap().clear();
-        let before: HashSet<String> = listed(&self.wallet).await.into_iter().collect();
+        let before = self.wallet.counted_for_test();
         let synced = self.wallet.clone().sync().await;
         *self.chain.lookups_before_failure.lock().unwrap() = None;
         let asked = self.chain.lookups.lock().unwrap().len();
@@ -1002,13 +1002,17 @@ impl Run {
         // A sync brings no transaction into the wallet that the server does not have: one
         // that counts again because its replacement was dropped is taken out in the same
         // sync. While a send waits for its answer, that send's transaction may come in.
+        // One that a turned-off account counted all along was in the wallet before: it can
+        // come into the list when what stood in front of it in the other accounts is lost.
         if synced.is_ok() && note != "meanwhile" && self.broken.is_none() {
             for txid in listed(&self.wallet).await {
                 let Ok(parsed) = txid.parse::<Txid>() else {
                     continue;
                 };
                 let on_server = self.chain.has_tx(parsed) || self.chain.is_confirmed(parsed);
-                if !before.contains(&txid) && self.model.by_txid.contains_key(&parsed) && !on_server
+                if !before.contains(&parsed)
+                    && self.model.by_txid.contains_key(&parsed)
+                    && !on_server
                 {
                     self.broken = Some(format!(
                         "SYNC: the {note} sync brought {} into the wallet, which the server \
@@ -2179,7 +2183,9 @@ async fn no_history_pays_a_payment_twice_3() {
 ///   was lost;
 /// - 960225, 960774: no fault of the wallet. A dismissed payment that a server listed again
 ///   was bumped, and the check asked the bump to share a coin with the payment made after
-///   the dismissal.
+///   the dismissal;
+/// - 906030: no fault of the wallet. A payment only a turned-off account counted came
+///   into the list, and the check took it for a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_histories_that_found_something_hold() {
     let as_found = Options {
@@ -2197,7 +2203,7 @@ async fn the_histories_that_found_something_hold() {
         ..PROMISED
     };
     histories(720_044, 1, as_found).await;
-    for seed in [604_033, 960_437, 960_225, 960_774] {
+    for seed in [604_033, 960_437, 960_225, 960_774, 906_030] {
         histories(seed, 1, PROMISED).await;
     }
 }

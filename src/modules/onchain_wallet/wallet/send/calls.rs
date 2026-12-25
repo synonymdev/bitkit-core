@@ -465,6 +465,14 @@ impl OnchainWallet {
         self.forget_freed(state);
         (state.sends.reserved.len(), state.sends.prepared.len())
     }
+
+    /// The stored transactions that an account counts, a turned-off one included.
+    #[cfg(test)]
+    pub(in super::super::super) fn counted_for_test(&self) -> HashSet<Txid> {
+        let guard = self.lock_state().unwrap();
+        let state = guard.as_ref().unwrap();
+        state.sends.counted(&state.aggregate)
+    }
 }
 
 #[uniffi::export(async_runtime = "tokio")]
