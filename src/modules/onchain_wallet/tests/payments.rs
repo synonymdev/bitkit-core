@@ -2151,6 +2151,10 @@ async fn no_history_pays_a_payment_twice_3() {
         ("settled_addresses_quoted", 20),
         ("partly_answered_syncs", 20),
         ("synced_again_at_once", 20),
+        ("events_told", 200),
+        ("events_replaced", 10),
+        ("events_evicted", 30),
+        ("event_checks", 1_000),
     ] {
         assert!(reached_of(name) >= least, "{name}: {}", reached());
     }
