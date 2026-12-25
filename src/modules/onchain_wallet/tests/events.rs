@@ -1,6 +1,7 @@
 //! Events against the fake server: what each change to the list tells, when, and how often.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use bitcoin::{OutPoint, Txid};
 
@@ -8,6 +9,7 @@ use super::super::types::*;
 use super::super::wallet::OnchainWallet;
 use super::send::*;
 use super::support::*;
+use crate::modules::activity::ActivityDB;
 
 use OnchainAddressType::{NativeSegwit, Taproot};
 use OnchainBroadcastRejection as Rejection;
@@ -627,4 +629,86 @@ async fn changing_the_accounts_the_app_sees_tells_nothing() {
         .await
         .unwrap();
     assert_eq!(take(&wallet).await, [format!("{} received", id(txid))]);
+}
+
+/// Times, printed with `--nocapture`: a sync that finds `EVENTS_TIMING_TXS` transactions
+/// (1,000 unless set), reading their events, applying them to an empty activity list,
+/// and what a new address and a send cost with that many stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "a measurement"]
+async fn the_time_of_a_thousand_transactions() {
+    let count: u64 = std::env::var("EVENTS_TIMING_TXS")
+        .ok()
+        .and_then(|count| count.parse().ok())
+        .unwrap_or(1_000);
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = synced(dir.path(), &chain).await;
+    let mut addresses = Vec::new();
+    for _ in 0..100 {
+        addresses.push(wallet.clone().new_address().await.unwrap());
+    }
+    for n in 0..count {
+        let txid = chain.receive(&addresses[(n % 100) as usize], 10_000 + n);
+        if n % 2 == 0 {
+            chain.confirm(txid);
+        }
+    }
+    let started = Instant::now();
+    wallet.clone().sync().await.unwrap();
+    let synced_in = started.elapsed();
+
+    let started = Instant::now();
+    let events = take_events(&wallet).await;
+    let read_in = started.elapsed();
+    assert_eq!(events.len() as u64, count);
+
+    let mut activities = ActivityDB::new(dir.path().join("activity.db").to_str().unwrap()).unwrap();
+    let started = Instant::now();
+    let created = activities
+        .apply_onchain_wallet_events("bitkit", &events)
+        .unwrap();
+    let applied_in = started.elapsed();
+    assert_eq!(created.len() as u64, count);
+    let started = Instant::now();
+    assert!(activities
+        .apply_onchain_wallet_events("bitkit", &events)
+        .unwrap()
+        .is_empty());
+    let applied_again_in = started.elapsed();
+
+    let mut address_times = Vec::new();
+    for _ in 0..20 {
+        let started = Instant::now();
+        wallet.clone().new_address().await.unwrap();
+        address_times.push(started.elapsed());
+    }
+    address_times.sort();
+    let mut send_times = Vec::new();
+    for _ in 0..5 {
+        let started = Instant::now();
+        accepted(
+            &wallet
+                .clone()
+                .send_to_address(recipient(), 5_000, rate(2), None)
+                .await
+                .unwrap(),
+        );
+        send_times.push(started.elapsed());
+    }
+    send_times.sort();
+    let started = Instant::now();
+    wallet.clone().sync().await.unwrap();
+    let quiet_sync_in = started.elapsed();
+
+    use std::io::Write;
+    writeln!(
+        std::io::stderr(),
+        "{count} transactions: sync {synced_in:?}, read and acknowledge events {read_in:?}, \
+         apply {applied_in:?}, apply again {applied_again_in:?}, new address median {:?}, \
+         send median {:?}, quiet sync {quiet_sync_in:?}",
+        address_times[address_times.len() / 2],
+        send_times[send_times.len() / 2],
+    )
+    .unwrap();
 }
