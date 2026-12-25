@@ -34337,11 +34337,63 @@ public func pubkySessionGet(sessionSecret: String, path: String, maxBytes: UInt6
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
+/**
+ * Whether the identity behind a grant session names the session's homeserver
+ * now, by its record fetched past every cache. A session keeps answering at a
+ * homeserver that the identity has left.
+ *
+ * `false` when the record names another homeserver or none, or when a newer
+ * record seen before does. When it can't be fetched, isn't found or doesn't
+ * verify, the call fails with [`PubkyError::Transport`]. It doesn't show
+ * whether the homeserver still accepts the session. A cookie session is
+ * refused with [`PubkyError::Identity`].
+ *
+ * `timeout_ms` limits the whole call, as for [`pubky_session_get`].
+ */
+public func pubkySessionIsCurrent(sessionSecret: String, timeoutMs: UInt64? = nil)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_session_is_current(FfiConverterString.lower(sessionSecret),FfiConverterOptionUInt64.lower(timeoutMs)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_i8,
+            completeFunc: ffi_bitkitcore_rust_future_complete_i8,
+            freeFunc: ffi_bitkitcore_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
 public func pubkySessionList(sessionSecret: String, dirPath: String)async throws  -> [String]  {
     return
         try  await uniffiRustCallAsync(
             rustFutureFunc: {
                 uniffi_bitkitcore_fn_func_pubky_session_list(FfiConverterString.lower(sessionSecret),FfiConverterString.lower(dirPath)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceString.lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
+ * The names of all files directly in `dir_path`, a path that ends with `/`,
+ * read from every page of the listing through the user's session, `/priv/`
+ * directories included. Directories in it are left out.
+ *
+ * The list is whole or the call fails, as it does for more than 100 pages of
+ * 100 entries. It is empty only for a missing directory or one without files;
+ * a refusal is an error.
+ *
+ * `timeout_ms` limits the whole call, as for [`pubky_session_get`].
+ */
+public func pubkySessionListFiles(sessionSecret: String, dirPath: String, timeoutMs: UInt64? = nil)async throws  -> [String]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_session_list_files(FfiConverterString.lower(sessionSecret),FfiConverterString.lower(dirPath),FfiConverterOptionUInt64.lower(timeoutMs)
                 )
             },
             pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
@@ -36202,7 +36254,13 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_session_get() != 54758) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_pubky_session_is_current() != 54501) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_pubky_session_list() != 7225) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_session_list_files() != 58309) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_session_put() != 25203) {
