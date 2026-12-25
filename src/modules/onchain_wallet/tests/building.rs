@@ -1958,6 +1958,40 @@ async fn a_payment_takes_a_coin_of_a_lost_transaction_that_small_coins_would_not
     prepared.cancel().await.unwrap();
 }
 
+/// A coin that a dear lost transaction spends is left alone when the free coins and one
+/// that a cheap lost transaction spends pay the amount, though it holds the most.
+#[tokio::test]
+async fn a_payment_prefers_the_coin_of_a_cheap_lost_transaction_to_that_of_a_dear_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[50_000, 100_000, 40_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    let all = spendable(&wallet).await;
+    let coin = |sats: u64| outpoint(all.iter().find(|coin| coin.value_sats == sats).unwrap());
+    for (byte, sats, at) in [(0x60, 100_000, 600), (0x62, 40_000, 1)] {
+        let sent = wallet
+            .clone()
+            .send_to_address(address_of(byte), 5_000, rate(at), Some(vec![coin(sats)]))
+            .await
+            .unwrap();
+        chain.drop_tx(txid(&sent));
+    }
+    wallet.clone().sync().await.unwrap();
+    wallet.clone().sync().await.unwrap();
+    let prepared = at_the_rate_named(rate(1), |rate| {
+        wallet
+            .clone()
+            .prepare_send_to_address(address_of(0x61), 80_000, rate, None)
+    })
+    .await
+    .unwrap();
+    let inputs = prepared.inputs();
+    assert_eq!(inputs.len(), 2);
+    assert!(inputs.contains(&coin(50_000)) && inputs.contains(&coin(40_000)));
+    assert!(prepared.mining_fee_sats() < 1_000);
+    prepared.cancel().await.unwrap();
+}
+
 /// With coins of two address types, the layout from one type alone is not taken when
 /// that one cannot pay what the lost transaction on its coin asks.
 #[tokio::test]
