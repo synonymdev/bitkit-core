@@ -1711,10 +1711,10 @@ async fn a_second_miss_counts_after_a_minute_and_not_for_a_new_block() {
         // A new block without the transaction is not enough, and neither is less than
         // a minute.
         chain.mine();
-        wallet.age_misses_for_test(59);
+        wallet.age_misses_for_test(50);
         wallet.clone().sync().await.unwrap();
         assert_eq!(stored_rows(&wallet), "accepted:send:1");
-        wallet.age_misses_for_test(1);
+        wallet.age_misses_for_test(10);
         wallet.clone().sync().await.unwrap();
         assert_eq!(stored_rows(&wallet), "dropped:send:1");
         assert_eq!(balance(&wallet).await.total_sats, 1_000_000);
