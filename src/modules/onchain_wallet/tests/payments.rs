@@ -37,7 +37,7 @@ use OnchainBroadcastRejection as Rejection;
 
 // ── What the histories reach ────────────────────────────────────────────
 
-const NAMES: [&str; 41] = [
+const NAMES: [&str; 42] = [
     "histories",
     "steps",
     "new_payment_ok",
@@ -79,8 +79,9 @@ const NAMES: [&str; 41] = [
     "events_replaced",
     "events_evicted",
     "event_checks",
+    "events_kept_over_a_restart",
 ];
-static COUNTS: [AtomicU64; 41] = [const { AtomicU64::new(0) }; 41];
+static COUNTS: [AtomicU64; 42] = [const { AtomicU64::new(0) }; 42];
 
 fn count(name: &str) {
     count_by(name, 1);
@@ -521,6 +522,8 @@ struct Run {
     /// The list an app has that only applied the wallet's events: each transaction with
     /// the height it is confirmed at.
     told: HashMap<String, Option<u32>>,
+    /// The Taproot type is off the monitored ones.
+    away: bool,
 }
 
 impl Run {
@@ -627,11 +630,30 @@ impl Run {
     /// the wallet opens without the Taproot account: with `apart` it stays unloaded for a
     /// while first, and it is loaded again before the history goes on.
     async fn reopen(&mut self, step: usize, apart: bool) {
-        let old = std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
+        // The same accounts as before the restart: the events go on where they were, and
+        // what the app applied before must still give the list afterwards.
+        let same_accounts = !apart && !self.away;
+        let mut config = config(OnchainAddressType::NativeSegwit);
+        if same_accounts {
+            config.address_types_to_monitor = vec![Taproot];
+        }
+        let opened = open_with(
+            self.dir.path(),
+            &self.chain,
+            MNEMONIC,
+            bitcoin::Network::Regtest,
+            config,
+        )
+        .unwrap();
+        let old = std::mem::replace(&mut self.wallet, opened);
         drop(old);
         self.tune();
-        self.start_events_over().await;
         self.model.streak.clear();
+        if same_accounts {
+            count("events_kept_over_a_restart");
+            return;
+        }
+        self.start_events_over().await;
         if apart {
             count("opened_without_a_type");
             self.unloaded(step).await;
@@ -648,6 +670,7 @@ impl Run {
             .add_address_type_to_monitor(Taproot)
             .await
             .unwrap();
+        self.away = false;
         self.start_events_over().await;
     }
 
@@ -1352,6 +1375,7 @@ impl Run {
                     .push(format!("{step} the Taproot type is removed -> {removed:?}"));
                 if removed.is_ok() {
                     count("type_removed");
+                    self.away = true;
                     self.start_events_over().await;
                     self.unloaded(step).await;
                     self.load().await;
@@ -2011,6 +2035,7 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
         blocks: 0,
         funded_tip,
         told: HashMap::new(),
+        away: false,
     };
     run.tune();
     count("histories");
@@ -2023,6 +2048,7 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
             .await
             .unwrap();
         count("started_away");
+        run.away = true;
     }
     run.start_events_over().await;
     let mut outcome = Ok(());
@@ -2159,6 +2185,7 @@ async fn no_history_pays_a_payment_twice_3() {
         ("events_replaced", 10),
         ("events_evicted", 30),
         ("event_checks", 1_000),
+        ("events_kept_over_a_restart", 10),
     ] {
         assert!(reached_of(name) >= least, "{name}: {}", reached());
     }
