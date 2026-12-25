@@ -1542,3 +1542,80 @@ async fn a_lost_payment_is_not_kept_accepted_by_a_later_child_of_it() {
         "{quote:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_lost_payment_is_not_kept_accepted_by_a_child_whose_broadcast_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = funded(dir.path(), &chain, &[100_000, 90_000]).await;
+    wallet.set_eviction_grace_for_test(0);
+    wallet.set_misses_before_drop_for_test(2);
+    let coins = spendable(&wallet).await;
+    let coin = |sats: u64| outpoint(coins.iter().find(|coin| coin.value_sats == sats).unwrap());
+    let parent = accepted(
+        &wallet
+            .clone()
+            .send_to_address(recipient(), 40_000, rate(1), Some(vec![coin(100_000)]))
+            .await
+            .unwrap(),
+    );
+    chain.drop_tx(parent);
+    wallet.clone().sync().await.unwrap();
+    let change = spendable(&wallet)
+        .await
+        .iter()
+        .map(outpoint)
+        .find(|coin| coin.txid == parent.to_string())
+        .unwrap();
+    chain.plan_broadcasts(&[FakeBroadcast::Lose]);
+    let (started, release) = pause_next_broadcast(&chain);
+    let sending = {
+        let wallet = wallet.clone();
+        tokio::spawn(async move {
+            wallet
+                .send_all_to_address(address_of(0x61), rate(1), Some(vec![change]))
+                .await
+        })
+    };
+    wait_for(started).await;
+    // The second miss of the payment, while its child is on its way to the server.
+    wallet.age_misses_for_test(60);
+    wallet.clone().sync().await.unwrap();
+    let pay_again = || {
+        wallet
+            .clone()
+            .calculate_total_fee(recipient(), 20_000, rate(1), Some(vec![coin(90_000)]))
+    };
+    assert_eq!(
+        state_of(&pending(&wallet).await, parent),
+        Some(OnchainBroadcastState::Unknown)
+    );
+    let quote = pay_again().await;
+    assert!(
+        matches!(
+            quote,
+            Err(OnchainWalletError::UnsettledBroadcastPaysAddress { .. })
+        ),
+        "{quote:?}"
+    );
+    // The child's answer is lost: nothing changes until the next sync drops both.
+    release.send(()).unwrap();
+    let child = txid(&sending.await.unwrap().unwrap());
+    let quote = pay_again().await;
+    assert!(
+        matches!(
+            quote,
+            Err(OnchainWalletError::UnsettledBroadcastPaysAddress { .. })
+        ),
+        "{quote:?}"
+    );
+    wallet.clone().sync().await.unwrap();
+    let rows = pending(&wallet).await;
+    for txid in [parent, child] {
+        assert_eq!(
+            state_of(&rows, txid),
+            Some(OnchainBroadcastState::Dropped),
+            "{rows:?}"
+        );
+    }
+}

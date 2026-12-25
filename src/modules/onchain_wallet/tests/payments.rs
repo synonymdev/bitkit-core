@@ -931,8 +931,8 @@ impl Run {
     }
 
     /// A second sync within the minute, with nothing changed at the server, is no second
-    /// miss: it drops nothing but what spends from a transaction the server lacks, which
-    /// goes out with that one.
+    /// miss: it drops nothing but what the wallet did not count and spends from a
+    /// transaction the server lacks, which goes out with that one.
     async fn sync_again_at_once(&mut self, note: &str) {
         let dropped = |rows: Vec<OnchainPendingBroadcast>| -> HashSet<String> {
             rows.into_iter()
@@ -941,6 +941,7 @@ impl Run {
                 .collect()
         };
         let before = dropped(self.see_list().await);
+        let counted: HashSet<String> = listed(&self.wallet).await.into_iter().collect();
         if self.wallet.clone().sync().await.is_err() {
             return;
         }
@@ -958,7 +959,8 @@ impl Run {
                             && !self.chain.is_confirmed(parent)
                     })
             });
-            if !orphan {
+            // One the wallet counted frees its coins when it is dropped: never this early.
+            if !orphan || counted.contains(txid) {
                 self.broken = Some(format!(
                     "SYNC: a second sync right after the {note} sync dropped {}",
                     short(&parsed)
