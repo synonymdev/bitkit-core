@@ -1,0 +1,84 @@
+m/44'/1'/0'/0/2
+scan
+LegacyRnCloseRecoveryScanResult {
+    total_amount: 11000,
+    outputs_count: 1,
+}
+sweep at None
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "020000000001015de0555341e503f53ef78694c80121b2070d65e3b7380f4b46ea06ab095697d20000000000ffffffff017e2a000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef0247304402204b00d1e2069a95f709843ca2cd991e6460b55d3ea2db47def45297a360ff427e022046999e72c7ae56bd464cd3cb0ab4d8be92aee055bae61f92b1df2e67ade8c6b501210281ac40363a1e4467c5eb098ff2b43c0a07488624a7cfb8c285898b2c9e3b40ac00000000",
+    txid: "a834ae583b5088144a466d7f150d7016d9d4fff90e1835f9e78571a264c3feb0",
+    total_amount: 11000,
+    estimated_fee: 122,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 10878,
+}
+sweep at Some(4)
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "020000000001015de0555341e503f53ef78694c80121b2070d65e3b7380f4b46ea06ab095697d20000000000ffffffff011029000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef02473044022006eeb5d7d4ed066174e2cc9913742a176147310f9ec454be099c62bab610c8580220104e9d972bb974422a0a0d4e015d85c05e9cdacf5fc32cf42ceb7611346217ad01210281ac40363a1e4467c5eb098ff2b43c0a07488624a7cfb8c285898b2c9e3b40ac00000000",
+    txid: "9251c1df5cba1a6bb3236d668ad53617994a352c75165519637af56a3d77d322",
+    total_amount: 11000,
+    estimated_fee: 488,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 10512,
+}
+sweep at Some(0)
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "020000000001015de0555341e503f53ef78694c80121b2070d65e3b7380f4b46ea06ab095697d20000000000ffffffff01f82a000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef02473044022056831097b4ea8a6d9c29c7a88c4400976c057a7eb29db8a6fd86e7ce3f0964ec022078ec20f7d260b8d790106192ee15d96217da562009de4bb7e10ddf4dcfce12df01210281ac40363a1e4467c5eb098ff2b43c0a07488624a7cfb8c285898b2c9e3b40ac00000000",
+    txid: "773fd39d4f4b048bc2775fc613c66147da9b1c875b7a87a469cd5c53f6a06c20",
+    total_amount: 11000,
+    estimated_fee: 0,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 11000,
+}
+sweep at a rate the coin cannot pay
+Err(SweepFailed("Recovery amount 11000 sats is too small to sweep at 1000 sat/vB"))
+
+m/49'/1'/0'/1/7
+scan
+LegacyRnCloseRecoveryScanResult {
+    total_amount: 13000,
+    outputs_count: 1,
+}
+sweep at None
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "02000000000101e960b44617e89b948a2547d1f63c15c3ab8b0a2b6267db2f6133fb81a9ecf0c70000000000ffffffff014e32000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef024730440220488a28d2dc693e8172278c44b9f10971e355e896f1f50a859349d0d3914f491302201759443fdd7125cf94b2977342dd558dee0432b1e23cc77dbdde2810fdfb65340121022c8c62fc86f51883dfb82bccf47abc65f65f7593f188e1b71fcdea2bd0a23bda00000000",
+    txid: "75cd51cfbbee25676ce0167bc58345875cddf56637ea13345f2c44da0edef78b",
+    total_amount: 13000,
+    estimated_fee: 122,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 12878,
+}
+sweep at Some(4)
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "02000000000101e960b44617e89b948a2547d1f63c15c3ab8b0a2b6267db2f6133fb81a9ecf0c70000000000ffffffff01e030000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef0247304402204e1824ccf865624246da1c2f251e1d5c4dce1e2d36c40a25f87a7df8d863e99902202cdcde505ef036d93b404383f932dc74781f29613d700a50e5a8eaf088291f980121022c8c62fc86f51883dfb82bccf47abc65f65f7593f188e1b71fcdea2bd0a23bda00000000",
+    txid: "7f32adf454d4305c5b06977040c833202d7cea444064a867e82f71b00861aeea",
+    total_amount: 13000,
+    estimated_fee: 488,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 12512,
+}
+sweep at Some(0)
+LegacyRnCloseRecoverySweepPreview {
+    tx_hex: "02000000000101e960b44617e89b948a2547d1f63c15c3ab8b0a2b6267db2f6133fb81a9ecf0c70000000000ffffffff01c832000000000000225120090c7b12728a1910512c60da6e35944289b66f02504d170b17940aa8e99f7fef024730440220650b7317debd29dd669e6c8ab9dc4163634bf39a9d5dd546ac2c7279040f346c02201a11709915ca37eb5669c1a8bc0ee3b3fa8e50391e76b84e6ff99bcb200609f20121022c8c62fc86f51883dfb82bccf47abc65f65f7593f188e1b71fcdea2bd0a23bda00000000",
+    txid: "6c9223669d57e13c25ef0b75bc3971ebda2aec16ff418e78c6f4714745a73877",
+    total_amount: 13000,
+    estimated_fee: 0,
+    estimated_vsize: 122,
+    outputs_count: 1,
+    destination_address: "bcrt1ppyx8kynj3gv3q5fvvrdxudv5g2ymvmcz2px3wzchjs9236vl0lhs9ckjmt",
+    amount_after_fees: 13000,
+}
+sweep at a rate the coin cannot pay
+Err(SweepFailed("Recovery amount 13000 sats is too small to sweep at 1000 sat/vB"))
+

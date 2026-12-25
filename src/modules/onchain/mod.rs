@@ -30,4 +30,6 @@ pub use types::{
 };
 
 #[cfg(test)]
+mod characterisation;
+#[cfg(test)]
 mod tests;

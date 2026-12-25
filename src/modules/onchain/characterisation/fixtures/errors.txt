@@ -1,0 +1,34 @@
+account info, no server
+  Electrum connection failed: Failed to connect to Electrum: C
+history, no server
+  Electrum connection failed: Failed to connect to Electrum: C
+compose, no server
+  Electrum connection failed: Failed to connect to Electrum: M
+compose, no server
+  Electrum connection failed: Failed to connect to Electrum: M
+sweep check, no server
+  Sweep operation failed: Failed to connect to Electrum: Con
+recovery scan, no server
+  Sweep operation failed: Failed to connect to Electrum: Con
+account info, failing history
+  Sync failed: Failed to sync wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+detail, failing history
+  Sync failed: Failed to sync wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+compose, failing history
+  Sync failed: Failed to sync wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+sweep check, failing history
+  Sweep operation failed: Failed to sync legacy wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+sweep prepare, failing history
+  Sweep operation failed: Failed to sync legacy wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+watcher, failing history
+  Sync failed: Failed to sync wallet: Electrum client error: Electrum server error: {"code":1,"message":"the test server fails this call"}
+recovery scan, failing unspent
+  Sweep operation failed: Failed to scan legacy RN recovery addresses: Electrum server error: {"code":1,"message":"the test server fails this call"}
+sweep prepare, no address
+  Sweep operation failed: Invalid destination address:
+sweep prepare, address of another network
+  Sweep operation failed: Network mismatch for destination addre
+sweep broadcast, no PSBT
+  Sweep operation failed: Failed to deserialize PSBT: 
+compose, address of another network
+  Wallet error: Address network mismatch:

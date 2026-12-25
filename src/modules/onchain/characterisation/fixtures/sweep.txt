@@ -1,0 +1,111 @@
+balances
+SweepableBalances {
+    legacy_balance: 100000,
+    p2sh_balance: 15000,
+    taproot_balance: 12000,
+    total_balance: 127000,
+    legacy_utxos_count: 4,
+    p2sh_utxos_count: 1,
+    taproot_utxos_count: 1,
+    total_utxos_count: 6,
+}
+
+prepared at None
+  total_amount 127000 estimated_fee 779 estimated_vsize 779 utxos_count 6 amount_after_fees 126221 destination bcrt1qyulr468yacxh6092445jh642vygykyvcnqcqmj
+  input order [
+    "99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40:0",
+    "07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a:0",
+    "faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf:0",
+    "a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca:0",
+    "569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9:0",
+    "9256102e5132d850aa70c49f292862fae631535380ccc0a9992b96f3e1a86fbf:0",
+]
+  version 2 locktime 0 xpubs 0 proprietary 0 unknown 0
+  input 07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a:0 sequence 0xffffffff
+    witness_utxo 10000 76a9147c226c9ddd9584e866435d8ea0ce16c9d04905b488ac
+    non_witness_utxo 07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9:0 sequence 0xffffffff
+    witness_utxo 15000 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    non_witness_utxo 569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9 (83 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 9256102e5132d850aa70c49f292862fae631535380ccc0a9992b96f3e1a86fbf:0 sequence 0xffffffff
+    witness_utxo 12000 5120ac69415b27f9e1234a79658b022fe5881d1243b53db1df5487e098a5078373b8
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40:0 sequence 0xffffffff
+    witness_utxo 30000 76a9146024061970c0d39e3c82b82036db12a305b5e56988ac
+    non_witness_utxo 99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40 (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca:0 sequence 0xffffffff
+    witness_utxo 40000 76a914e87f8d1bfae91bc772d10a21434269c0fb34161288ac
+    non_witness_utxo a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf:0 sequence 0xffffffff
+    witness_utxo 20000 76a914b51b51d46c55746a9c7d32719df13f7bcecaa86c88ac
+    non_witness_utxo faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 126221 0014273e3ae8e4ee0d7d3caaad692beaaa61104b1198
+
+prepared at Some(3)
+  total_amount 127000 estimated_fee 2337 estimated_vsize 779 utxos_count 6 amount_after_fees 124663 destination bcrt1qyulr468yacxh6092445jh642vygykyvcnqcqmj
+  input order [
+    "99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40:0",
+    "07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a:0",
+    "faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf:0",
+    "a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca:0",
+    "569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9:0",
+    "9256102e5132d850aa70c49f292862fae631535380ccc0a9992b96f3e1a86fbf:0",
+]
+  version 2 locktime 0 xpubs 0 proprietary 0 unknown 0
+  input 07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a:0 sequence 0xffffffff
+    witness_utxo 10000 76a9147c226c9ddd9584e866435d8ea0ce16c9d04905b488ac
+    non_witness_utxo 07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9:0 sequence 0xffffffff
+    witness_utxo 15000 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    non_witness_utxo 569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9 (83 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 9256102e5132d850aa70c49f292862fae631535380ccc0a9992b96f3e1a86fbf:0 sequence 0xffffffff
+    witness_utxo 12000 5120ac69415b27f9e1234a79658b022fe5881d1243b53db1df5487e098a5078373b8
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40:0 sequence 0xffffffff
+    witness_utxo 30000 76a9146024061970c0d39e3c82b82036db12a305b5e56988ac
+    non_witness_utxo 99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40 (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca:0 sequence 0xffffffff
+    witness_utxo 40000 76a914e87f8d1bfae91bc772d10a21434269c0fb34161288ac
+    non_witness_utxo a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf:0 sequence 0xffffffff
+    witness_utxo 20000 76a914b51b51d46c55746a9c7d32719df13f7bcecaa86c88ac
+    non_witness_utxo faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf (85 bytes)
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 124663 0014273e3ae8e4ee0d7d3caaad692beaaa61104b1198
+
+broadcast
+SweepResult {
+    txid: "b95180358971398721d857662d2f00ac4fa89be56bd2bc69f744608dd9ec416e",
+    amount_swept: 124663,
+    fee_paid: 2337,
+    utxos_swept: 6,
+}
+  txid b95180358971398721d857662d2f00ac4fa89be56bd2bc69f744608dd9ec416e version 2 locktime 0
+  input 99f02418080d204257940982b6cb72edfea7eb9c1e3997252517d57d6a5c7d40:0 sequence 0xffffffff spends 30000 76a9146024061970c0d39e3c82b82036db12a305b5e56988ac
+    script_sig 473044022029bb680f8554bf770132975789a91614504e750d3503613bee31dfc1fac8dde9022015db8a0669e83f4b8b8940bb9918777968e5fd2ebd233e121f75a256084449490121035c846648f7bb782017a34aee6c0545deb3344e40d14256f3374af7991a40ade7
+    witness []
+  input 07a064ea9afdf89162bcd18345e6ab9d1a8aeb8eae429bb64737ae5b8e6a1f9a:0 sequence 0xffffffff spends 10000 76a9147c226c9ddd9584e866435d8ea0ce16c9d04905b488ac
+    script_sig 473044022020ae58ac5467796e40d5c944a330954f4355d2088c7fee197a9241f1f22c7b1502204376e8fe28684ccee8e82f0c20eeec5055f0501fa78f8e6f07cba04a9d922a36012102080faab833c4787baabac2eb47f64a2654f92a1b70ca8dc2f09679179ac362a1
+    witness []
+  input faed94ba927aeb5719476a25b6a1ab1abe1372d7cfeaed1119a48f0622068caf:0 sequence 0xffffffff spends 20000 76a914b51b51d46c55746a9c7d32719df13f7bcecaa86c88ac
+    script_sig 47304402204a6b0fcd2bc8580727231209239735d09af58ae8985f081bc744f3e52d02e5b902201863e2430ec1027a4be6e5b65b82a51beb08eac034512edefd57cb66c714638c01210348e03aaf263fd9d2a1e65c5b0ffe014d590fc7e26d42e28f3462c5534fa4b99b
+    witness []
+  input a1e5bee699888d0d0bcc2458a9f566ef6f3dad25489883632bd90ba1a354c8ca:0 sequence 0xffffffff spends 40000 76a914e87f8d1bfae91bc772d10a21434269c0fb34161288ac
+    script_sig 473044022018bad5635f86a7e4fdcc859bfe18bdd6e09dfd13dc2af36caab9060c5e25c421022027326349db73333b8fbf5280e248bb4b1787e97fec431e2587425cdd072237b60121035a365d7b4d8f59040da67c25bcdef401a8872f3e9053de164404cc466da81e66
+    witness []
+  input 569ef5944ba7973ec7eeb04eb33ecddb729688b788e18ad9bb86af69aa4f66e9:0 sequence 0xffffffff spends 15000 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    script_sig 1600142d2d9c9e8c72cf81c58b8058af6bbadf17170c2c
+    witness ["3044022058f48f3dbe0b1dca871f0c17f256ee703ac58567978871f73f86ce4ccf9d43e00220025806c5d509055927da5d8a122023d33af53591df7af85c7865d07f9293be2701", "022355bb0ca721f81e757da6c7f51fdb55c5bbec32ff8cb660b6a4314dafa8e99f"]
+  input 9256102e5132d850aa70c49f292862fae631535380ccc0a9992b96f3e1a86fbf:0 sequence 0xffffffff spends 12000 5120ac69415b27f9e1234a79658b022fe5881d1243b53db1df5487e098a5078373b8
+    script_sig 
+    witness taproot signature, item sizes [64]
+  output 124663 0014273e3ae8e4ee0d7d3caaad692beaaa61104b1198
