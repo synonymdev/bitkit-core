@@ -63,13 +63,17 @@ struct Closed {
     how: String,
     /// How long after that a write failed: the client takes no more bytes.
     refused_after: Duration,
+    /// Body bytes the server had sent, or `None` when it sent no answer.
+    body_sent: Option<usize>,
 }
 
-/// Wait until the client closes `stream`, sending `drip` every 50 ms.
+/// Wait until the client closes `stream`, sending `drip` every 50 ms and
+/// adding it to `body_sent`.
 async fn wait_for_close(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
     line: &str,
     drip: &[u8],
+    mut body_sent: Option<usize>,
 ) -> Closed {
     let mut received = [0; 1024];
     let how = loop {
@@ -83,6 +87,7 @@ async fn wait_for_close(
                 if let Err(e) = write(&mut stream, drip).await {
                     break e.kind().to_string();
                 }
+                body_sent = body_sent.map(|sent| sent + drip.len());
             }
         }
     };
@@ -97,6 +102,7 @@ async fn wait_for_close(
         at,
         how,
         refused_after: at.elapsed(),
+        body_sent,
     }
 }
 
@@ -137,7 +143,7 @@ async fn serve(
     };
     if let Some(line) = no_handshake {
         // The unread handshake bytes are read and dropped.
-        let _ = closed.send(wait_for_close(stream, line, &[]).await);
+        let _ = closed.send(wait_for_close(stream, line, &[], None).await);
         return;
     }
     let mut stream = tls.accept(stream).await.unwrap();
@@ -163,7 +169,7 @@ async fn serve(
     let sent = match scripted {
         None => length,
         Some(Answer::Silence | Answer::NoHandshake) => {
-            let _ = closed.send(wait_for_close(stream, &line, &[]).await);
+            let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
             return;
         }
         Some(Answer::HalfABody) => length / 2,
@@ -184,7 +190,7 @@ async fn serve(
     if sent == length {
         let _ = stream.shutdown().await;
     } else {
-        let _ = closed.send(wait_for_close(stream, &line, drip).await);
+        let _ = closed.send(wait_for_close(stream, &line, drip, Some(sent)).await);
     }
 }
 
@@ -302,12 +308,21 @@ async fn assert_closed_at_limit(
     assert_eq!(closed.line, line);
     let after = closed.at.duration_since(called);
     eprintln!(
-        "server: {case}: {} after {} ms, writes refused {} ms later",
+        "server: {case}: limit {} ms, {} after {} ms, writes refused {} ms later, {}",
+        LIMIT.as_millis(),
         closed.how,
         after.as_millis(),
-        closed.refused_after.as_millis()
+        closed.refused_after.as_millis(),
+        sent(closed.body_sent)
     );
     assert!(after >= LIMIT && after < CLOSED_BY, "{case}: {after:?}");
+}
+
+fn sent(body_sent: Option<usize>) -> String {
+    match body_sent {
+        Some(bytes) => format!("answer headers and {bytes} body bytes sent"),
+        None => "no answer sent".to_string(),
+    }
 }
 
 async fn default_client() {
@@ -371,6 +386,7 @@ async fn a_read_without_a_limit_keeps_its_connection() {
     let _client = CLIENT_CONFIG.lock().await;
     for (line, answer) in PUBLIC_STALLS {
         let mut homeserver = Homeserver::start(&[(line, answer)]).await;
+        let called = Instant::now();
         let read = tokio::spawn(fetch_pubky_file_bounded(homeserver.uri(), 2_000_000, None));
         let still_open = tokio::time::timeout(LIMIT * 2, homeserver.closed.recv()).await;
         assert!(still_open.is_err(), "{line}, {answer:?}: {still_open:?}");
@@ -382,7 +398,13 @@ async fn a_read_without_a_limit_keeps_its_connection() {
         // Dropping the call stops it, as a cancelled Kotlin coroutine does.
         read.abort();
         let closed = tokio::time::timeout(CLOSED_BY, homeserver.closed.recv()).await;
-        assert!(closed.is_ok(), "{line}, {answer:?}");
+        let closed = closed.expect("connection left open").unwrap();
+        eprintln!(
+            "server: {line}, {answer:?}, no limit: {} after {} ms, once the call was dropped, {}",
+            closed.how,
+            closed.at.duration_since(called).as_millis(),
+            sent(closed.body_sent)
+        );
     }
     default_client().await;
 }
@@ -455,7 +477,7 @@ async fn a_read_ends_at_its_limit_during_the_address_look_up() {
             tokio::spawn(async move {
                 if let Some(line) = request_line(&mut stream).await {
                     let _ = asked.send(line.clone());
-                    let _ = closed.send(wait_for_close(stream, &line, &[]).await);
+                    let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
                 }
             });
         }
