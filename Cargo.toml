@@ -1,3 +1,6 @@
+[workspace]
+members = [".", "crates/bdk-wallet-aggregate"]
+
 [package]
 name = "bitkitcore"
 version = "0.8.0-rc29"
