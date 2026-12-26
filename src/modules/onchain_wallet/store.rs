@@ -1,0 +1,548 @@
+//! The wallet's SQLite file: one row of metadata, the loaded accounts, and each account's
+//! BDK change sets, appended as JSON and merged on load.
+//!
+//! Change sets hold public data only (public descriptors, transactions, indexes). Nothing
+//! here ever receives a mnemonic, seed or private key.
+//!
+//! Every write is one short transaction on the calling thread. No caller holds one across
+//! network work.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bdk_chain::Merge;
+use bdk_wallet::ChangeSet;
+use once_cell::sync::Lazy;
+use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBehavior};
+
+use super::errors::OnchainWalletError;
+use super::types::OnchainWalletAccount;
+use crate::ffi_guard::lock_or_recover;
+
+pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
+
+/// Version of the schema below, kept in `PRAGMA user_version`. A later version adds a
+/// migration step in [`Store::migrate`]; a store with a higher version is refused.
+pub(super) const SCHEMA_VERSION: u32 = 1;
+
+/// Rows of one account above which a load rewrites them as one.
+const COMPACT_ROWS_ON_LOAD: usize = 32;
+
+const SCHEMA_V1: &str = "
+    CREATE TABLE wallet_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        network TEXT NOT NULL,
+        seed_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+    );
+    CREATE TABLE accounts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        address_type TEXT NOT NULL,
+        account_index INTEGER NOT NULL,
+        last_full_scan_at INTEGER,
+        last_sync_at INTEGER,
+        UNIQUE (address_type, account_index)
+    );
+    CREATE TABLE changesets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+        data TEXT NOT NULL
+    );
+    CREATE INDEX changesets_account ON changesets(account_id, id);
+";
+
+/// Stores opened in this process. Two wallets on one store would hand out the same addresses
+/// and overwrite each other's indexes.
+static OPEN_STORES: Lazy<Mutex<HashSet<PathBuf>>> = Lazy::new(|| Mutex::new(HashSet::new()));
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn sql_error(error: rusqlite::Error) -> OnchainWalletError {
+    match &error {
+        rusqlite::Error::SqliteFailure(failure, _)
+            if matches!(
+                failure.code,
+                ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase
+            ) =>
+        {
+            OnchainWalletError::corrupt(error)
+        }
+        // A column that holds another type than the schema's is data this code did not write.
+        rusqlite::Error::InvalidColumnType(..)
+        | rusqlite::Error::IntegralValueOutOfRange(..)
+        | rusqlite::Error::FromSqlConversionFailure(..) => OnchainWalletError::corrupt(error),
+        _ => OnchainWalletError::persistence(error),
+    }
+}
+
+fn network_name(network: bitcoin::Network) -> &'static str {
+    match network {
+        bitcoin::Network::Bitcoin => "bitcoin",
+        bitcoin::Network::Testnet => "testnet",
+        bitcoin::Network::Testnet4 => "testnet4",
+        bitcoin::Network::Signet => "signet",
+        bitcoin::Network::Regtest => "regtest",
+    }
+}
+
+/// A write that belongs with a change set and commits in its transaction.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum SideWrite {
+    /// The account finished a sync at `at`.
+    Synced { full_scan: bool, at: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct AccountRow {
+    pub id: i64,
+    pub last_full_scan_at: Option<u64>,
+    pub last_sync_at: Option<u64>,
+}
+
+pub(super) struct Store {
+    connection: Mutex<Connection>,
+    registered_path: PathBuf,
+    /// Makes every write fail, to test what a full disk does.
+    #[cfg(test)]
+    fail_writes: std::sync::atomic::AtomicBool,
+}
+
+impl Drop for Store {
+    fn drop(&mut self) {
+        lock_or_recover(&OPEN_STORES, "onchain wallet open stores").remove(&self.registered_path);
+    }
+}
+
+/// Removes its path from [`OPEN_STORES`] unless the store took it over.
+struct Registration {
+    path: Option<PathBuf>,
+}
+
+impl Registration {
+    fn claim(path: PathBuf) -> Result<Self, OnchainWalletError> {
+        if !lock_or_recover(&OPEN_STORES, "onchain wallet open stores").insert(path.clone()) {
+            return Err(OnchainWalletError::StoreInUse);
+        }
+        Ok(Self { path: Some(path) })
+    }
+
+    fn keep(mut self) -> Option<PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            lock_or_recover(&OPEN_STORES, "onchain wallet open stores").remove(&path);
+        }
+    }
+}
+
+fn store_dir(storage_path: &str) -> Result<PathBuf, OnchainWalletError> {
+    if storage_path.trim().is_empty() {
+        return Err(OnchainWalletError::invalid_input("storage path is empty"));
+    }
+    Ok(PathBuf::from(storage_path))
+}
+
+/// The path a store is registered under: the directory as the file system names it.
+fn registered_path(dir: &Path) -> Result<PathBuf, OnchainWalletError> {
+    dir.canonicalize()
+        .map(|dir| dir.join(STORE_FILE_NAME))
+        .map_err(OnchainWalletError::persistence)
+}
+
+impl Store {
+    /// Opens or creates the store in the directory `storage_path`, and checks that it belongs
+    /// to `network` and `seed_id`.
+    pub(super) fn open(
+        storage_path: &str,
+        network: bitcoin::Network,
+        seed_id: &str,
+    ) -> Result<Arc<Self>, OnchainWalletError> {
+        let dir = store_dir(storage_path)?;
+        std::fs::create_dir_all(&dir).map_err(OnchainWalletError::persistence)?;
+        let registration = Registration::claim(registered_path(&dir)?)?;
+
+        let mut connection = Connection::open(dir.join(STORE_FILE_NAME)).map_err(sql_error)?;
+        connection
+            .busy_timeout(Duration::from_secs(5))
+            .map_err(sql_error)?;
+        // A rollback journal, not WAL: a WAL connection keeps a lock on the file for as long
+        // as it is open, and iOS ends a suspended app that holds a lock on a file in a shared
+        // container. With a rollback journal the file is locked only during a statement or
+        // transaction. One connection writes here, so WAL's concurrent readers gain nothing.
+        // With synchronous=FULL a commit is on disk before it returns, and a crash at any
+        // point leaves the last committed state: the journal rolls a half-written one back.
+        // On Apple systems fsync leaves the data in the drive's cache, where a power loss
+        // can take it; fullfsync makes SQLite use F_FULLFSYNC there. Elsewhere it does nothing.
+        let journal_mode: String = connection
+            .query_row("PRAGMA journal_mode=DELETE", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if !journal_mode.eq_ignore_ascii_case("delete") {
+            return Err(OnchainWalletError::persistence(
+                "the store's journal mode could not be set",
+            ));
+        }
+        connection
+            .execute_batch("PRAGMA synchronous=FULL; PRAGMA fullfsync=ON; PRAGMA foreign_keys=ON;")
+            .map_err(sql_error)?;
+        Self::migrate(&mut connection)?;
+        Self::check_identity(&mut connection, network, seed_id)?;
+
+        let registered_path = registration
+            .keep()
+            .ok_or_else(|| OnchainWalletError::internal("store registration was lost"))?;
+        Ok(Arc::new(Self {
+            connection: Mutex::new(connection),
+            registered_path,
+            #[cfg(test)]
+            fail_writes: std::sync::atomic::AtomicBool::new(false),
+        }))
+    }
+
+    fn migrate(connection: &mut Connection) -> Result<(), OnchainWalletError> {
+        let version: u32 = connection
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .map_err(sql_error)?;
+        if version > SCHEMA_VERSION {
+            return Err(OnchainWalletError::StoreUnsupportedVersion { found: version });
+        }
+        if version == 0 {
+            let tx = connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(sql_error)?;
+            // A file at version 0 that already has tables is not a store this code wrote.
+            let tables: i64 = tx
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(sql_error)?;
+            if tables != 0 {
+                return Err(OnchainWalletError::corrupt(
+                    "unexpected tables in an unversioned store",
+                ));
+            }
+            tx.execute_batch(SCHEMA_V1).map_err(sql_error)?;
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)
+                .map_err(sql_error)?;
+            tx.commit().map_err(sql_error)?;
+        }
+        Ok(())
+    }
+
+    fn check_identity(
+        connection: &mut Connection,
+        network: bitcoin::Network,
+        seed_id: &str,
+    ) -> Result<(), OnchainWalletError> {
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let stored: Option<(String, String)> = tx
+            .query_row(
+                "SELECT network, seed_id FROM wallet_meta WHERE id = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(sql_error)?;
+        match stored {
+            Some((stored_network, stored_seed_id)) => {
+                if stored_network != network_name(network) {
+                    return Err(OnchainWalletError::NetworkMismatch);
+                }
+                if stored_seed_id != seed_id {
+                    return Err(OnchainWalletError::SeedMismatch);
+                }
+            }
+            None => {
+                // Accounts without the row that names their owner cannot be trusted.
+                let accounts: i64 = tx
+                    .query_row("SELECT COUNT(*) FROM accounts", [], |row| row.get(0))
+                    .map_err(sql_error)?;
+                if accounts != 0 {
+                    return Err(OnchainWalletError::corrupt(
+                        "accounts without wallet metadata",
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO wallet_meta (id, network, seed_id, created_at)
+                     VALUES (1, ?1, ?2, ?3)",
+                    params![network_name(network), seed_id, now_secs() as i64],
+                )
+                .map_err(sql_error)?;
+            }
+        }
+        tx.commit().map_err(sql_error)
+    }
+
+    fn connection(&self) -> std::sync::MutexGuard<'_, Connection> {
+        // A panic under this lock leaves at most a rolled-back transaction behind.
+        lock_or_recover(&self.connection, "onchain wallet store")
+    }
+
+    /// The account's row, created when it is new.
+    pub(super) fn ensure_account(
+        &self,
+        account: OnchainWalletAccount,
+    ) -> Result<AccountRow, OnchainWalletError> {
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        tx.execute(
+            "INSERT OR IGNORE INTO accounts (address_type, account_index) VALUES (?1, ?2)",
+            params![account.address_type.storage_name(), account.account_index],
+        )
+        .map_err(sql_error)?;
+        let row = tx
+            .query_row(
+                "SELECT id, last_full_scan_at, last_sync_at FROM accounts
+                 WHERE address_type = ?1 AND account_index = ?2",
+                params![account.address_type.storage_name(), account.account_index],
+                |row| {
+                    Ok(AccountRow {
+                        id: row.get(0)?,
+                        last_full_scan_at: row.get::<_, Option<i64>>(1)?.map(|at| at.max(0) as u64),
+                        last_sync_at: row.get::<_, Option<i64>>(2)?.map(|at| at.max(0) as u64),
+                    })
+                },
+            )
+            .map_err(sql_error)?;
+        tx.commit().map_err(sql_error)?;
+        Ok(row)
+    }
+
+    /// The account's change sets merged into one, oldest first. Rewrites them as a single row
+    /// when there are many; a failed rewrite changes nothing and is only logged.
+    pub(super) fn load_changeset(&self, account_id: i64) -> Result<ChangeSet, OnchainWalletError> {
+        self.merge_rows(account_id, COMPACT_ROWS_ON_LOAD)
+    }
+
+    /// Rewrites the account's change sets as one row.
+    pub(super) fn compact(&self, account_id: i64) -> Result<(), OnchainWalletError> {
+        self.merge_rows(account_id, 1).map(|_| ())
+    }
+
+    fn merge_rows(
+        &self,
+        account_id: i64,
+        compact_above: usize,
+    ) -> Result<ChangeSet, OnchainWalletError> {
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let mut merged = ChangeSet::default();
+        let mut last_id = None;
+        let mut rows = 0usize;
+        {
+            let mut statement = tx
+                .prepare("SELECT id, data FROM changesets WHERE account_id = ?1 ORDER BY id")
+                .map_err(sql_error)?;
+            let mut query = statement.query([account_id]).map_err(sql_error)?;
+            while let Some(row) = query.next().map_err(sql_error)? {
+                let id: i64 = row.get(0).map_err(sql_error)?;
+                let data: String = row.get(1).map_err(sql_error)?;
+                let changeset: ChangeSet = serde_json::from_str(&data)
+                    .map_err(|_| OnchainWalletError::corrupt("unreadable change set"))?;
+                merge_checked(&mut merged, changeset)?;
+                last_id = Some(id);
+                rows += 1;
+            }
+        }
+        if let (true, Some(last_id)) = (rows > compact_above, last_id) {
+            let rewrite = || -> Result<(), OnchainWalletError> {
+                let data =
+                    serde_json::to_string(&merged).map_err(OnchainWalletError::persistence)?;
+                // The merged row takes the highest id, so rows keep their order.
+                tx.execute(
+                    "DELETE FROM changesets WHERE account_id = ?1 AND id <= ?2",
+                    params![account_id, last_id],
+                )
+                .map_err(sql_error)?;
+                tx.execute(
+                    "INSERT INTO changesets (account_id, data) VALUES (?1, ?2)",
+                    params![account_id, data],
+                )
+                .map_err(sql_error)?;
+                Ok(())
+            };
+            match rewrite() {
+                Ok(()) => {
+                    if let Err(error) = tx.commit() {
+                        log::warn!("onchain wallet: change sets were not compacted: {error}");
+                    }
+                }
+                // Dropping the transaction rolls a partial rewrite back.
+                Err(error) => log::warn!("onchain wallet: change sets were not compacted: {error}"),
+            }
+        }
+        Ok(merged)
+    }
+
+    /// Appends a change set and its side writes in one transaction.
+    pub(super) fn append(
+        &self,
+        account_id: i64,
+        changeset: &ChangeSet,
+        side_writes: &[SideWrite],
+    ) -> Result<(), OnchainWalletError> {
+        self.check_writable()?;
+        let data = serde_json::to_string(changeset).map_err(OnchainWalletError::persistence)?;
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        let inserted = tx
+            .execute(
+                "INSERT INTO changesets (account_id, data)
+                 SELECT id, ?2 FROM accounts WHERE id = ?1",
+                params![account_id, data],
+            )
+            .map_err(sql_error)?;
+        if inserted != 1 {
+            return Err(OnchainWalletError::corrupt(
+                "change set for an unknown account",
+            ));
+        }
+        apply_side_writes(&tx, account_id, side_writes)?;
+        tx.commit().map_err(sql_error)
+    }
+
+    /// Writes side writes that have no change set to go with.
+    pub(super) fn write_side_writes(
+        &self,
+        account_id: i64,
+        side_writes: &[SideWrite],
+    ) -> Result<(), OnchainWalletError> {
+        if side_writes.is_empty() {
+            return Ok(());
+        }
+        self.check_writable()?;
+        let mut connection = self.connection();
+        let tx = connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(sql_error)?;
+        apply_side_writes(&tx, account_id, side_writes)?;
+        tx.commit().map_err(sql_error)
+    }
+
+    fn check_writable(&self) -> Result<(), OnchainWalletError> {
+        #[cfg(test)]
+        if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(OnchainWalletError::persistence("disk full (test)"));
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn fail_writes(&self, fail: bool) {
+        self.fail_writes
+            .store(fail, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn changeset_rows(&self, account_id: i64) -> usize {
+        self.connection()
+            .query_row(
+                "SELECT COUNT(*) FROM changesets WHERE account_id = ?1",
+                [account_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap() as usize
+    }
+
+    /// The first column of a query's first row, as text.
+    #[cfg(test)]
+    pub(super) fn query_for_test(&self, sql: &str) -> String {
+        self.connection()
+            .query_row(sql, [], |row| {
+                row.get::<_, rusqlite::types::Value>(0)
+                    .map(|value| match value {
+                        rusqlite::types::Value::Text(text) => text,
+                        rusqlite::types::Value::Integer(number) => number.to_string(),
+                        other => format!("{other:?}"),
+                    })
+            })
+            .unwrap()
+    }
+
+    #[cfg(test)]
+    pub(super) fn execute_for_test(&self, sql: &str) {
+        self.connection().execute_batch(sql).unwrap();
+    }
+}
+
+fn apply_side_writes(
+    tx: &rusqlite::Transaction<'_>,
+    account_id: i64,
+    side_writes: &[SideWrite],
+) -> Result<(), OnchainWalletError> {
+    for side_write in side_writes {
+        match side_write {
+            SideWrite::Synced { full_scan, at } => {
+                let at = i64::try_from(*at).unwrap_or(i64::MAX);
+                let sql = if *full_scan {
+                    "UPDATE accounts SET last_sync_at = ?2, last_full_scan_at = ?2 WHERE id = ?1"
+                } else {
+                    "UPDATE accounts SET last_sync_at = ?2 WHERE id = ?1"
+                };
+                tx.execute(sql, params![account_id, at])
+                    .map_err(sql_error)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Merges `next` into `merged`, refusing rows that name another wallet than the ones before.
+/// BDK's own merge only asserts this in debug builds.
+fn merge_checked(merged: &mut ChangeSet, next: ChangeSet) -> Result<(), OnchainWalletError> {
+    let conflict = (merged.descriptor.is_some()
+        && next.descriptor.is_some()
+        && merged.descriptor != next.descriptor)
+        || (merged.change_descriptor.is_some()
+            && next.change_descriptor.is_some()
+            && merged.change_descriptor != next.change_descriptor)
+        || (merged.network.is_some() && next.network.is_some() && merged.network != next.network);
+    if conflict {
+        return Err(OnchainWalletError::corrupt(
+            "change sets of different wallets in one account",
+        ));
+    }
+    merged.merge(next);
+    Ok(())
+}
+
+/// Deletes the store in the directory `storage_path`, so the next wallet starts empty and a
+/// full scan rebuilds it. Fails with `StoreInUse` while a wallet has it open.
+pub(super) fn delete_store(storage_path: &str) -> Result<(), OnchainWalletError> {
+    let dir = store_dir(storage_path)?;
+    if !dir.exists() {
+        return Ok(());
+    }
+    // Held until the files are gone, so no wallet opens the store halfway through.
+    let _registration = Registration::claim(registered_path(&dir)?)?;
+    for suffix in ["", "-wal", "-shm", "-journal"] {
+        let file = dir.join(format!("{STORE_FILE_NAME}{suffix}"));
+        match std::fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(OnchainWalletError::persistence(error)),
+        }
+    }
+    Ok(())
+}

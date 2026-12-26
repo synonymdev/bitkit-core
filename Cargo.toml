@@ -70,6 +70,12 @@ paykit-lib = { git = "https://github.com/pubky/paykit-rs", rev = "abd4596a8c7cbd
 swap-common = { git = "https://github.com/coreyphillips/pubky-swap", rev = "f45e204ee7646dc91983d90e4782d40760b6c72b" }
 iroh = "=1.2.0"
 electrum-client = { version = "0.25", default-features = false, features = ["proxy", "use-rustls-ring"] }
+# OnchainWallet. bdk_wallet's `rusqlite` feature stays off: it would link a second sqlite3 next to
+# rusqlite 0.32. bdk_electrum 0.24 shares electrum-client 0.25 with the line above.
+bdk_wallet = { version = "2.4.0", default-features = false, features = ["std", "keys-bip39"] }
+bdk_chain = { version = "0.23.4", default-features = false, features = ["std"] }
+bdk_electrum = { version = "0.24.1", default-features = false }
+bdk-wallet-aggregate = { path = "crates/bdk-wallet-aggregate" }
 
 # Bluetooth (for Android JNI initialization)
 # btleplug is also pulled in transitively by trezor-connect-rs

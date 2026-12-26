@@ -101,6 +101,13 @@ pub use modules::legacy_paykit::{
 };
 pub use modules::lnurl;
 pub use modules::onchain;
+pub use modules::onchain_wallet::{
+    onchain_wallet_delete_store, OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType,
+    OnchainAddressTypeBalance, OnchainKeychainKind, OnchainSyncKind, OnchainSyncResult,
+    OnchainWallet, OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance,
+    OnchainWalletConfig, OnchainWalletError, OnchainWalletStatus, OnchainWalletTransaction,
+    OnchainWalletUtxo,
+};
 pub use modules::paykit_route::{
     PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,
     PaykitRoute, PaykitRouteError, PaykitRouteMode, PaykitRouteRequest, ServiceRouteLeg,

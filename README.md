@@ -17,6 +17,8 @@
   - Batch address derivation
   - Support for Legacy, SegWit, Native SegWit & Taproot addresses
   - Network validation (Mainnet, Testnet, Regtest)
+- [On-chain Wallet Module](src/modules/onchain_wallet/README.md)
+  - A BDK wallet stored in one SQLite file: loads offline, syncs with Electrum, same accounts and addresses as ldk-node
 - Activity Module
   - Store and manage transaction/activity history for both Bitcoin and Lightning Network payments
 - Blocktank Module

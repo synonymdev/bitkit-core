@@ -842,6 +842,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bdk_electrum"
+version = "0.24.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97455296f4f798250eaa5f7aa51fc34298a72fb661784b4c52c190d730ad04f7"
+dependencies = [
+ "bdk_core",
+ "electrum-client 0.25.0",
+]
+
+[[package]]
 name = "bdk_wallet"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1072,6 +1082,10 @@ dependencies = [
  "base32",
  "base64 0.22.1",
  "bdk",
+ "bdk-wallet-aggregate",
+ "bdk_chain",
+ "bdk_electrum",
+ "bdk_wallet",
  "bip39",
  "bitcoin 0.32.8",
  "bitcoin-address-generator",

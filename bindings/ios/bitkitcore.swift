@@ -1264,6 +1264,883 @@ public func FfiConverterTypeJadeTransportCallback_lower(_ value: JadeTransportCa
 
 
 /**
+ * An on-chain wallet on `bdk_wallet`, stored in one SQLite file.
+ *
+ * Locks: `state` guards the wallets and is only held for in-memory work and short store
+ * writes, never across a network call. A sync plans under it, talks to the server without
+ * it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+ * Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
+ * `last_sync` is only taken by the sync that holds `sync_gate`.
+ */
+public protocol OnchainWalletProtocol: AnyObject, Sendable {
+    
+    /**
+     * Loads another address type of account 0 from the store, or creates it. The next sync
+     * full scans a new one.
+     */
+    func addAddressTypeToMonitor(addressType: OnchainAddressType) async throws 
+    
+    /**
+     * Loads an account at index 1 or above. `xpub` must be the one this wallet exports for
+     * it. Loading an account that is loaded already succeeds.
+     */
+    func addOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32, xpub: String) async throws 
+    
+    func addressInfoForAccountAtIndex(addressType: OnchainAddressType, accountIndex: UInt32, keychain: OnchainKeychainKind, index: UInt32) async throws  -> OnchainAddressInfo
+    
+    /**
+     * The address at `index` of a loaded address type, without revealing it.
+     */
+    func addressInfoForTypeAtIndex(addressType: OnchainAddressType, keychain: OnchainKeychainKind, index: UInt32) async throws  -> OnchainAddressInfo
+    
+    func addressInfosForAccount(addressType: OnchainAddressType, accountIndex: UInt32, keychain: OnchainKeychainKind, startIndex: UInt32, count: UInt32) async throws  -> [OnchainAddressInfo]
+    
+    /**
+     * Up to 10,000 addresses from `start_index`, without revealing them.
+     */
+    func addressInfosForType(addressType: OnchainAddressType, keychain: OnchainKeychainKind, startIndex: UInt32, count: UInt32) async throws  -> [OnchainAddressInfo]
+    
+    /**
+     * Balance over all loaded accounts.
+     */
+    func balance() async throws  -> OnchainWalletBalance
+    
+    /**
+     * The xpub at `m/purpose'/coin_type'/account_index'`, for any account, loaded or not.
+     */
+    func exportOnchainWalletAccountXpub(addressType: OnchainAddressType, accountIndex: UInt32) async throws  -> String
+    
+    /**
+     * Full scans every loaded account until `stop_gap` unused addresses in a row (20 when
+     * `None`, at most 1000). Waits for a running sync, then runs its own.
+     */
+    func fullScan(stopGap: UInt32?) async throws  -> OnchainSyncResult
+    
+    func getBalanceForAddressType(addressType: OnchainAddressType) async throws  -> OnchainAddressTypeBalance
+    
+    func getBalanceForOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32) async throws  -> OnchainAddressTypeBalance
+    
+    /**
+     * The primary address type first, then the monitored ones.
+     */
+    func listMonitoredAddressTypes() async throws  -> [OnchainAddressType]
+    
+    /**
+     * The loaded accounts at index 1 and above.
+     */
+    func listOnchainWalletAccounts() async throws  -> [OnchainWalletAccount]
+    
+    /**
+     * Transactions of all loaded accounts: unconfirmed first, then newest block first.
+     */
+    func listTransactions() async throws  -> [OnchainWalletTransaction]
+    
+    /**
+     * Unspent outputs of all loaded accounts, unconfirmed ones included.
+     */
+    func listUtxos() async throws  -> [OnchainWalletUtxo]
+    
+    /**
+     * A new receive address of the primary address type. Its index is stored before the
+     * address is returned.
+     */
+    func newAddress() async throws  -> String
+    
+    func newAddressForAccount(addressType: OnchainAddressType, accountIndex: UInt32) async throws  -> String
+    
+    func newAddressForType(addressType: OnchainAddressType) async throws  -> String
+    
+    func newAddressInfo() async throws  -> OnchainAddressInfo
+    
+    func newAddressInfoForAccount(addressType: OnchainAddressType, accountIndex: UInt32) async throws  -> OnchainAddressInfo
+    
+    func newAddressInfoForType(addressType: OnchainAddressType) async throws  -> OnchainAddressInfo
+    
+    /**
+     * Unloads an address type. Its stored data is kept.
+     */
+    func removeAddressTypeFromMonitor(addressType: OnchainAddressType) async throws 
+    
+    /**
+     * Unloads an account at index 1 or above. Its stored data is kept.
+     */
+    func removeOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32) async throws 
+    
+    /**
+     * Reveals receive addresses up to `index` and stores the index, so syncs watch them.
+     */
+    func revealReceiveAddressesTo(addressType: OnchainAddressType, index: UInt32) async throws 
+    
+    func revealReceiveAddressesToAccount(addressType: OnchainAddressType, accountIndex: UInt32, index: UInt32) async throws 
+    
+    /**
+     * Switches the Electrum server without reopening the wallet. No network call; the next
+     * sync connects. A sync running on the old server fails with `SyncSuperseded`.
+     */
+    func setElectrumServer(electrumUrl: String) async throws 
+    
+    /**
+     * Makes `address_type` the one new addresses and change come from, loading it when
+     * needed. The previous primary stays monitored.
+     */
+    func setPrimaryAddressType(addressType: OnchainAddressType) async throws 
+    
+    /**
+     * Chain tip and sync times, from memory.
+     */
+    func status() async throws  -> OnchainWalletStatus
+    
+    /**
+     * Releases the store and the server connection. Later calls return `WalletStopped`. Call
+     * it before opening another wallet on the same store or deleting the store, since the
+     * foreign object may be freed late. Stopping twice succeeds.
+     */
+    func stop() async throws 
+    
+    /**
+     * Brings the wallet up to date with the Electrum server. An account that was never full
+     * scanned gets a full scan with the default stop gap of 20, the others an incremental
+     * sync. A call made while a sync runs waits for it and returns its result with
+     * `joined = true`, unless the server or the accounts changed since.
+     *
+     * On an error the accounts synced before it are applied and stored.
+     */
+    func sync() async throws  -> OnchainSyncResult
+    
+}
+/**
+ * An on-chain wallet on `bdk_wallet`, stored in one SQLite file.
+ *
+ * Locks: `state` guards the wallets and is only held for in-memory work and short store
+ * writes, never across a network call. A sync plans under it, talks to the server without
+ * it, and takes it again to apply the result. `sync_gate` lets one sync run at a time.
+ * Lock order is `sync_gate`, `last_sync`, `state`, `server`, then the store's connection.
+ * `last_sync` is only taken by the sync that holds `sync_gate`.
+ */
+open class OnchainWallet: OnchainWalletProtocol, @unchecked Sendable {
+    fileprivate let pointer: UnsafeMutableRawPointer!
+
+    /// Used to instantiate a [FFIObject] without an actual pointer, for fakes in tests, mostly.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public struct NoPointer {
+        public init() {}
+    }
+
+    // TODO: We'd like this to be `private` but for Swifty reasons,
+    // we can't implement `FfiConverter` without making this `required` and we can't
+    // make it `required` without making it `public`.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    required public init(unsafeFromRawPointer pointer: UnsafeMutableRawPointer) {
+        self.pointer = pointer
+    }
+
+    // This constructor can be used to instantiate a fake object.
+    // - Parameter noPointer: Placeholder value so we can have a constructor separate from the default empty one that may be implemented for classes extending [FFIObject].
+    //
+    // - Warning:
+    //     Any object instantiated with this constructor cannot be passed to an actual Rust-backed object. Since there isn't a backing [Pointer] the FFI lower functions will crash.
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public init(noPointer: NoPointer) {
+        self.pointer = nil
+    }
+
+#if swift(>=5.8)
+    @_documentation(visibility: private)
+#endif
+    public func uniffiClonePointer() -> UnsafeMutableRawPointer {
+        return try! rustCall { uniffi_bitkitcore_fn_clone_onchainwallet(self.pointer, $0) }
+    }
+    // No primary constructor declared for this class.
+
+    deinit {
+        guard let pointer = pointer else {
+            return
+        }
+
+        try! rustCall { uniffi_bitkitcore_fn_free_onchainwallet(pointer, $0) }
+    }
+
+    
+    /**
+     * Opens the wallet from the store in the directory `storage_path`, creating the store
+     * when there is none. Makes no network call: balance, transactions and addresses are
+     * those of the last sync, and `sync` brings them up to date.
+     *
+     * A named constructor because it is async: Kotlin has no suspending primary constructor,
+     * so it is `OnchainWallet.open(...)` there and in Swift.
+     *
+     * Fails with `SeedMismatch` or `NetworkMismatch` when the store belongs to another
+     * wallet, `StoreCorrupt` when it cannot be read (see `onchain_wallet_delete_store`), and
+     * `StoreInUse` when another wallet of this process has it open.
+     *
+     * The mnemonic and passphrase are zeroed here once the seed is derived. The seed and the
+     * keys derived from it stay in memory until the wallet is dropped.
+     */
+public static func `open`(mnemonic: String, passphrase: String?, network: Network, config: OnchainWalletConfig, electrumUrl: String, storagePath: String)async throws  -> OnchainWallet  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_constructor_onchainwallet_open(FfiConverterString.lower(mnemonic),FfiConverterOptionString.lower(passphrase),FfiConverterTypeNetwork_lower(network),FfiConverterTypeOnchainWalletConfig_lower(config),FfiConverterString.lower(electrumUrl),FfiConverterString.lower(storagePath)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_pointer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_pointer,
+            freeFunc: ffi_bitkitcore_rust_future_free_pointer,
+            liftFunc: FfiConverterTypeOnchainWallet_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+
+    
+    /**
+     * Loads another address type of account 0 from the store, or creates it. The next sync
+     * full scans a new one.
+     */
+open func addAddressTypeToMonitor(addressType: OnchainAddressType)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_add_address_type_to_monitor(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Loads an account at index 1 or above. `xpub` must be the one this wallet exports for
+     * it. Loading an account that is loaded already succeeds.
+     */
+open func addOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32, xpub: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_add_onchain_wallet_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex),FfiConverterString.lower(xpub)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func addressInfoForAccountAtIndex(addressType: OnchainAddressType, accountIndex: UInt32, keychain: OnchainKeychainKind, index: UInt32)async throws  -> OnchainAddressInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_address_info_for_account_at_index(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex),FfiConverterTypeOnchainKeychainKind_lower(keychain),FfiConverterUInt32.lower(index)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressInfo_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The address at `index` of a loaded address type, without revealing it.
+     */
+open func addressInfoForTypeAtIndex(addressType: OnchainAddressType, keychain: OnchainKeychainKind, index: UInt32)async throws  -> OnchainAddressInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_address_info_for_type_at_index(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterTypeOnchainKeychainKind_lower(keychain),FfiConverterUInt32.lower(index)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressInfo_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func addressInfosForAccount(addressType: OnchainAddressType, accountIndex: UInt32, keychain: OnchainKeychainKind, startIndex: UInt32, count: UInt32)async throws  -> [OnchainAddressInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_address_infos_for_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex),FfiConverterTypeOnchainKeychainKind_lower(keychain),FfiConverterUInt32.lower(startIndex),FfiConverterUInt32.lower(count)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainAddressInfo.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Up to 10,000 addresses from `start_index`, without revealing them.
+     */
+open func addressInfosForType(addressType: OnchainAddressType, keychain: OnchainKeychainKind, startIndex: UInt32, count: UInt32)async throws  -> [OnchainAddressInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_address_infos_for_type(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterTypeOnchainKeychainKind_lower(keychain),FfiConverterUInt32.lower(startIndex),FfiConverterUInt32.lower(count)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainAddressInfo.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Balance over all loaded accounts.
+     */
+open func balance()async throws  -> OnchainWalletBalance  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_balance(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainWalletBalance_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The xpub at `m/purpose'/coin_type'/account_index'`, for any account, loaded or not.
+     */
+open func exportOnchainWalletAccountXpub(addressType: OnchainAddressType, accountIndex: UInt32)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_export_onchain_wallet_account_xpub(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Full scans every loaded account until `stop_gap` unused addresses in a row (20 when
+     * `None`, at most 1000). Waits for a running sync, then runs its own.
+     */
+open func fullScan(stopGap: UInt32?)async throws  -> OnchainSyncResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_full_scan(
+                    self.uniffiClonePointer(),
+                    FfiConverterOptionUInt32.lower(stopGap)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSyncResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func getBalanceForAddressType(addressType: OnchainAddressType)async throws  -> OnchainAddressTypeBalance  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_get_balance_for_address_type(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressTypeBalance_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func getBalanceForOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32)async throws  -> OnchainAddressTypeBalance  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_get_balance_for_onchain_wallet_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressTypeBalance_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The primary address type first, then the monitored ones.
+     */
+open func listMonitoredAddressTypes()async throws  -> [OnchainAddressType]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_monitored_address_types(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainAddressType.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * The loaded accounts at index 1 and above.
+     */
+open func listOnchainWalletAccounts()async throws  -> [OnchainWalletAccount]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_onchain_wallet_accounts(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletAccount.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Transactions of all loaded accounts: unconfirmed first, then newest block first.
+     */
+open func listTransactions()async throws  -> [OnchainWalletTransaction]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_transactions(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletTransaction.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Unspent outputs of all loaded accounts, unconfirmed ones included.
+     */
+open func listUtxos()async throws  -> [OnchainWalletUtxo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_list_utxos(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeOnchainWalletUtxo.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * A new receive address of the primary address type. Its index is stored before the
+     * address is returned.
+     */
+open func newAddress()async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func newAddressForAccount(addressType: OnchainAddressType, accountIndex: UInt32)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address_for_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func newAddressForType(addressType: OnchainAddressType)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address_for_type(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func newAddressInfo()async throws  -> OnchainAddressInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address_info(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressInfo_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func newAddressInfoForAccount(addressType: OnchainAddressType, accountIndex: UInt32)async throws  -> OnchainAddressInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address_info_for_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressInfo_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func newAddressInfoForType(addressType: OnchainAddressType)async throws  -> OnchainAddressInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_new_address_info_for_type(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainAddressInfo_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Unloads an address type. Its stored data is kept.
+     */
+open func removeAddressTypeFromMonitor(addressType: OnchainAddressType)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_remove_address_type_from_monitor(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Unloads an account at index 1 or above. Its stored data is kept.
+     */
+open func removeOnchainWalletAccount(addressType: OnchainAddressType, accountIndex: UInt32)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_remove_onchain_wallet_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Reveals receive addresses up to `index` and stores the index, so syncs watch them.
+     */
+open func revealReceiveAddressesTo(addressType: OnchainAddressType, index: UInt32)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_reveal_receive_addresses_to(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(index)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+open func revealReceiveAddressesToAccount(addressType: OnchainAddressType, accountIndex: UInt32, index: UInt32)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_reveal_receive_addresses_to_account(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType),FfiConverterUInt32.lower(accountIndex),FfiConverterUInt32.lower(index)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Switches the Electrum server without reopening the wallet. No network call; the next
+     * sync connects. A sync running on the old server fails with `SyncSuperseded`.
+     */
+open func setElectrumServer(electrumUrl: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_set_electrum_server(
+                    self.uniffiClonePointer(),
+                    FfiConverterString.lower(electrumUrl)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Makes `address_type` the one new addresses and change come from, loading it when
+     * needed. The previous primary stays monitored.
+     */
+open func setPrimaryAddressType(addressType: OnchainAddressType)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_set_primary_address_type(
+                    self.uniffiClonePointer(),
+                    FfiConverterTypeOnchainAddressType_lower(addressType)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Chain tip and sync times, from memory.
+     */
+open func status()async throws  -> OnchainWalletStatus  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_status(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainWalletStatus_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Releases the store and the server connection. Later calls return `WalletStopped`. Call
+     * it before opening another wallet on the same store or deleting the store, since the
+     * foreign object may be freed late. Stopping twice succeeds.
+     */
+open func stop()async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_stop(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+    /**
+     * Brings the wallet up to date with the Electrum server. An account that was never full
+     * scanned gets a full scan with the default stop gap of 20, the others an incremental
+     * sync. A call made while a sync runs waits for it and returns its result with
+     * `joined = true`, unless the server or the accounts changed since.
+     *
+     * On an error the accounts synced before it are applied and stored.
+     */
+open func sync()async throws  -> OnchainSyncResult  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_method_onchainwallet_sync(
+                    self.uniffiClonePointer()
+                    
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_rust_buffer,
+            completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
+            freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeOnchainSyncResult_lift,
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
+}
+    
+
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWallet: FfiConverter {
+
+    typealias FfiType = UnsafeMutableRawPointer
+    typealias SwiftType = OnchainWallet
+
+    public static func lift(_ pointer: UnsafeMutableRawPointer) throws -> OnchainWallet {
+        return OnchainWallet(unsafeFromRawPointer: pointer)
+    }
+
+    public static func lower(_ value: OnchainWallet) -> UnsafeMutableRawPointer {
+        return value.uniffiClonePointer()
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWallet {
+        let v: UInt64 = try readInt(&buf)
+        // The Rust code won't compile if a pointer won't fit in a UInt64.
+        // We have to go via `UInt` because that's the thing that's the size of a pointer.
+        let ptr = UnsafeMutableRawPointer(bitPattern: UInt(truncatingIfNeeded: v))
+        if (ptr == nil) {
+            throw UniffiInternalError.unexpectedNullPointer
+        }
+        return try lift(ptr!)
+    }
+
+    public static func write(_ value: OnchainWallet, into buf: inout [UInt8]) {
+        // This fiddling is because `Int` is the thing that's the same size as a pointer.
+        // The Rust code won't compile if a pointer won't fit in a `UInt64`.
+        writeInt(&buf, UInt64(bitPattern: Int64(Int(bitPattern: lower(value)))))
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWallet_lift(_ pointer: UnsafeMutableRawPointer) throws -> OnchainWallet {
+    return try FfiConverterTypeOnchainWallet.lift(pointer)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWallet_lower(_ value: OnchainWallet) -> UnsafeMutableRawPointer {
+    return FfiConverterTypeOnchainWallet.lower(value)
+}
+
+
+
+
+
+
+/**
  * Callback interface for native Trezor transport operations
  *
  * This trait must be implemented by the native iOS/Android code.
@@ -9401,6 +10278,78 @@ public func FfiConverterTypeOnChainInvoice_lower(_ value: OnChainInvoice) -> Rus
 }
 
 
+public struct OnchainAccountSyncResult {
+    public var account: OnchainWalletAccount
+    public var kind: OnchainSyncKind
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(account: OnchainWalletAccount, kind: OnchainSyncKind) {
+        self.account = account
+        self.kind = kind
+    }
+}
+
+#if compiler(>=6)
+extension OnchainAccountSyncResult: Sendable {}
+#endif
+
+
+extension OnchainAccountSyncResult: Equatable, Hashable {
+    public static func ==(lhs: OnchainAccountSyncResult, rhs: OnchainAccountSyncResult) -> Bool {
+        if lhs.account != rhs.account {
+            return false
+        }
+        if lhs.kind != rhs.kind {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(account)
+        hasher.combine(kind)
+    }
+}
+
+extension OnchainAccountSyncResult: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainAccountSyncResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainAccountSyncResult {
+        return
+            try OnchainAccountSyncResult(
+                account: FfiConverterTypeOnchainWalletAccount.read(from: &buf), 
+                kind: FfiConverterTypeOnchainSyncKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainAccountSyncResult, into buf: inout [UInt8]) {
+        FfiConverterTypeOnchainWalletAccount.write(value.account, into: &buf)
+        FfiConverterTypeOnchainSyncKind.write(value.kind, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAccountSyncResult_lift(_ buf: RustBuffer) throws -> OnchainAccountSyncResult {
+    return try FfiConverterTypeOnchainAccountSyncResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAccountSyncResult_lower(_ value: OnchainAccountSyncResult) -> RustBuffer {
+    return FfiConverterTypeOnchainAccountSyncResult.lower(value)
+}
+
+
 public struct OnchainActivity {
     public var walletId: String
     public var id: String
@@ -9622,6 +10571,1049 @@ public func FfiConverterTypeOnchainActivity_lift(_ buf: RustBuffer) throws -> On
 #endif
 public func FfiConverterTypeOnchainActivity_lower(_ value: OnchainActivity) -> RustBuffer {
     return FfiConverterTypeOnchainActivity.lower(value)
+}
+
+
+public struct OnchainAddressInfo {
+    public var index: UInt32
+    public var address: String
+    public var keychain: OnchainKeychainKind
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(index: UInt32, address: String, keychain: OnchainKeychainKind) {
+        self.index = index
+        self.address = address
+        self.keychain = keychain
+    }
+}
+
+#if compiler(>=6)
+extension OnchainAddressInfo: Sendable {}
+#endif
+
+
+extension OnchainAddressInfo: Equatable, Hashable {
+    public static func ==(lhs: OnchainAddressInfo, rhs: OnchainAddressInfo) -> Bool {
+        if lhs.index != rhs.index {
+            return false
+        }
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.keychain != rhs.keychain {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(index)
+        hasher.combine(address)
+        hasher.combine(keychain)
+    }
+}
+
+extension OnchainAddressInfo: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainAddressInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainAddressInfo {
+        return
+            try OnchainAddressInfo(
+                index: FfiConverterUInt32.read(from: &buf), 
+                address: FfiConverterString.read(from: &buf), 
+                keychain: FfiConverterTypeOnchainKeychainKind.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainAddressInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.index, into: &buf)
+        FfiConverterString.write(value.address, into: &buf)
+        FfiConverterTypeOnchainKeychainKind.write(value.keychain, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressInfo_lift(_ buf: RustBuffer) throws -> OnchainAddressInfo {
+    return try FfiConverterTypeOnchainAddressInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressInfo_lower(_ value: OnchainAddressInfo) -> RustBuffer {
+    return FfiConverterTypeOnchainAddressInfo.lower(value)
+}
+
+
+/**
+ * Balance of one account, or of all of them.
+ */
+public struct OnchainAddressTypeBalance {
+    /**
+     * Confirmed, pending and immature outputs.
+     */
+    public var totalSats: UInt64
+    /**
+     * Confirmed outputs and the wallet's own unconfirmed change.
+     */
+    public var spendableSats: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Confirmed, pending and immature outputs.
+         */totalSats: UInt64, 
+        /**
+         * Confirmed outputs and the wallet's own unconfirmed change.
+         */spendableSats: UInt64) {
+        self.totalSats = totalSats
+        self.spendableSats = spendableSats
+    }
+}
+
+#if compiler(>=6)
+extension OnchainAddressTypeBalance: Sendable {}
+#endif
+
+
+extension OnchainAddressTypeBalance: Equatable, Hashable {
+    public static func ==(lhs: OnchainAddressTypeBalance, rhs: OnchainAddressTypeBalance) -> Bool {
+        if lhs.totalSats != rhs.totalSats {
+            return false
+        }
+        if lhs.spendableSats != rhs.spendableSats {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(totalSats)
+        hasher.combine(spendableSats)
+    }
+}
+
+extension OnchainAddressTypeBalance: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainAddressTypeBalance: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainAddressTypeBalance {
+        return
+            try OnchainAddressTypeBalance(
+                totalSats: FfiConverterUInt64.read(from: &buf), 
+                spendableSats: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainAddressTypeBalance, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.totalSats, into: &buf)
+        FfiConverterUInt64.write(value.spendableSats, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressTypeBalance_lift(_ buf: RustBuffer) throws -> OnchainAddressTypeBalance {
+    return try FfiConverterTypeOnchainAddressTypeBalance.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressTypeBalance_lower(_ value: OnchainAddressTypeBalance) -> RustBuffer {
+    return FfiConverterTypeOnchainAddressTypeBalance.lower(value)
+}
+
+
+public struct OnchainSyncResult {
+    /**
+     * Accounts whose update was applied and stored.
+     */
+    public var syncedAccounts: [OnchainAccountSyncResult]
+    /**
+     * Height of the wallet's chain tip after the sync.
+     */
+    public var tipHeight: UInt32
+    /**
+     * True when this call waited for a sync already running and returns its result.
+     */
+    public var joined: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Accounts whose update was applied and stored.
+         */syncedAccounts: [OnchainAccountSyncResult], 
+        /**
+         * Height of the wallet's chain tip after the sync.
+         */tipHeight: UInt32, 
+        /**
+         * True when this call waited for a sync already running and returns its result.
+         */joined: Bool) {
+        self.syncedAccounts = syncedAccounts
+        self.tipHeight = tipHeight
+        self.joined = joined
+    }
+}
+
+#if compiler(>=6)
+extension OnchainSyncResult: Sendable {}
+#endif
+
+
+extension OnchainSyncResult: Equatable, Hashable {
+    public static func ==(lhs: OnchainSyncResult, rhs: OnchainSyncResult) -> Bool {
+        if lhs.syncedAccounts != rhs.syncedAccounts {
+            return false
+        }
+        if lhs.tipHeight != rhs.tipHeight {
+            return false
+        }
+        if lhs.joined != rhs.joined {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(syncedAccounts)
+        hasher.combine(tipHeight)
+        hasher.combine(joined)
+    }
+}
+
+extension OnchainSyncResult: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainSyncResult: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainSyncResult {
+        return
+            try OnchainSyncResult(
+                syncedAccounts: FfiConverterSequenceTypeOnchainAccountSyncResult.read(from: &buf), 
+                tipHeight: FfiConverterUInt32.read(from: &buf), 
+                joined: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainSyncResult, into buf: inout [UInt8]) {
+        FfiConverterSequenceTypeOnchainAccountSyncResult.write(value.syncedAccounts, into: &buf)
+        FfiConverterUInt32.write(value.tipHeight, into: &buf)
+        FfiConverterBool.write(value.joined, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSyncResult_lift(_ buf: RustBuffer) throws -> OnchainSyncResult {
+    return try FfiConverterTypeOnchainSyncResult.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSyncResult_lower(_ value: OnchainSyncResult) -> RustBuffer {
+    return FfiConverterTypeOnchainSyncResult.lower(value)
+}
+
+
+/**
+ * One BDK wallet of the aggregate: a script type at an account index
+ * (`m/purpose'/coin_type'/account_index'`).
+ */
+public struct OnchainWalletAccount {
+    public var addressType: OnchainAddressType
+    public var accountIndex: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(addressType: OnchainAddressType, accountIndex: UInt32) {
+        self.addressType = addressType
+        self.accountIndex = accountIndex
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletAccount: Sendable {}
+#endif
+
+
+extension OnchainWalletAccount: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletAccount, rhs: OnchainWalletAccount) -> Bool {
+        if lhs.addressType != rhs.addressType {
+            return false
+        }
+        if lhs.accountIndex != rhs.accountIndex {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(addressType)
+        hasher.combine(accountIndex)
+    }
+}
+
+extension OnchainWalletAccount: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletAccount: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletAccount {
+        return
+            try OnchainWalletAccount(
+                addressType: FfiConverterTypeOnchainAddressType.read(from: &buf), 
+                accountIndex: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletAccount, into buf: inout [UInt8]) {
+        FfiConverterTypeOnchainAddressType.write(value.addressType, into: &buf)
+        FfiConverterUInt32.write(value.accountIndex, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletAccount_lift(_ buf: RustBuffer) throws -> OnchainWalletAccount {
+    return try FfiConverterTypeOnchainWalletAccount.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletAccount_lower(_ value: OnchainWalletAccount) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletAccount.lower(value)
+}
+
+
+/**
+ * An account at index 1 or above, with the xpub the app holds for it. The xpub must be the
+ * one this wallet's seed gives at `m/purpose'/coin_type'/account_index'`.
+ */
+public struct OnchainWalletAccountConfig {
+    public var addressType: OnchainAddressType
+    public var accountIndex: UInt32
+    public var xpub: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(addressType: OnchainAddressType, accountIndex: UInt32, xpub: String) {
+        self.addressType = addressType
+        self.accountIndex = accountIndex
+        self.xpub = xpub
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletAccountConfig: Sendable {}
+#endif
+
+
+extension OnchainWalletAccountConfig: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletAccountConfig, rhs: OnchainWalletAccountConfig) -> Bool {
+        if lhs.addressType != rhs.addressType {
+            return false
+        }
+        if lhs.accountIndex != rhs.accountIndex {
+            return false
+        }
+        if lhs.xpub != rhs.xpub {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(addressType)
+        hasher.combine(accountIndex)
+        hasher.combine(xpub)
+    }
+}
+
+extension OnchainWalletAccountConfig: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletAccountConfig: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletAccountConfig {
+        return
+            try OnchainWalletAccountConfig(
+                addressType: FfiConverterTypeOnchainAddressType.read(from: &buf), 
+                accountIndex: FfiConverterUInt32.read(from: &buf), 
+                xpub: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletAccountConfig, into buf: inout [UInt8]) {
+        FfiConverterTypeOnchainAddressType.write(value.addressType, into: &buf)
+        FfiConverterUInt32.write(value.accountIndex, into: &buf)
+        FfiConverterString.write(value.xpub, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletAccountConfig_lift(_ buf: RustBuffer) throws -> OnchainWalletAccountConfig {
+    return try FfiConverterTypeOnchainWalletAccountConfig.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletAccountConfig_lower(_ value: OnchainWalletAccountConfig) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletAccountConfig.lower(value)
+}
+
+
+public struct OnchainWalletBalance {
+    public var totalSats: UInt64
+    public var spendableSats: UInt64
+    public var confirmedSats: UInt64
+    /**
+     * Unconfirmed outputs of transactions the wallet made itself.
+     */
+    public var trustedPendingSats: UInt64
+    /**
+     * Unconfirmed outputs received from others.
+     */
+    public var untrustedPendingSats: UInt64
+    /**
+     * Coinbase outputs that are not yet mature.
+     */
+    public var immatureSats: UInt64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(totalSats: UInt64, spendableSats: UInt64, confirmedSats: UInt64, 
+        /**
+         * Unconfirmed outputs of transactions the wallet made itself.
+         */trustedPendingSats: UInt64, 
+        /**
+         * Unconfirmed outputs received from others.
+         */untrustedPendingSats: UInt64, 
+        /**
+         * Coinbase outputs that are not yet mature.
+         */immatureSats: UInt64) {
+        self.totalSats = totalSats
+        self.spendableSats = spendableSats
+        self.confirmedSats = confirmedSats
+        self.trustedPendingSats = trustedPendingSats
+        self.untrustedPendingSats = untrustedPendingSats
+        self.immatureSats = immatureSats
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletBalance: Sendable {}
+#endif
+
+
+extension OnchainWalletBalance: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletBalance, rhs: OnchainWalletBalance) -> Bool {
+        if lhs.totalSats != rhs.totalSats {
+            return false
+        }
+        if lhs.spendableSats != rhs.spendableSats {
+            return false
+        }
+        if lhs.confirmedSats != rhs.confirmedSats {
+            return false
+        }
+        if lhs.trustedPendingSats != rhs.trustedPendingSats {
+            return false
+        }
+        if lhs.untrustedPendingSats != rhs.untrustedPendingSats {
+            return false
+        }
+        if lhs.immatureSats != rhs.immatureSats {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(totalSats)
+        hasher.combine(spendableSats)
+        hasher.combine(confirmedSats)
+        hasher.combine(trustedPendingSats)
+        hasher.combine(untrustedPendingSats)
+        hasher.combine(immatureSats)
+    }
+}
+
+extension OnchainWalletBalance: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletBalance: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletBalance {
+        return
+            try OnchainWalletBalance(
+                totalSats: FfiConverterUInt64.read(from: &buf), 
+                spendableSats: FfiConverterUInt64.read(from: &buf), 
+                confirmedSats: FfiConverterUInt64.read(from: &buf), 
+                trustedPendingSats: FfiConverterUInt64.read(from: &buf), 
+                untrustedPendingSats: FfiConverterUInt64.read(from: &buf), 
+                immatureSats: FfiConverterUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletBalance, into buf: inout [UInt8]) {
+        FfiConverterUInt64.write(value.totalSats, into: &buf)
+        FfiConverterUInt64.write(value.spendableSats, into: &buf)
+        FfiConverterUInt64.write(value.confirmedSats, into: &buf)
+        FfiConverterUInt64.write(value.trustedPendingSats, into: &buf)
+        FfiConverterUInt64.write(value.untrustedPendingSats, into: &buf)
+        FfiConverterUInt64.write(value.immatureSats, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletBalance_lift(_ buf: RustBuffer) throws -> OnchainWalletBalance {
+    return try FfiConverterTypeOnchainWalletBalance.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletBalance_lower(_ value: OnchainWalletBalance) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletBalance.lower(value)
+}
+
+
+/**
+ * The accounts a wallet loads, and how it counts its balance.
+ */
+public struct OnchainWalletConfig {
+    /**
+     * Script type of account 0 that new addresses and change come from.
+     */
+    public var addressType: OnchainAddressType
+    /**
+     * Other script types of account 0 to watch and spend from.
+     */
+    public var addressTypesToMonitor: [OnchainAddressType]
+    /**
+     * Accounts at index 1 and above.
+     */
+    public var onchainWalletAccounts: [OnchainWalletAccountConfig]
+    /**
+     * Counts unconfirmed outputs received from others as spendable. The sender can still
+     * replace such a payment.
+     */
+    public var includeUntrustedPendingInSpendable: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Script type of account 0 that new addresses and change come from.
+         */addressType: OnchainAddressType, 
+        /**
+         * Other script types of account 0 to watch and spend from.
+         */addressTypesToMonitor: [OnchainAddressType], 
+        /**
+         * Accounts at index 1 and above.
+         */onchainWalletAccounts: [OnchainWalletAccountConfig], 
+        /**
+         * Counts unconfirmed outputs received from others as spendable. The sender can still
+         * replace such a payment.
+         */includeUntrustedPendingInSpendable: Bool) {
+        self.addressType = addressType
+        self.addressTypesToMonitor = addressTypesToMonitor
+        self.onchainWalletAccounts = onchainWalletAccounts
+        self.includeUntrustedPendingInSpendable = includeUntrustedPendingInSpendable
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletConfig: Sendable {}
+#endif
+
+
+extension OnchainWalletConfig: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletConfig, rhs: OnchainWalletConfig) -> Bool {
+        if lhs.addressType != rhs.addressType {
+            return false
+        }
+        if lhs.addressTypesToMonitor != rhs.addressTypesToMonitor {
+            return false
+        }
+        if lhs.onchainWalletAccounts != rhs.onchainWalletAccounts {
+            return false
+        }
+        if lhs.includeUntrustedPendingInSpendable != rhs.includeUntrustedPendingInSpendable {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(addressType)
+        hasher.combine(addressTypesToMonitor)
+        hasher.combine(onchainWalletAccounts)
+        hasher.combine(includeUntrustedPendingInSpendable)
+    }
+}
+
+extension OnchainWalletConfig: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletConfig: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletConfig {
+        return
+            try OnchainWalletConfig(
+                addressType: FfiConverterTypeOnchainAddressType.read(from: &buf), 
+                addressTypesToMonitor: FfiConverterSequenceTypeOnchainAddressType.read(from: &buf), 
+                onchainWalletAccounts: FfiConverterSequenceTypeOnchainWalletAccountConfig.read(from: &buf), 
+                includeUntrustedPendingInSpendable: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletConfig, into buf: inout [UInt8]) {
+        FfiConverterTypeOnchainAddressType.write(value.addressType, into: &buf)
+        FfiConverterSequenceTypeOnchainAddressType.write(value.addressTypesToMonitor, into: &buf)
+        FfiConverterSequenceTypeOnchainWalletAccountConfig.write(value.onchainWalletAccounts, into: &buf)
+        FfiConverterBool.write(value.includeUntrustedPendingInSpendable, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletConfig_lift(_ buf: RustBuffer) throws -> OnchainWalletConfig {
+    return try FfiConverterTypeOnchainWalletConfig.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletConfig_lower(_ value: OnchainWalletConfig) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletConfig.lower(value)
+}
+
+
+/**
+ * What the wallet knows about its last syncs, read from the store.
+ */
+public struct OnchainWalletStatus {
+    public var tipHeight: UInt32
+    public var tipHash: String
+    /**
+     * Unix seconds of the oldest last successful sync among the loaded accounts; `None` until
+     * every loaded account has synced once.
+     */
+    public var latestSyncTimestamp: UInt64?
+    public var electrumUrl: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(tipHeight: UInt32, tipHash: String, 
+        /**
+         * Unix seconds of the oldest last successful sync among the loaded accounts; `None` until
+         * every loaded account has synced once.
+         */latestSyncTimestamp: UInt64?, electrumUrl: String) {
+        self.tipHeight = tipHeight
+        self.tipHash = tipHash
+        self.latestSyncTimestamp = latestSyncTimestamp
+        self.electrumUrl = electrumUrl
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletStatus: Sendable {}
+#endif
+
+
+extension OnchainWalletStatus: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletStatus, rhs: OnchainWalletStatus) -> Bool {
+        if lhs.tipHeight != rhs.tipHeight {
+            return false
+        }
+        if lhs.tipHash != rhs.tipHash {
+            return false
+        }
+        if lhs.latestSyncTimestamp != rhs.latestSyncTimestamp {
+            return false
+        }
+        if lhs.electrumUrl != rhs.electrumUrl {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(tipHeight)
+        hasher.combine(tipHash)
+        hasher.combine(latestSyncTimestamp)
+        hasher.combine(electrumUrl)
+    }
+}
+
+extension OnchainWalletStatus: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletStatus: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletStatus {
+        return
+            try OnchainWalletStatus(
+                tipHeight: FfiConverterUInt32.read(from: &buf), 
+                tipHash: FfiConverterString.read(from: &buf), 
+                latestSyncTimestamp: FfiConverterOptionUInt64.read(from: &buf), 
+                electrumUrl: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletStatus, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.tipHeight, into: &buf)
+        FfiConverterString.write(value.tipHash, into: &buf)
+        FfiConverterOptionUInt64.write(value.latestSyncTimestamp, into: &buf)
+        FfiConverterString.write(value.electrumUrl, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletStatus_lift(_ buf: RustBuffer) throws -> OnchainWalletStatus {
+    return try FfiConverterTypeOnchainWalletStatus.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletStatus_lower(_ value: OnchainWalletStatus) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletStatus.lower(value)
+}
+
+
+public struct OnchainWalletTransaction {
+    public var txid: String
+    /**
+     * Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+     */
+    public var amountSats: Int64
+    /**
+     * Known when the wallet knows every input's previous output.
+     */
+    public var feeSats: UInt64?
+    public var isConfirmed: Bool
+    public var confirmationHeight: UInt32?
+    public var confirmationBlockHash: String?
+    /**
+     * Block time when confirmed, in seconds.
+     */
+    public var confirmationTime: UInt64?
+    /**
+     * When an unconfirmed transaction was first and last seen in the mempool, in seconds.
+     */
+    public var firstSeen: UInt64?
+    public var lastSeen: UInt64?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(txid: String, 
+        /**
+         * Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+         */amountSats: Int64, 
+        /**
+         * Known when the wallet knows every input's previous output.
+         */feeSats: UInt64?, isConfirmed: Bool, confirmationHeight: UInt32?, confirmationBlockHash: String?, 
+        /**
+         * Block time when confirmed, in seconds.
+         */confirmationTime: UInt64?, 
+        /**
+         * When an unconfirmed transaction was first and last seen in the mempool, in seconds.
+         */firstSeen: UInt64?, lastSeen: UInt64?) {
+        self.txid = txid
+        self.amountSats = amountSats
+        self.feeSats = feeSats
+        self.isConfirmed = isConfirmed
+        self.confirmationHeight = confirmationHeight
+        self.confirmationBlockHash = confirmationBlockHash
+        self.confirmationTime = confirmationTime
+        self.firstSeen = firstSeen
+        self.lastSeen = lastSeen
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletTransaction: Sendable {}
+#endif
+
+
+extension OnchainWalletTransaction: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletTransaction, rhs: OnchainWalletTransaction) -> Bool {
+        if lhs.txid != rhs.txid {
+            return false
+        }
+        if lhs.amountSats != rhs.amountSats {
+            return false
+        }
+        if lhs.feeSats != rhs.feeSats {
+            return false
+        }
+        if lhs.isConfirmed != rhs.isConfirmed {
+            return false
+        }
+        if lhs.confirmationHeight != rhs.confirmationHeight {
+            return false
+        }
+        if lhs.confirmationBlockHash != rhs.confirmationBlockHash {
+            return false
+        }
+        if lhs.confirmationTime != rhs.confirmationTime {
+            return false
+        }
+        if lhs.firstSeen != rhs.firstSeen {
+            return false
+        }
+        if lhs.lastSeen != rhs.lastSeen {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(txid)
+        hasher.combine(amountSats)
+        hasher.combine(feeSats)
+        hasher.combine(isConfirmed)
+        hasher.combine(confirmationHeight)
+        hasher.combine(confirmationBlockHash)
+        hasher.combine(confirmationTime)
+        hasher.combine(firstSeen)
+        hasher.combine(lastSeen)
+    }
+}
+
+extension OnchainWalletTransaction: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletTransaction: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletTransaction {
+        return
+            try OnchainWalletTransaction(
+                txid: FfiConverterString.read(from: &buf), 
+                amountSats: FfiConverterInt64.read(from: &buf), 
+                feeSats: FfiConverterOptionUInt64.read(from: &buf), 
+                isConfirmed: FfiConverterBool.read(from: &buf), 
+                confirmationHeight: FfiConverterOptionUInt32.read(from: &buf), 
+                confirmationBlockHash: FfiConverterOptionString.read(from: &buf), 
+                confirmationTime: FfiConverterOptionUInt64.read(from: &buf), 
+                firstSeen: FfiConverterOptionUInt64.read(from: &buf), 
+                lastSeen: FfiConverterOptionUInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletTransaction, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.txid, into: &buf)
+        FfiConverterInt64.write(value.amountSats, into: &buf)
+        FfiConverterOptionUInt64.write(value.feeSats, into: &buf)
+        FfiConverterBool.write(value.isConfirmed, into: &buf)
+        FfiConverterOptionUInt32.write(value.confirmationHeight, into: &buf)
+        FfiConverterOptionString.write(value.confirmationBlockHash, into: &buf)
+        FfiConverterOptionUInt64.write(value.confirmationTime, into: &buf)
+        FfiConverterOptionUInt64.write(value.firstSeen, into: &buf)
+        FfiConverterOptionUInt64.write(value.lastSeen, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletTransaction_lift(_ buf: RustBuffer) throws -> OnchainWalletTransaction {
+    return try FfiConverterTypeOnchainWalletTransaction.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletTransaction_lower(_ value: OnchainWalletTransaction) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletTransaction.lower(value)
+}
+
+
+public struct OnchainWalletUtxo {
+    public var txid: String
+    public var vout: UInt32
+    public var valueSats: UInt64
+    public var address: String?
+    public var account: OnchainWalletAccount
+    public var keychain: OnchainKeychainKind
+    public var derivationIndex: UInt32
+    public var isConfirmed: Bool
+    public var confirmationHeight: UInt32?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(txid: String, vout: UInt32, valueSats: UInt64, address: String?, account: OnchainWalletAccount, keychain: OnchainKeychainKind, derivationIndex: UInt32, isConfirmed: Bool, confirmationHeight: UInt32?) {
+        self.txid = txid
+        self.vout = vout
+        self.valueSats = valueSats
+        self.address = address
+        self.account = account
+        self.keychain = keychain
+        self.derivationIndex = derivationIndex
+        self.isConfirmed = isConfirmed
+        self.confirmationHeight = confirmationHeight
+    }
+}
+
+#if compiler(>=6)
+extension OnchainWalletUtxo: Sendable {}
+#endif
+
+
+extension OnchainWalletUtxo: Equatable, Hashable {
+    public static func ==(lhs: OnchainWalletUtxo, rhs: OnchainWalletUtxo) -> Bool {
+        if lhs.txid != rhs.txid {
+            return false
+        }
+        if lhs.vout != rhs.vout {
+            return false
+        }
+        if lhs.valueSats != rhs.valueSats {
+            return false
+        }
+        if lhs.address != rhs.address {
+            return false
+        }
+        if lhs.account != rhs.account {
+            return false
+        }
+        if lhs.keychain != rhs.keychain {
+            return false
+        }
+        if lhs.derivationIndex != rhs.derivationIndex {
+            return false
+        }
+        if lhs.isConfirmed != rhs.isConfirmed {
+            return false
+        }
+        if lhs.confirmationHeight != rhs.confirmationHeight {
+            return false
+        }
+        return true
+    }
+
+    public func hash(into hasher: inout Hasher) {
+        hasher.combine(txid)
+        hasher.combine(vout)
+        hasher.combine(valueSats)
+        hasher.combine(address)
+        hasher.combine(account)
+        hasher.combine(keychain)
+        hasher.combine(derivationIndex)
+        hasher.combine(isConfirmed)
+        hasher.combine(confirmationHeight)
+    }
+}
+
+extension OnchainWalletUtxo: Codable {}
+
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletUtxo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletUtxo {
+        return
+            try OnchainWalletUtxo(
+                txid: FfiConverterString.read(from: &buf), 
+                vout: FfiConverterUInt32.read(from: &buf), 
+                valueSats: FfiConverterUInt64.read(from: &buf), 
+                address: FfiConverterOptionString.read(from: &buf), 
+                account: FfiConverterTypeOnchainWalletAccount.read(from: &buf), 
+                keychain: FfiConverterTypeOnchainKeychainKind.read(from: &buf), 
+                derivationIndex: FfiConverterUInt32.read(from: &buf), 
+                isConfirmed: FfiConverterBool.read(from: &buf), 
+                confirmationHeight: FfiConverterOptionUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: OnchainWalletUtxo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.txid, into: &buf)
+        FfiConverterUInt32.write(value.vout, into: &buf)
+        FfiConverterUInt64.write(value.valueSats, into: &buf)
+        FfiConverterOptionString.write(value.address, into: &buf)
+        FfiConverterTypeOnchainWalletAccount.write(value.account, into: &buf)
+        FfiConverterTypeOnchainKeychainKind.write(value.keychain, into: &buf)
+        FfiConverterUInt32.write(value.derivationIndex, into: &buf)
+        FfiConverterBool.write(value.isConfirmed, into: &buf)
+        FfiConverterOptionUInt32.write(value.confirmationHeight, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletUtxo_lift(_ buf: RustBuffer) throws -> OnchainWalletUtxo {
+    return try FfiConverterTypeOnchainWalletUtxo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletUtxo_lower(_ value: OnchainWalletUtxo) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletUtxo.lower(value)
 }
 
 
@@ -25123,6 +27115,107 @@ extension NetworkType: Codable {}
 
 
 
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+/**
+ * Script type of a wallet account. Named after ldk-node's `AddressType`.
+ */
+
+public enum OnchainAddressType {
+    
+    /**
+     * P2PKH, BIP 44.
+     */
+    case legacy
+    /**
+     * P2SH-P2WPKH, BIP 49.
+     */
+    case nestedSegwit
+    /**
+     * P2WPKH, BIP 84.
+     */
+    case nativeSegwit
+    /**
+     * P2TR, BIP 86.
+     */
+    case taproot
+}
+
+
+#if compiler(>=6)
+extension OnchainAddressType: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainAddressType: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainAddressType
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainAddressType {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .legacy
+        
+        case 2: return .nestedSegwit
+        
+        case 3: return .nativeSegwit
+        
+        case 4: return .taproot
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainAddressType, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .legacy:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .nestedSegwit:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .nativeSegwit:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .taproot:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressType_lift(_ buf: RustBuffer) throws -> OnchainAddressType {
+    return try FfiConverterTypeOnchainAddressType.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainAddressType_lower(_ value: OnchainAddressType) -> RustBuffer {
+    return FfiConverterTypeOnchainAddressType.lower(value)
+}
+
+
+extension OnchainAddressType: Equatable, Hashable {}
+
+extension OnchainAddressType: Codable {}
+
+
+
+
+
+
 
 public enum OnchainError: Swift.Error {
 
@@ -25193,6 +27286,431 @@ extension OnchainError: Codable {}
 
 
 extension OnchainError: Foundation.LocalizedError {
+    public var errorDescription: String? {
+        String(reflecting: self)
+    }
+}
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum OnchainKeychainKind {
+    
+    /**
+     * Receive addresses (`…/0/i`).
+     */
+    case external
+    /**
+     * Change addresses (`…/1/i`).
+     */
+    case `internal`
+}
+
+
+#if compiler(>=6)
+extension OnchainKeychainKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainKeychainKind: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainKeychainKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainKeychainKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .external
+        
+        case 2: return .`internal`
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainKeychainKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .external:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .`internal`:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainKeychainKind_lift(_ buf: RustBuffer) throws -> OnchainKeychainKind {
+    return try FfiConverterTypeOnchainKeychainKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainKeychainKind_lower(_ value: OnchainKeychainKind) -> RustBuffer {
+    return FfiConverterTypeOnchainKeychainKind.lower(value)
+}
+
+
+extension OnchainKeychainKind: Equatable, Hashable {}
+
+extension OnchainKeychainKind: Codable {}
+
+
+
+
+
+
+// Note that we don't yet support `indirect` for enums.
+// See https://github.com/mozilla/uniffi-rs/issues/396 for further discussion.
+
+public enum OnchainSyncKind {
+    
+    /**
+     * Asks the server about the scripts the wallet already knows.
+     */
+    case incremental
+    /**
+     * Walks each keychain until `stop_gap` unused scripts in a row.
+     */
+    case fullScan
+}
+
+
+#if compiler(>=6)
+extension OnchainSyncKind: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainSyncKind: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainSyncKind
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainSyncKind {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .incremental
+        
+        case 2: return .fullScan
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainSyncKind, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .incremental:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .fullScan:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSyncKind_lift(_ buf: RustBuffer) throws -> OnchainSyncKind {
+    return try FfiConverterTypeOnchainSyncKind.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainSyncKind_lower(_ value: OnchainSyncKind) -> RustBuffer {
+    return FfiConverterTypeOnchainSyncKind.lower(value)
+}
+
+
+extension OnchainSyncKind: Equatable, Hashable {}
+
+extension OnchainSyncKind: Codable {}
+
+
+
+
+
+
+
+/**
+ * Errors of [`OnchainWallet`](super::OnchainWallet).
+ *
+ * No variant carries a mnemonic, passphrase, seed, private key, address, txid or balance.
+ * `reason` texts are written here or come from the operating system and SQLite; a server's
+ * own message never goes into one.
+ */
+public enum OnchainWalletError: Swift.Error {
+
+    
+    
+    case InvalidMnemonic
+    case InvalidInput(reason: String
+    )
+    case InvalidServerUrl
+    case AccountXpubMismatch
+    case SeedMismatch
+    case NetworkMismatch
+    /**
+     * The store cannot be read as a wallet. Recover with `onchain_wallet_delete_store`,
+     * a new wallet and `full_scan`.
+     */
+    case StoreCorrupt(reason: String
+    )
+    /**
+     * The store was written by a newer version of this library.
+     */
+    case StoreUnsupportedVersion(found: UInt32
+    )
+    /**
+     * Another open wallet uses the store.
+     */
+    case StoreInUse
+    /**
+     * A read or write of the store failed. Nothing was lost: a staged change is written again
+     * with the next one.
+     */
+    case Persistence(reason: String
+    )
+    case WalletStopped
+    case AccountNotRegistered
+    case AddressTypeAlreadyMonitored
+    case AddressTypeIsPrimary
+    case AddressTypeNotMonitored
+    case InvalidIndex
+    /**
+     * One call may reveal up to `max_index` now. Reveal to it and call again to go further.
+     */
+    case RevealLimitExceeded(maxIndex: UInt32
+    )
+    case Connection(reason: String
+    )
+    case Timeout
+    /**
+     * The server answers for another chain than the wallet's network.
+     */
+    case ServerNetworkMismatch
+    case SyncFailed(reason: String
+    )
+    /**
+     * The server or the wallet changed while the sync ran. Nothing of it was applied to the
+     * accounts that changed; sync again.
+     */
+    case SyncSuperseded
+    case Internal(reason: String
+    )
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeOnchainWalletError: FfiConverterRustBuffer {
+    typealias SwiftType = OnchainWalletError
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> OnchainWalletError {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+
+        
+
+        
+        case 1: return .InvalidMnemonic
+        case 2: return .InvalidInput(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 3: return .InvalidServerUrl
+        case 4: return .AccountXpubMismatch
+        case 5: return .SeedMismatch
+        case 6: return .NetworkMismatch
+        case 7: return .StoreCorrupt(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 8: return .StoreUnsupportedVersion(
+            found: try FfiConverterUInt32.read(from: &buf)
+            )
+        case 9: return .StoreInUse
+        case 10: return .Persistence(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 11: return .WalletStopped
+        case 12: return .AccountNotRegistered
+        case 13: return .AddressTypeAlreadyMonitored
+        case 14: return .AddressTypeIsPrimary
+        case 15: return .AddressTypeNotMonitored
+        case 16: return .InvalidIndex
+        case 17: return .RevealLimitExceeded(
+            maxIndex: try FfiConverterUInt32.read(from: &buf)
+            )
+        case 18: return .Connection(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 19: return .Timeout
+        case 20: return .ServerNetworkMismatch
+        case 21: return .SyncFailed(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+        case 22: return .SyncSuperseded
+        case 23: return .Internal(
+            reason: try FfiConverterString.read(from: &buf)
+            )
+
+         default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: OnchainWalletError, into buf: inout [UInt8]) {
+        switch value {
+
+        
+
+        
+        
+        case .InvalidMnemonic:
+            writeInt(&buf, Int32(1))
+        
+        
+        case let .InvalidInput(reason):
+            writeInt(&buf, Int32(2))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .InvalidServerUrl:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .AccountXpubMismatch:
+            writeInt(&buf, Int32(4))
+        
+        
+        case .SeedMismatch:
+            writeInt(&buf, Int32(5))
+        
+        
+        case .NetworkMismatch:
+            writeInt(&buf, Int32(6))
+        
+        
+        case let .StoreCorrupt(reason):
+            writeInt(&buf, Int32(7))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case let .StoreUnsupportedVersion(found):
+            writeInt(&buf, Int32(8))
+            FfiConverterUInt32.write(found, into: &buf)
+            
+        
+        case .StoreInUse:
+            writeInt(&buf, Int32(9))
+        
+        
+        case let .Persistence(reason):
+            writeInt(&buf, Int32(10))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .WalletStopped:
+            writeInt(&buf, Int32(11))
+        
+        
+        case .AccountNotRegistered:
+            writeInt(&buf, Int32(12))
+        
+        
+        case .AddressTypeAlreadyMonitored:
+            writeInt(&buf, Int32(13))
+        
+        
+        case .AddressTypeIsPrimary:
+            writeInt(&buf, Int32(14))
+        
+        
+        case .AddressTypeNotMonitored:
+            writeInt(&buf, Int32(15))
+        
+        
+        case .InvalidIndex:
+            writeInt(&buf, Int32(16))
+        
+        
+        case let .RevealLimitExceeded(maxIndex):
+            writeInt(&buf, Int32(17))
+            FfiConverterUInt32.write(maxIndex, into: &buf)
+            
+        
+        case let .Connection(reason):
+            writeInt(&buf, Int32(18))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .Timeout:
+            writeInt(&buf, Int32(19))
+        
+        
+        case .ServerNetworkMismatch:
+            writeInt(&buf, Int32(20))
+        
+        
+        case let .SyncFailed(reason):
+            writeInt(&buf, Int32(21))
+            FfiConverterString.write(reason, into: &buf)
+            
+        
+        case .SyncSuperseded:
+            writeInt(&buf, Int32(22))
+        
+        
+        case let .Internal(reason):
+            writeInt(&buf, Int32(23))
+            FfiConverterString.write(reason, into: &buf)
+            
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletError_lift(_ buf: RustBuffer) throws -> OnchainWalletError {
+    return try FfiConverterTypeOnchainWalletError.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeOnchainWalletError_lower(_ value: OnchainWalletError) -> RustBuffer {
+    return FfiConverterTypeOnchainWalletError.lower(value)
+}
+
+
+extension OnchainWalletError: Equatable, Hashable {}
+
+extension OnchainWalletError: Codable {}
+
+
+
+
+extension OnchainWalletError: Foundation.LocalizedError {
     public var errorDescription: String? {
         String(reflecting: self)
     }
@@ -31523,6 +34041,31 @@ fileprivate struct FfiConverterSequenceTypeNativeDeviceInfo: FfiConverterRustBuf
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeOnchainAccountSyncResult: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainAccountSyncResult]
+
+    public static func write(_ value: [OnchainAccountSyncResult], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainAccountSyncResult.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainAccountSyncResult] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainAccountSyncResult]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainAccountSyncResult.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeOnchainActivity: FfiConverterRustBuffer {
     typealias SwiftType = [OnchainActivity]
 
@@ -31540,6 +34083,131 @@ fileprivate struct FfiConverterSequenceTypeOnchainActivity: FfiConverterRustBuff
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeOnchainActivity.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainAddressInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainAddressInfo]
+
+    public static func write(_ value: [OnchainAddressInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainAddressInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainAddressInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainAddressInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainAddressInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainWalletAccount: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainWalletAccount]
+
+    public static func write(_ value: [OnchainWalletAccount], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainWalletAccount.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainWalletAccount] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainWalletAccount]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainWalletAccount.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainWalletAccountConfig: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainWalletAccountConfig]
+
+    public static func write(_ value: [OnchainWalletAccountConfig], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainWalletAccountConfig.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainWalletAccountConfig] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainWalletAccountConfig]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainWalletAccountConfig.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainWalletTransaction: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainWalletTransaction]
+
+    public static func write(_ value: [OnchainWalletTransaction], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainWalletTransaction.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainWalletTransaction] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainWalletTransaction]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainWalletTransaction.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainWalletUtxo: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainWalletUtxo]
+
+    public static func write(_ value: [OnchainWalletUtxo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainWalletUtxo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainWalletUtxo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainWalletUtxo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainWalletUtxo.read(from: &buf))
         }
         return seq
     }
@@ -32315,6 +34983,31 @@ fileprivate struct FfiConverterSequenceTypeHardwareWalletTransport: FfiConverter
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeHardwareWalletTransport.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeOnchainAddressType: FfiConverterRustBuffer {
+    typealias SwiftType = [OnchainAddressType]
+
+    public static func write(_ value: [OnchainAddressType], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeOnchainAddressType.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [OnchainAddressType] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [OnchainAddressType]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeOnchainAddressType.read(from: &buf))
         }
         return seq
     }
@@ -33966,6 +36659,25 @@ public func onchainStopWatcher(watcherId: String)throws   {try rustCallWithError
         FfiConverterString.lower(watcherId),$0
     )
 }
+}
+/**
+ * Deletes the wallet store in the directory `storage_path`. The answer to `StoreCorrupt`:
+ * delete, open a new wallet and run `full_scan`. Fails with `StoreInUse` while a wallet has
+ * the store open, so `stop` that wallet first. Deleting a store that is not there succeeds.
+ */
+public func onchainWalletDeleteStore(storagePath: String)async throws   {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_onchain_wallet_delete_store(FfiConverterString.lower(storagePath)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_void,
+            completeFunc: ffi_bitkitcore_rust_future_complete_void,
+            freeFunc: ffi_bitkitcore_rust_future_free_void,
+            liftFunc: { $0 },
+            errorHandler: FfiConverterTypeOnchainWalletError_lift
+        )
 }
 public func parsePubkyAuthUrl(authUrl: String)throws  -> PubkyAuthDetails  {
     return try  FfiConverterTypePubkyAuthDetails_lift(try rustCallWithError(FfiConverterTypePubkyError_lift) {
@@ -36222,6 +38934,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_onchain_stop_watcher() != 2426) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_onchain_wallet_delete_store() != 31400) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_parse_pubky_auth_url() != 56972) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36639,6 +39354,96 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_method_jadetransportcallback_get_chunk_size() != 29973) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_add_address_type_to_monitor() != 38035) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_add_onchain_wallet_account() != 64003) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_address_info_for_account_at_index() != 42497) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_address_info_for_type_at_index() != 41169) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_address_infos_for_account() != 4239) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_address_infos_for_type() != 20786) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_balance() != 23645) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_export_onchain_wallet_account_xpub() != 28554) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_full_scan() != 49820) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_get_balance_for_address_type() != 2689) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_get_balance_for_onchain_wallet_account() != 36763) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_monitored_address_types() != 9904) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_onchain_wallet_accounts() != 43467) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_transactions() != 10431) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_list_utxos() != 9874) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address() != 30043) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_for_account() != 14838) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_for_type() != 14197) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_info() != 31292) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_info_for_account() != 14213) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_new_address_info_for_type() != 38480) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_remove_address_type_from_monitor() != 2020) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_remove_onchain_wallet_account() != 42530) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_reveal_receive_addresses_to() != 34991) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_reveal_receive_addresses_to_account() != 64652) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_set_electrum_server() != 3537) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_set_primary_address_type() != 49555) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_status() != 12838) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_stop() != 33762) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_method_onchainwallet_sync() != 36578) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_method_trezortransportcallback_enumerate_devices() != 18766) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36748,6 +39553,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_method_usdtwallet_verify_payment_proof() != 42574) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_constructor_onchainwallet_open() != 23332) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_constructor_urdecoder_new() != 23014) {
