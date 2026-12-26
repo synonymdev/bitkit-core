@@ -15,7 +15,7 @@ use super::client::use_test_client;
 use super::identity_tests::{grant_secret, CLIENT_CONFIG};
 use super::read_limit_tests::{
     assert_closed_at_limit, assert_over_limit, default_client, request_head, Answer, Folder,
-    Homeserver, FOLDER, GRANT_SESSION, LIMIT_MS, SESSION,
+    Homeserver, FOLDER, GRANT_CHECK, GRANT_SESSION, LIMIT_MS,
 };
 use super::session::list_files;
 use super::PubkyError;
@@ -58,7 +58,7 @@ async fn a_list_has_the_files_of_every_page() {
     ] {
         let homeserver = holding(files).await;
         homeserver.script.lock().unwrap().folder.page = page;
-        let listed = list(homeserver.secret(), None).await.unwrap();
+        let listed = list(homeserver.grant(), None).await.unwrap();
         assert_eq!(listed, names(files), "{files} files, {page:?}");
         assert_eq!(homeserver.count(FOLDER), requests, "{files} files");
     }
@@ -66,36 +66,43 @@ async fn a_list_has_the_files_of_every_page() {
 }
 
 #[tokio::test]
-async fn a_list_stays_at_the_homeserver_where_it_began() {
+async fn a_list_stays_at_the_homeserver_of_its_grant() {
     let _client = CLIENT_CONFIG.lock().await;
-    let (first, second) = (["a", "c"], ["b", "d"]);
-    for (here, elsewhere) in [(first, second), (second, first)] {
-        for is_grant in [false, true] {
-            let homeserver = Homeserver::start(&[]).await;
-            let other = homeserver.start_another().await;
-            for (homeserver, files) in [(&homeserver, here), (&other, elsewhere)] {
-                homeserver.script.lock().unwrap().folder = Folder {
-                    entries: files.map(String::from).to_vec(),
-                    page: Some(1),
-                    ..Folder::default()
-                };
-            }
-            let secret = if is_grant {
-                homeserver.grant()
-            } else {
-                homeserver.secret()
-            };
-            // The identity moves while the first of three pages is served.
-            homeserver.script.lock().unwrap().meanwhile = Some(Box::new(other.name_it()));
-            let listed = list(secret.clone(), None).await.unwrap();
-            assert_eq!(listed, here, "grant: {is_grant}");
-            assert_eq!((homeserver.count(FOLDER), other.count(FOLDER)), (3, 0));
-
-            // A grant names its homeserver, a cookie doesn't.
-            let next = if is_grant { here } else { elsewhere };
-            let listed = list(secret, None).await.unwrap();
-            assert_eq!(listed, next, "grant: {is_grant}");
+    let files = ["a", "c"];
+    // The session ends after the first page, and can be restored or not.
+    let ended = vec![
+        (FOLDER, Answer::Usual),
+        (FOLDER, Answer::Status(401)),
+        (GRANT_CHECK, Answer::Status(401)),
+    ];
+    // Restored and renewed for two pages before that.
+    let mut refused = vec![(GRANT_SESSION, Answer::Usual); 3];
+    refused.push((GRANT_SESSION, Answer::Status(401)));
+    for (next, listed, pages) in [
+        (vec![], Some(files), 3),
+        (ended.clone(), Some(files), 2 + 3),
+        ([ended, refused].concat(), None, 2),
+    ] {
+        let homeserver = Homeserver::start(&next).await;
+        // Without the folder.
+        let other = homeserver.start_another().await;
+        {
+            let mut script = homeserver.script.lock().unwrap();
+            script.folder.entries = files.map(String::from).to_vec();
+            script.folder.page = Some(1);
+            // The identity moves while the first page is served.
+            script.meanwhile = Some(Box::new(other.name_it()));
         }
+        let result = list(homeserver.grant(), None).await;
+        match listed {
+            Some(files) => assert_eq!(result.unwrap(), files),
+            None => assert!(
+                matches!(result, Err(PubkyError::AuthFailed { .. })),
+                "{result:?}"
+            ),
+        }
+        assert_eq!(homeserver.count(FOLDER), pages);
+        assert_eq!(other.requests(), [""; 0]);
     }
     default_client().await;
 }
@@ -103,16 +110,19 @@ async fn a_list_stays_at_the_homeserver_where_it_began() {
 #[tokio::test]
 async fn a_list_has_plain_names_and_no_folders() {
     let _client = CLIENT_CONFIG.lock().await;
-    let homeserver = Homeserver::start(&[]).await;
     let entries = ["a b", "a%20b", "folder", "folder/", "ü"];
-    homeserver.script.lock().unwrap().folder = Folder {
-        entries: entries.map(String::from).to_vec(),
-        // Each one is a cursor too.
-        page: Some(1),
-        ..Folder::default()
-    };
-    let listed = list(homeserver.secret(), None).await.unwrap();
-    assert_eq!(listed, ["a b", "a%20b", "folder", "ü"]);
+    for path_addressed in [false, true] {
+        let homeserver = Homeserver::start(&[]).await;
+        {
+            let mut script = homeserver.script.lock().unwrap();
+            script.path_addressed = path_addressed;
+            script.folder.entries = entries.map(String::from).to_vec();
+            // Each one is a cursor too.
+            script.folder.page = Some(1);
+        }
+        let listed = list(homeserver.grant(), None).await.unwrap();
+        assert_eq!(listed, ["a b", "a%20b", "folder", "ü"]);
+    }
     default_client().await;
 }
 
@@ -122,7 +132,7 @@ async fn only_a_missing_folder_is_an_empty_list() {
     for status in [404, 410] {
         let homeserver = holding(3).await;
         homeserver.script.lock().unwrap().next = vec![(FOLDER, Answer::Status(status))];
-        let listed = list(homeserver.secret(), None).await.unwrap();
+        let listed = list(homeserver.grant(), None).await.unwrap();
         assert!(listed.is_empty(), "{status}: {listed:?}");
     }
     for later_page in [false, true] {
@@ -136,7 +146,7 @@ async fn only_a_missing_folder_is_an_empty_list() {
                 next.insert(0, (FOLDER, Answer::Usual));
             }
             homeserver.script.lock().unwrap().next = next;
-            let error = list(homeserver.secret(), None).await.unwrap_err();
+            let error = list(homeserver.grant(), None).await.unwrap_err();
             let as_expected = match &error {
                 PubkyError::Identity { .. } => matches!(status, 401 | 403),
                 PubkyError::Transport { .. } => matches!(status, 429 | 500),
@@ -158,37 +168,14 @@ async fn only_a_missing_folder_is_an_empty_list() {
     // Refused before the folder was asked for.
     for status in [401, 403] {
         let homeserver = holding(3).await;
-        for (secret, restore) in [
-            (homeserver.secret(), SESSION),
-            (homeserver.grant(), GRANT_SESSION),
-        ] {
-            homeserver.script.lock().unwrap().next = vec![(restore, Answer::Status(status))];
-            let result = list(secret, None).await;
-            assert!(
-                matches!(result, Err(PubkyError::AuthFailed { .. })),
-                "{restore}, {status}: {result:?}"
-            );
-        }
+        homeserver.script.lock().unwrap().next = vec![(GRANT_SESSION, Answer::Status(status))];
+        let result = list(homeserver.grant(), None).await;
+        assert!(
+            matches!(result, Err(PubkyError::AuthFailed { .. })),
+            "{status}: {result:?}"
+        );
         assert_eq!(homeserver.count(FOLDER), 0);
     }
-    default_client().await;
-}
-
-#[tokio::test]
-async fn a_list_starts_over_with_a_restored_session() {
-    let _client = CLIENT_CONFIG.lock().await;
-    let homeserver = holding(150).await;
-    list(homeserver.secret(), None).await.unwrap();
-    // The homeserver drops the session after the first page.
-    homeserver.script.lock().unwrap().next = vec![
-        (FOLDER, Answer::Usual),
-        (FOLDER, Answer::Status(401)),
-        (SESSION, Answer::Status(401)),
-    ];
-    let listed = list(homeserver.secret(), None).await.unwrap();
-    assert_eq!(listed, names(150));
-    // Three for each whole list, and the two before the session was restored.
-    assert_eq!(homeserver.count(FOLDER), 3 + 2 + 3);
     default_client().await;
 }
 
@@ -203,13 +190,16 @@ async fn a_failed_grant_renewal_is_no_missing_folder() {
         for renewals_before in [0, 1] {
             let mut attempt = vec![(GRANT_SESSION, Answer::Usual); renewals_before];
             attempt.push((GRANT_SESSION, Answer::Status(status)));
-            // Refused once, the session is restored and the list starts over.
-            homeserver.script.lock().unwrap().next = attempt.clone();
+            // Refused once, a session that has ended is restored and the list
+            // starts over.
+            let ended = [(GRANT_CHECK, Answer::Status(401))];
+            homeserver.script.lock().unwrap().next = [&attempt[..], &ended].concat();
             let listed = list(grant.clone(), None).await.unwrap();
             assert_eq!(listed, names(150), "{status} after {renewals_before}");
 
             let restore = [(GRANT_SESSION, Answer::Usual)];
-            homeserver.script.lock().unwrap().next = [&attempt[..], &restore, &attempt].concat();
+            homeserver.script.lock().unwrap().next =
+                [&attempt[..], &ended, &restore, &attempt].concat();
             let result = list(grant.clone(), None).await;
             assert!(
                 matches!(&result, Err(PubkyError::Identity { reason })
@@ -233,7 +223,7 @@ async fn a_list_that_does_not_end_fails() {
     let _client = CLIENT_CONFIG.lock().await;
     let homeserver = holding(3).await;
     homeserver.script.lock().unwrap().folder.ignores_cursor = true;
-    let result = list(homeserver.secret(), None).await;
+    let result = list(homeserver.grant(), None).await;
     assert!(
         matches!(&result, Err(PubkyError::InvalidInput { reason })
             if reason.contains("cursor did not advance")),
@@ -243,7 +233,7 @@ async fn a_list_that_does_not_end_fails() {
 
     let homeserver = holding(3).await;
     homeserver.script.lock().unwrap().folder.page = Some(1);
-    let secret = homeserver.secret();
+    let secret = homeserver.grant();
     let list_up_to = |pages, bytes| list_files(&secret, "/priv/folder/", pages, bytes);
     // Three names of four bytes each.
     assert_eq!(list_up_to(3, 12).await.unwrap(), names(3));
@@ -267,7 +257,7 @@ async fn a_list_refuses_a_page_over_its_size_limit() {
     homeserver.script.lock().unwrap().folder.entries = entries;
     for answer in [Answer::Usual, Answer::NoLength] {
         homeserver.script.lock().unwrap().next = vec![(FOLDER, answer)];
-        let result = list(homeserver.secret(), None).await;
+        let result = list(homeserver.grant(), None).await;
         assert!(
             matches!(&result, Err(PubkyError::InvalidInput { reason })
                 if reason == "list Pubky directory: response exceeds 4096000 bytes"),
@@ -289,12 +279,12 @@ async fn the_limit_covers_every_page_of_a_list() {
             homeserver.script.lock().unwrap().next = next;
             let case = format!("list, {answer:?} after {pages_before} pages");
             let called = Instant::now();
-            assert_over_limit(list(homeserver.secret(), LIMIT_MS).await);
+            assert_over_limit(list(homeserver.grant(), LIMIT_MS).await);
             assert_closed_at_limit(&mut homeserver.closed, called, FOLDER, &case).await;
             assert_eq!(homeserver.count(FOLDER), pages_before + 1);
 
             assert_eq!(
-                list(homeserver.secret(), Some(3_000)).await.unwrap(),
+                list(homeserver.grant(), Some(3_000)).await.unwrap(),
                 names(150)
             );
         }
@@ -509,13 +499,19 @@ async fn a_record_that_cannot_be_read_does_not_tell_whether_a_session_is_current
 }
 
 #[tokio::test]
-async fn only_a_grant_session_can_be_current() {
-    let user = Keypair::random().public_key().z32();
-    for secret in [format!("{user}:cookie"), "secret".into()] {
-        let result = pubky_session_is_current(secret, None).await;
-        assert!(
-            matches!(result, Err(PubkyError::Identity { .. })),
-            "{result:?}"
-        );
+async fn both_calls_take_only_a_grant_session() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = holding(1).await;
+    for secret in [homeserver.secret(), "secret".into()] {
+        let listed = list(secret.clone(), None).await.map(|_| ());
+        let checked = pubky_session_is_current(secret, None).await.map(|_| ());
+        for result in [listed, checked] {
+            assert!(
+                matches!(result, Err(PubkyError::Identity { .. })),
+                "{result:?}"
+            );
+        }
     }
+    assert_eq!(homeserver.requests(), [""; 0]);
+    default_client().await;
 }

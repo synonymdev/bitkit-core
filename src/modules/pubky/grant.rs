@@ -219,8 +219,19 @@ async fn revoke_expired_grant(
     proof_logout(&client, &homeserver, session_secret).await
 }
 
+/// The grant in a session secret and the homeserver it names, the only one its
+/// session is for. A cookie session secret names none and is refused with
+/// [`PubkyError::Identity`].
+pub(super) fn read_grant(
+    session_secret: &str,
+) -> Result<(pubky::GrantCredential, PublicKey), PubkyError> {
+    let grant = pubky::GrantCredential::from_shared_secret(session_secret)
+        .map_err(|e| retryable_or_identity("read Pubky grant session", e))?;
+    Ok((grant, grant_homeserver(session_secret)?))
+}
+
 /// The homeserver that a stored grant names second, after its version.
-pub(super) fn grant_homeserver(session_secret: &str) -> Result<PublicKey, PubkyError> {
+fn grant_homeserver(session_secret: &str) -> Result<PublicKey, PubkyError> {
     session_secret
         .split(':')
         .nth(1)
@@ -808,9 +819,7 @@ async fn refresh_identity_record(identity: &PublicKey) -> Result<bool, PubkyErro
 /// refused with [`PubkyError::Identity`].
 pub async fn pubky_session_is_current(session_secret: String) -> Result<bool, PubkyError> {
     let session_secret = Zeroizing::new(session_secret);
-    let grant = pubky::GrantCredential::from_shared_secret(&session_secret)
-        .map_err(|e| retryable_or_identity("read Pubky grant session", e))?;
-    let homeserver = grant_homeserver(&session_secret)?;
+    let (grant, homeserver) = read_grant(&session_secret)?;
     let client = get_pubky()?.client().clone();
     let identity = PubkySession::from_grant_credential(client.clone(), grant).public_key();
     let pkarr = client.pkarr();

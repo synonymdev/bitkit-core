@@ -36,8 +36,10 @@ const CLOSED_BY: Duration = Duration::from_millis(2_000);
 /// A read that is not held up ends well within this.
 const PROMPT: Option<u64> = Some(3_000);
 const INFO: &str = "GET /info";
-pub(super) const SESSION: &str = "GET /session";
+const SESSION: &str = "GET /session";
 pub(super) const GRANT_SESSION: &str = "POST /auth/grant/session";
+/// Asks whether the bearer is still good.
+pub(super) const GRANT_CHECK: &str = "GET /auth/grant/session";
 const PRIVATE_FILE: &str = "GET /priv/file";
 const PUBLIC_FILE: &str = "GET /pub/file";
 pub(super) const FOLDER: &str = "GET /priv/folder/";
@@ -68,6 +70,9 @@ pub(super) struct Script {
     /// The request lines, without the query.
     requests: Vec<String>,
     pub(super) folder: Folder,
+    /// Whether the homeserver takes the owner of a folder in the path, as newer
+    /// ones do, and not in the `pubky-host` header.
+    pub(super) path_addressed: bool,
     /// Runs before the next answer for [`FOLDER`].
     pub(super) meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// The session of [`Homeserver::grant`].
@@ -77,12 +82,10 @@ pub(super) struct Script {
 }
 
 impl Script {
-    /// Whether a request carries the cookie or the last bearer of `user`.
-    fn is_signed_in(&self, user: &pubky::PublicKey, head: &str) -> bool {
-        let cookie = format!("cookie: {}=cookie", user.z32());
+    /// Whether a request carries the grant's last bearer.
+    fn is_signed_in(&self, head: &str) -> bool {
         let bearer = format!("authorization: Bearer bearer-{}", self.bearers);
-        head.lines()
-            .any(|line| line == cookie || (line == bearer && self.bearers > 0))
+        self.bearers > 0 && head.lines().any(|line| line == bearer)
     }
 }
 
@@ -217,6 +220,14 @@ async fn serve(
         Some((line, query)) => (line.to_string(), query.to_string()),
         None => (request_line(&head).to_string(), String::new()),
     };
+    let owner = user.z32();
+    let (line, in_path) = match line.strip_prefix(&format!("GET /storage/{owner}/")) {
+        Some(path) => (format!("GET /{path}"), true),
+        None => (line, false),
+    };
+    let in_header = head
+        .lines()
+        .any(|line| line == format!("pubky-host: {owner}"));
     let scripted = {
         let mut script = script.lock().unwrap();
         script.requests.push(line.clone());
@@ -236,13 +247,32 @@ async fn serve(
             let answer = GrantSessionResponse { token, session };
             (200, serde_json::to_vec(&answer).unwrap())
         }
+        GRANT_CHECK => {
+            let script = script.lock().unwrap();
+            match &script.grant {
+                Some(session) if script.is_signed_in(&head) => {
+                    (200, serde_json::to_vec(session).unwrap())
+                }
+                _ => (401, vec![]),
+            }
+        }
+        INFO if script.lock().unwrap().path_addressed => {
+            (200, br#"{"features":["path-addressed-storage"]}"#.to_vec())
+        }
         PRIVATE_FILE | PUBLIC_FILE => (200, CONTENT.to_vec()),
         FOLDER => {
             let mut script = script.lock().unwrap();
             if let Some(meanwhile) = script.meanwhile.take() {
                 meanwhile();
             }
-            if script.is_signed_in(&user, &head) {
+            let names_owner = if script.path_addressed {
+                in_path
+            } else {
+                in_header
+            };
+            if !names_owner {
+                (400, vec![])
+            } else if script.is_signed_in(&head) {
                 script.folder.list(&user, &query)
             } else {
                 (401, vec![])
@@ -412,7 +442,7 @@ impl Homeserver {
         secret
     }
 
-    fn requests(&self) -> Vec<String> {
+    pub(super) fn requests(&self) -> Vec<String> {
         self.script.lock().unwrap().requests.clone()
     }
 
