@@ -1,10 +1,11 @@
 //! Legacy cookie-session helpers. Grant sessions live in `grant.rs`.
 #![allow(deprecated)]
 
-use pubky::{PubkyResource, PubkySession, PublicKey, ResourcePath};
+use pubky::{Pubky, PubkyResource, PubkySession, PublicKey, ResourcePath};
 
 use super::client::{get_pubky, with_session};
 use super::errors::{is_not_found, PubkyError};
+use super::grant::grant_homeserver;
 use super::keys::keypair_from_hex;
 use super::resolve::{
     decode_pubky_uri, directory_page, list_url, read_page, read_response, MAX_PUBKY_FILE_BYTES,
@@ -261,6 +262,9 @@ pub(super) async fn list_files(
     with_session(session_secret, |session| async move {
         let invalid = |e: pubky::Error| PubkyError::invalid(format!("{CONTEXT}: {e}"));
         let directory = PubkyResource::new(session.public_key(), dir_path).map_err(invalid)?;
+        // One for the whole list: an identity that moves meanwhile must not get
+        // the files of two homeservers in it.
+        let homeserver = session_homeserver(&session, session_secret, CONTEXT).await?;
         let mut files = Vec::new();
         let mut name_bytes = 0;
         let mut last: Option<PubkyResource> = None;
@@ -268,8 +272,15 @@ pub(super) async fn list_files(
         // list, one request after the last page.
         for _ in 0..=max_pages {
             let cursor = last.as_ref();
-            let entries =
-                session_page(&session, session_secret, &directory, cursor, CONTEXT).await?;
+            let entries = session_page(
+                &session,
+                session_secret,
+                &homeserver,
+                &directory,
+                cursor,
+                CONTEXT,
+            )
+            .await?;
             let Some(next) = entries.last().cloned() else {
                 return Ok(files);
             };
@@ -295,8 +306,25 @@ pub(super) async fn list_files(
     .await
 }
 
-/// One shallow page of a directory after the entry `last`, read through the
-/// session, or an empty page when the directory is missing.
+/// The homeserver of a session: the one its grant names, which renews its
+/// bearer too, or for a cookie session the one its identity names now.
+async fn session_homeserver(
+    session: &PubkySession,
+    session_secret: &str,
+    context: &str,
+) -> Result<PublicKey, PubkyError> {
+    if session.as_grant().is_some() {
+        return grant_homeserver(session_secret);
+    }
+    Pubky::with_client(session.client().clone())
+        .get_homeserver_of(&session.public_key())
+        .await
+        .map_err(|e| session_read_error(context, e))?
+        .ok_or_else(|| PubkyError::transport(format!("{context}: no homeserver found")))
+}
+
+/// One shallow page of a directory at `homeserver` after the entry `last`, read
+/// through the session, or an empty page when the directory is missing.
 ///
 /// pubky's own list call can renew the grant with its request, and a 404 to
 /// that would read as a missing directory. This sends the credentials that are
@@ -304,6 +332,7 @@ pub(super) async fn list_files(
 async fn session_page(
     session: &PubkySession,
     session_secret: &str,
+    homeserver: &PublicKey,
     directory: &PubkyResource,
     last: Option<&PubkyResource>,
     context: &str,
@@ -317,7 +346,10 @@ async fn session_page(
         .as_deref()
         .map(|last| decode_pubky_uri(last, context))
         .transpose()?;
-    let url = list_url(directory, cursor.as_deref(), LIST_PAGE_LIMIT, context)?;
+    let mut url = list_url(directory, cursor.as_deref(), LIST_PAGE_LIMIT, context)?;
+    // The identity's own address would be looked up again for every page.
+    url.set_host(Some(&homeserver.z32()))
+        .map_err(|e| PubkyError::invalid(format!("{context}: {e}")))?;
     let request = session
         .client()
         .request_async(pubky::Method::GET, url)

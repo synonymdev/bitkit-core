@@ -220,7 +220,7 @@ async fn revoke_expired_grant(
 }
 
 /// The homeserver that a stored grant names second, after its version.
-fn grant_homeserver(session_secret: &str) -> Result<PublicKey, PubkyError> {
+pub(super) fn grant_homeserver(session_secret: &str) -> Result<PublicKey, PubkyError> {
     session_secret
         .split(':')
         .nth(1)

@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
 use pubky::{Capabilities, Capability, CookieSessionRecord};
 use pubky_common::auth::grant_session_responses::{GrantSessionInfo, GrantSessionResponse};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -67,6 +68,8 @@ pub(super) struct Script {
     /// The request lines, without the query.
     requests: Vec<String>,
     pub(super) folder: Folder,
+    /// Runs before the next answer for [`FOLDER`].
+    pub(super) meanwhile: Option<Box<dyn FnOnce() + Send>>,
     /// The session of [`Homeserver::grant`].
     grant: Option<GrantSessionInfo>,
     /// How many bearers the grant got. Only the last one is good.
@@ -235,7 +238,10 @@ async fn serve(
         }
         PRIVATE_FILE | PUBLIC_FILE => (200, CONTENT.to_vec()),
         FOLDER => {
-            let script = script.lock().unwrap();
+            let mut script = script.lock().unwrap();
+            if let Some(meanwhile) = script.meanwhile.take() {
+                meanwhile();
+            }
             if script.is_signed_in(&user, &head) {
                 script.folder.list(&user, &query)
             } else {
@@ -285,6 +291,7 @@ pub(super) struct Homeserver {
     user: String,
     identity: pubky::Keypair,
     key: pubky::PublicKey,
+    cache: Arc<InMemoryCache>,
     pub(super) script: Arc<Mutex<Script>>,
     pub(super) closed: UnboundedReceiver<Closed>,
 }
@@ -293,12 +300,52 @@ impl Homeserver {
     /// Start a homeserver for one identity and point the shared client at it,
     /// found through a PKARR cache and no network. Hold [`CLIENT_CONFIG`].
     pub(super) async fn start(next: &[(&'static str, Answer)]) -> Self {
-        use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
+        let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
+        let mut client = pubky::PubkyHttpClient::builder();
+        client.pkarr(|pkarr| {
+            pkarr
+                .no_default_network()
+                .bootstrap(&["127.0.0.1:1"])
+                .cache(cache.clone())
+        });
+        client.request_timeout(Duration::from_secs(30));
+        use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
 
+        let homeserver = Self::start_for(pubky::Keypair::random(), cache, next).await;
+        homeserver.name_it()();
+        homeserver
+    }
+
+    /// Another homeserver for the same identity, whose record doesn't name it.
+    pub(super) async fn start_another(&self) -> Self {
+        Self::start_for(self.identity.clone(), self.cache.clone(), &[]).await
+    }
+
+    /// Makes the identity's cached record name this homeserver.
+    pub(super) fn name_it(&self) -> impl FnOnce() + Send + 'static {
+        let (identity, cache) = (self.identity.clone(), self.cache.clone());
+        let host = self.key.z32();
+        move || {
+            let record = SignedPacket::builder()
+                .https(
+                    "_pubky".try_into().unwrap(),
+                    SVCB::new(0, host.as_str().try_into().unwrap()),
+                    3600,
+                )
+                .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
+                .unwrap();
+            cache.put(&record.public_key().into(), &record);
+        }
+    }
+
+    async fn start_for(
+        identity: pubky::Keypair,
+        cache: Arc<InMemoryCache>,
+        next: &[(&'static str, Answer)],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let homeserver = pkarr::Keypair::random();
-        let identity = pubky::Keypair::random();
         let mut endpoint = SVCB::new(1, ".".try_into().unwrap());
         endpoint.set_port(address.port());
         let homeserver_record = SignedPacket::builder()
@@ -307,27 +354,7 @@ impl Homeserver {
             .sign(&homeserver)
             .unwrap();
         let host = homeserver.public_key().to_string();
-        let identity_record = SignedPacket::builder()
-            .https(
-                "_pubky".try_into().unwrap(),
-                SVCB::new(0, host.as_str().try_into().unwrap()),
-                3600,
-            )
-            .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
-            .unwrap();
-        let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
-        for record in [&homeserver_record, &identity_record] {
-            cache.put(&record.public_key().into(), record);
-        }
-        let mut client = pubky::PubkyHttpClient::builder();
-        client.pkarr(|pkarr| {
-            pkarr
-                .no_default_network()
-                .bootstrap(&["127.0.0.1:1"])
-                .cache(cache)
-        });
-        client.request_timeout(Duration::from_secs(30));
-        use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
+        cache.put(&homeserver_record.public_key().into(), &homeserver_record);
 
         let script = Arc::new(Mutex::new(Script {
             next: next.to_vec(),
@@ -354,6 +381,7 @@ impl Homeserver {
             user: user.z32(),
             identity,
             key: pubky::PublicKey::try_from_z32(&host).unwrap(),
+            cache,
             script,
             closed,
         }

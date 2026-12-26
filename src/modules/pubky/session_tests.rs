@@ -66,6 +66,41 @@ async fn a_list_has_the_files_of_every_page() {
 }
 
 #[tokio::test]
+async fn a_list_stays_at_the_homeserver_where_it_began() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let (first, second) = (["a", "c"], ["b", "d"]);
+    for (here, elsewhere) in [(first, second), (second, first)] {
+        for is_grant in [false, true] {
+            let homeserver = Homeserver::start(&[]).await;
+            let other = homeserver.start_another().await;
+            for (homeserver, files) in [(&homeserver, here), (&other, elsewhere)] {
+                homeserver.script.lock().unwrap().folder = Folder {
+                    entries: files.map(String::from).to_vec(),
+                    page: Some(1),
+                    ..Folder::default()
+                };
+            }
+            let secret = if is_grant {
+                homeserver.grant()
+            } else {
+                homeserver.secret()
+            };
+            // The identity moves while the first of three pages is served.
+            homeserver.script.lock().unwrap().meanwhile = Some(Box::new(other.name_it()));
+            let listed = list(secret.clone(), None).await.unwrap();
+            assert_eq!(listed, here, "grant: {is_grant}");
+            assert_eq!((homeserver.count(FOLDER), other.count(FOLDER)), (3, 0));
+
+            // A grant names its homeserver, a cookie doesn't.
+            let next = if is_grant { here } else { elsewhere };
+            let listed = list(secret, None).await.unwrap();
+            assert_eq!(listed, next, "grant: {is_grant}");
+        }
+    }
+    default_client().await;
+}
+
+#[tokio::test]
 async fn a_list_has_plain_names_and_no_folders() {
     let _client = CLIENT_CONFIG.lock().await;
     let homeserver = Homeserver::start(&[]).await;
