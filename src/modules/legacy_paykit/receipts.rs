@@ -73,6 +73,7 @@ pub(super) fn read(history: ReceiptHistory<'_>, owner: &str) -> Vec<LegacyPaykit
             asset: amount.map(|a| a.1.to_owned()),
             prepared_locally,
             recorded_at: timestamp(recorded_at),
+            note: None,
         });
     }
     receipts

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `fetch_legacy_paykit_state` and `read_legacy_paykit_backup` return the `note` of the request behind each payment attempt and receipt from Bitkit 3.2, or the subscription's name, and whether an Allowance made the attempt, as `is_automatic`. A request that is no longer in the state, can't be read or came in two versions has no note. This is for showing the history only: `LegacyPaykitPaymentAttempt` and `LegacyPaykitReceipt` have the new fields without a default.
 - `fetch_pubky_file_bounded` and `pubky_session_get` take an optional time limit in milliseconds, `timeout_ms`, as a new last argument. It has a default for Swift and Python callers; Kotlin callers have to pass it, with `null` for no limit. When it is over the read is stopped and its connection closed, and the call returns `PubkyError::Transport`; zero is `InvalidInput`. Without it the calls behave as before.
 - Add the wallet's side of Pubky Swaps on Pubky Dispatch, for swaps from Lightning to on-chain: `pubky_swaps_dispatch_new_keys`, `pubky_swaps_dispatch_lockup_sat`, `pubky_swaps_dispatch_check_quote`, `pubky_swaps_dispatch_check_contract` and `pubky_swaps_dispatch_advance`. The app exchanges the messages and keeps the swap's record with Paykit v0.2; nothing changes for swaps over iroh.
 - `decode`, `get_lnurl_invoice`, `get_lnurl_invoice_for_pay_data` and `lnurl_auth` give up on an LNURL server that has not answered a request within 30 seconds, instead of waiting for it without end.
