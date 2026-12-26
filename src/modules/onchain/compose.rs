@@ -4,17 +4,16 @@
 //! PSBT-compatible hardware or software wallet (Trezor, Ledger, etc.).
 
 use base64::{engine::general_purpose, Engine as _};
-use bdk::bitcoin::address::NetworkUnchecked;
-use bdk::bitcoin::{Address as BdkAddress, Network as BdkNetwork};
-use bdk::database::MemoryDatabase;
-use bdk::wallet::coin_selection::{
-    CoinSelectionAlgorithm, LargestFirstCoinSelection, OldestFirstCoinSelection,
-};
-use bdk::wallet::Wallet;
-use bdk::FeeRate;
+use bdk_wallet::error::CreateTxError;
+use bitcoin::address::NetworkUnchecked;
+use bitcoin::{Address as BdkAddress, Amount, FeeRate, Network as BdkNetwork};
 
+use super::coin_selection::{insufficient_funds_message, OldCoinSelection};
 use super::errors::AccountInfoError;
-use super::implementation::{resolve_wallet_setup, run_account_info_blocking, WalletSetup};
+use super::implementation::{
+    resolve_wallet_setup, run_account_info_blocking, wallet_over_scan, WalletSetup,
+};
+use super::synced_wallet::{ScanResult, SyncedWallet};
 use super::types::{CoinSelection, ComposeOutput, ComposeParams, ComposeResult};
 use super::wallet_cache::synced_database_snapshot;
 
@@ -97,62 +96,30 @@ async fn compose_inner(params: ComposeParams) -> Result<Vec<ComposeResult>, Acco
     .await
 }
 
-/// Build a wallet over a synced database copy, using the descriptors that
+/// Build a wallet over a copy of what a sync learned, using the descriptors that
 /// carry the key origin (when a fingerprint was given) so the PSBTs include
 /// BIP32 derivations.
 pub(crate) fn wallet_from_database(
     setup: &WalletSetup,
-    database: MemoryDatabase,
-) -> Result<Wallet<MemoryDatabase>, AccountInfoError> {
-    Wallet::new(
-        &setup.external_desc,
-        Some(&setup.internal_desc),
-        setup.network,
-        database,
-    )
-    .map_err(|e| AccountInfoError::WalletError {
-        error_details: format!("Failed to create wallet: {}", e),
-    })
+    database: ScanResult,
+) -> Result<SyncedWallet, AccountInfoError> {
+    wallet_over_scan(setup, database)
 }
 
+/// Build a PSBT from pre-validated outputs and fee rate.
+///
+/// The builder is `bdk_wallet`'s, set up to make the transaction `bdk` 0.30 made here:
+/// version 1, the change address after the last one handed out, coinbase outputs held back
+/// for 100 blocks, and the coins and the fee of [`OldCoinSelection`].
 pub(crate) fn build_psbt(
-    wallet: &mut Wallet<MemoryDatabase>,
+    wallet: &mut SyncedWallet,
     outputs: &[ComposeOutput],
     fee_rate: f32,
     network: BdkNetwork,
     coin_selection: Option<&CoinSelection>,
 ) -> Result<ComposeResult, String> {
-    match coin_selection.unwrap_or(&CoinSelection::BranchAndBound) {
-        CoinSelection::BranchAndBound => {
-            let builder = wallet.build_tx();
-            finish_psbt(builder, outputs, fee_rate, network)
-        }
-        CoinSelection::LargestFirst => {
-            let builder = wallet.build_tx().coin_selection(LargestFirstCoinSelection);
-            finish_psbt(builder, outputs, fee_rate, network)
-        }
-        CoinSelection::OldestFirst => {
-            let builder = wallet.build_tx().coin_selection(OldestFirstCoinSelection);
-            finish_psbt(builder, outputs, fee_rate, network)
-        }
-    }
-}
-
-/// Build a PSBT from pre-validated outputs and fee rate.
-fn finish_psbt<Cs: CoinSelectionAlgorithm<MemoryDatabase>>(
-    mut builder: bdk::wallet::tx_builder::TxBuilder<
-        '_,
-        MemoryDatabase,
-        Cs,
-        bdk::wallet::tx_builder::CreateTx,
-    >,
-    outputs: &[ComposeOutput],
-    fee_rate: f32,
-    network: BdkNetwork,
-) -> Result<ComposeResult, String> {
-    builder.fee_rate(FeeRate::from_sat_per_vb(fee_rate));
-    builder.enable_rbf();
-
+    let mut recipients = Vec::new();
+    let mut drain_to = None;
     for output in outputs {
         match output {
             ComposeOutput::Payment {
@@ -160,35 +127,102 @@ fn finish_psbt<Cs: CoinSelectionAlgorithm<MemoryDatabase>>(
                 amount_sats,
             } => {
                 let script = parse_address(address, network)?;
-                builder.add_recipient(script, *amount_sats);
+                recipients.push((script, Amount::from_sat(*amount_sats)));
             }
             ComposeOutput::SendMax { address } => {
-                let script = parse_address(address, network)?;
-                builder.drain_to(script);
-                builder.drain_wallet();
+                drain_to = Some(parse_address(address, network)?);
             }
             ComposeOutput::OpReturn { data_hex } => {
                 let data =
                     hex::decode(data_hex).map_err(|e| format!("Invalid OP_RETURN hex: {}", e))?;
-                let push_data = bdk::bitcoin::script::PushBytesBuf::try_from(data)
+                let push_data = bitcoin::script::PushBytesBuf::try_from(data)
                     .map_err(|e| format!("OP_RETURN data too large: {}", e))?;
-                let script = bdk::bitcoin::blockdata::script::Builder::new()
-                    .push_opcode(bdk::bitcoin::blockdata::opcodes::all::OP_RETURN)
+                let script = bitcoin::blockdata::script::Builder::new()
+                    .push_opcode(bitcoin::blockdata::opcodes::all::OP_RETURN)
                     .push_slice(push_data)
                     .into_script();
-                builder.add_recipient(script, 0);
+                recipients.push((script, Amount::ZERO));
             }
         }
     }
 
-    let (psbt, details) = builder.finish().map_err(|e| format!("{}", e))?;
+    let selection = OldCoinSelection::new(
+        coin_selection
+            .cloned()
+            .unwrap_or(CoinSelection::BranchAndBound),
+        fee_rate,
+        &recipients,
+        wallet.bdk_wallet(),
+    );
+    let immature: Vec<_> = wallet
+        .list_unspent()
+        .into_iter()
+        .filter(|utxo| wallet.is_immature(utxo))
+        .map(|utxo| utxo.outpoint)
+        .collect();
+    let tip_height = wallet.tip_height();
+    // A SendMax output takes what is left, so no change address is used.
+    let change = match &drain_to {
+        Some(_) => None,
+        None => Some(wallet.next_change_script()),
+    };
 
-    let fee = details
-        .fee
-        .ok_or("BDK could not determine the transaction fee")?;
-    // Note: for self-transfers (e.g. consolidation), received includes the
-    // destination output so total_spent will undercount. See ComposeResult docs.
-    let total_spent = details.sent.saturating_sub(details.received);
+    let mut builder = wallet.bdk_wallet_mut().build_tx().coin_selection(selection);
+    // The selection works out the whole fee. Inputs signal RBF by default.
+    builder.fee_rate(FeeRate::ZERO);
+    builder.version(1);
+    builder.unspendable(immature);
+    if let Some(height) = tip_height {
+        builder.current_height(height);
+    }
+    for (script, amount) in recipients {
+        builder.add_recipient(script, amount);
+    }
+    match (&drain_to, &change) {
+        (Some(script), _) => {
+            builder.drain_to(script.clone());
+            builder.drain_wallet();
+        }
+        (None, Some((_, script))) => {
+            builder.drain_to(script.clone());
+        }
+        (None, None) => {}
+    }
+    let built = builder.finish();
+
+    // 0.30 took the change address after it had checked the outputs for dust, and kept it
+    // taken when the build failed later.
+    if let Some((index, _)) = change {
+        if !matches!(built, Err(CreateTxError::OutputBelowDustLimit(_))) {
+            wallet.use_change_index(index);
+        }
+    }
+    let psbt = built.map_err(|e| match e {
+        CreateTxError::CoinSelection(e) => insufficient_funds_message(&e),
+        e => format!("{}", e),
+    })?;
+
+    let fee = psbt
+        .fee()
+        .map_err(|_| "BDK could not determine the transaction fee")?
+        .to_sat();
+    // Every input is the wallet's. Note: for self-transfers (e.g. consolidation), received
+    // includes the destination output so total_spent will undercount. See ComposeResult docs.
+    let sent = fee
+        + psbt
+            .unsigned_tx
+            .output
+            .iter()
+            .map(|output| output.value.to_sat())
+            .sum::<u64>();
+    let received: u64 = psbt
+        .unsigned_tx
+        .output
+        .iter()
+        .filter(|output| wallet.is_mine(&output.script_pubkey))
+        .map(|output| output.value.to_sat())
+        .sum();
+    let total_spent = sent.saturating_sub(received);
     let psbt_base64 = general_purpose::STANDARD.encode(psbt.serialize());
 
     Ok(ComposeResult::Success {
@@ -199,7 +233,7 @@ fn finish_psbt<Cs: CoinSelectionAlgorithm<MemoryDatabase>>(
     })
 }
 
-fn parse_address(address: &str, network: BdkNetwork) -> Result<bdk::bitcoin::ScriptBuf, String> {
+fn parse_address(address: &str, network: BdkNetwork) -> Result<bitcoin::ScriptBuf, String> {
     let addr = address
         .parse::<BdkAddress<NetworkUnchecked>>()
         .map_err(|e| format!("Invalid address '{}': {}", address, e))?

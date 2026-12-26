@@ -1,10 +1,12 @@
 use std::str::FromStr;
 
-use bdk::bitcoin::absolute::LockTime;
-use bdk::bitcoin::bip32::{ChildNumber, ExtendedPubKey};
-use bdk::bitcoin::{Transaction, TxIn, TxOut};
-use bdk::database::BatchOperations;
-use bdk::{BlockTime, KeychainKind, TransactionDetails};
+use bdk_wallet::{KeychainKind, Wallet};
+use bitcoin::absolute::LockTime;
+use bitcoin::bip32::{ChildNumber, Xpub as ExtendedPubKey};
+use bitcoin::{Transaction, TxIn, TxOut};
+
+use crate::modules::onchain::implementation::wallet_over_scan;
+use crate::modules::onchain::synced_wallet::{BlockTime, ScanResult};
 
 use super::*;
 use crate::modules::activity::Activity;
@@ -26,10 +28,7 @@ fn test_setup(account_index: u32) -> WalletSetup {
     .unwrap()
 }
 
-fn wallet_with_received_output(
-    setup: &WalletSetup,
-    keychain: KeychainKind,
-) -> Wallet<MemoryDatabase> {
+fn wallet_with_received_output(setup: &WalletSetup, keychain: KeychainKind) -> SyncedWallet {
     let derivation_wallet = create_wallet(setup).unwrap();
     let address = match keychain {
         KeychainKind::External => derivation_wallet.get_address(BdkAddressIndex::Peek(0)),
@@ -37,40 +36,27 @@ fn wallet_with_received_output(
     }
     .unwrap();
     let transaction = Transaction {
-        version: 2,
+        version: bitcoin::transaction::Version::TWO,
         lock_time: LockTime::ZERO,
         input: vec![TxIn::default()],
         output: vec![TxOut {
-            value: 25_000,
+            value: bitcoin::Amount::from_sat(25_000),
             script_pubkey: address.address.script_pubkey(),
         }],
     };
-    let txid = transaction.txid();
-    let mut database = MemoryDatabase::new();
-    database.set_last_index(keychain, 0).unwrap();
-    database
-        .set_tx(&TransactionDetails {
-            transaction: Some(transaction),
-            txid,
-            received: 25_000,
-            sent: 0,
-            fee: Some(500),
-            confirmation_time: Some(BlockTime {
-                height: 100,
-                timestamp: 1_700_000_000,
-            }),
-        })
-        .unwrap();
-
-    let wallet = Wallet::new(
-        &setup.external_desc,
-        Some(&setup.internal_desc),
-        setup.network,
-        database,
-    )
-    .unwrap();
-    wallet.ensure_addresses_cached(1).unwrap();
-    wallet
+    let block_time = BlockTime {
+        height: 100,
+        timestamp: 1_700_000_000,
+    };
+    let mut last_index = [None, None];
+    last_index[match keychain {
+        KeychainKind::External => 0,
+        KeychainKind::Internal => 1,
+    }] = Some(0);
+    // As in the database the 0.30 test filled: a transaction, its keychain's index and one
+    // script, and no sync.
+    let scan = ScanResult::for_test(1, vec![(transaction, Some(block_time))], None, last_index);
+    wallet_over_scan(setup, scan).unwrap()
 }
 
 #[test]
@@ -176,12 +162,12 @@ fn change_use_does_not_advance_external_receive_address() {
 
 #[test]
 fn transactions_changed_event_reports_address_derivation_error() {
-    let wallet = Wallet::new(
-        BARE_PUBKEY_DESCRIPTOR,
-        None,
-        BdkNetwork::Regtest,
-        MemoryDatabase::new(),
-    )
+    let wallet = SyncedWallet::new(Arc::new(|| {
+        Wallet::create_single(BARE_PUBKEY_DESCRIPTOR)
+            .network(BdkNetwork::Regtest)
+            .create_wallet_no_persist()
+            .map_err(|e| e.to_string())
+    }))
     .unwrap();
 
     let event = build_tx_changed_event(

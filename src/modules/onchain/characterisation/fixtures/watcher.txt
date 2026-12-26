@@ -1,0 +1,1012 @@
+after the start
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 50000,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 0,
+        spendable: 50000,
+        total: 50000,
+    },
+    tx_count: 1,
+    block_height: 300,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+        path: "m/84'/1'/0'/0/1",
+        transfers: 0,
+    },
+}
+
+a payment in the mempool
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: false,
+                timestamp: 0,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: None,
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 50000,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 7000,
+        spendable: 50000,
+        total: 57000,
+    },
+    tx_count: 2,
+    block_height: 300,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1qurg4y55dpv5z80yhgmjqq6gw83gujt5r2amwxf",
+        path: "m/84'/1'/0'/0/2",
+        transfers: 0,
+    },
+}
+
+the payment in a block
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: true,
+                timestamp: 1700180600,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700180600,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 57000,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 0,
+        spendable: 57000,
+        total: 57000,
+    },
+    tx_count: 2,
+    block_height: 301,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1qurg4y55dpv5z80yhgmjqq6gw83gujt5r2amwxf",
+        path: "m/84'/1'/0'/0/2",
+        transfers: 0,
+    },
+}
+
+a payment to an address watched since the last one
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: true,
+                timestamp: 1700180600,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700180600,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "85d0cd239f0935b4294f40954f49f9982e771b69dd7ddb8b3b11715f899564f9",
+                tx_type: Received,
+                tx_id: "85d0cd239f0935b4294f40954f49f9982e771b69dd7ddb8b3b11715f899564f9",
+                value: 9000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1q5tqmjggqq6ea5f6mdsmr0lmal3ugz30nrjgqsv",
+                confirmed: false,
+                timestamp: 0,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: None,
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "85d0cd239f0935b4294f40954f49f9982e771b69dd7ddb8b3b11715f899564f9",
+            amount_sats: 9000,
+            inputs: [
+                TxInput {
+                    txid: "164a581a3739a7fb325a3361527421cc2dbd49aeffda43b97a345d4217d429d1",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014a2c1b9210006b3da275b6c3637ff7dfc788145f3",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1q5tqmjggqq6ea5f6mdsmr0lmal3ugz30nrjgqsv",
+                    ),
+                    value: 9000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 57000,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 9000,
+        spendable: 57000,
+        total: 66000,
+    },
+    tx_count: 3,
+    block_height: 301,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1q8rysuuyntd94qlnc45t5hpnvz04qmvsc6khpux",
+        path: "m/84'/1'/0'/0/5",
+        transfers: 0,
+    },
+}
+
+the server no longer lists that payment
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: true,
+                timestamp: 1700180600,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700180600,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 57000,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 0,
+        spendable: 57000,
+        total: 57000,
+    },
+    tx_count: 2,
+    block_height: 301,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1q8rysuuyntd94qlnc45t5hpnvz04qmvsc6khpux",
+        path: "m/84'/1'/0'/0/5",
+        transfers: 0,
+    },
+}
+
+a payment out with change
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+                tx_type: Sent,
+                tx_id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+                value: 2000,
+                fee: 500,
+                fee_rate: 4,
+                address: "bcrt1qlpjzj52cm00ama4c23uk6wayunx30qrdzzl65t",
+                confirmed: false,
+                timestamp: 0,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: None,
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: true,
+                timestamp: 1700180600,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700180600,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+            amount_sats: -2000,
+            inputs: [
+                TxInput {
+                    txid: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014f864295158dbdfddf6b854796d3ba4e4cd17806d",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qlpjzj52cm00ama4c23uk6wayunx30qrdzzl65t",
+                    ),
+                    value: 2000,
+                    n: 0,
+                },
+                TxOutput {
+                    scriptpubkey: "0014df424770ec3f04b802d591d348747216d5228df5",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qmapywu8v8uztsqk4j8f5sarjzm2j9r043wxst9",
+                    ),
+                    value: 4500,
+                    n: 1,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 50000,
+        immature: 0,
+        trusted_pending: 4500,
+        untrusted_pending: 0,
+        spendable: 54500,
+        total: 54500,
+    },
+    tx_count: 3,
+    block_height: 301,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1q8rysuuyntd94qlnc45t5hpnvz04qmvsc6khpux",
+        path: "m/84'/1'/0'/0/5",
+        transfers: 0,
+    },
+}
+
+after a lost connection and a block
+TransactionsChanged {
+    activities: [
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                tx_type: Received,
+                tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+                value: 50000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                confirmed: true,
+                timestamp: 1700060000,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700060000,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+                tx_type: Sent,
+                tx_id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+                value: 2000,
+                fee: 500,
+                fee_rate: 4,
+                address: "bcrt1qlpjzj52cm00ama4c23uk6wayunx30qrdzzl65t",
+                confirmed: true,
+                timestamp: 1700181200,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700181200,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+        Onchain(
+            OnchainActivity {
+                wallet_id: "wallet",
+                id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                tx_type: Received,
+                tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                value: 7000,
+                fee: 0,
+                fee_rate: 0,
+                address: "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                confirmed: true,
+                timestamp: 1700180600,
+                is_boosted: false,
+                boost_tx_ids: [],
+                is_transfer: false,
+                does_exist: true,
+                confirm_timestamp: Some(
+                    1700180600,
+                ),
+                channel_id: None,
+                transfer_tx_id: None,
+                contact: None,
+                created_at: None,
+                updated_at: None,
+                seen_at: None,
+            },
+        ),
+    ],
+    transaction_details: [
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "ee927f05a73c6580e582d61f5b9fd1dd7751bb7507fa2ce77aa9ffacfa400048",
+            amount_sats: 50000,
+            inputs: [
+                TxInput {
+                    txid: "3c24a867625b639fbf3f237612b338472cae3c583b6a1bc22c44648f8de9cce7",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014920ca7d6e64bb90cd2a7962354c848d252038583",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qjgx204hxfwuse548jc34fjzg6ffq8pvrz8x53u",
+                    ),
+                    value: 50000,
+                    n: 0,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "5435044e3e1d35e6a7f57f3ec2f6cd5d4b5661b930b692d241a71f4e2415bb6a",
+            amount_sats: -2000,
+            inputs: [
+                TxInput {
+                    txid: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014f864295158dbdfddf6b854796d3ba4e4cd17806d",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qlpjzj52cm00ama4c23uk6wayunx30qrdzzl65t",
+                    ),
+                    value: 2000,
+                    n: 0,
+                },
+                TxOutput {
+                    scriptpubkey: "0014df424770ec3f04b802d591d348747216d5228df5",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qmapywu8v8uztsqk4j8f5sarjzm2j9r043wxst9",
+                    ),
+                    value: 4500,
+                    n: 1,
+                },
+            ],
+        },
+        TransactionDetails {
+            wallet_id: "wallet",
+            tx_id: "29dccf044254bd944165aac631bec4afe4f7e5681f335099a3bb75df671c6f80",
+            amount_sats: 7000,
+            inputs: [
+                TxInput {
+                    txid: "7ffe727ce2596ce15ee18c174c48613825bba4e58d0e7e88383ae835ac1187b5",
+                    vout: 0,
+                    scriptsig: "",
+                    witness: [],
+                    sequence: 4294967293,
+                },
+            ],
+            outputs: [
+                TxOutput {
+                    scriptpubkey: "0014689e7f20651aeed13f9ca07369731eeb7a7d34b4",
+                    scriptpubkey_type: None,
+                    scriptpubkey_address: Some(
+                        "bcrt1qdz087gr9rthdz0uu5pekjuc7ada86d95tjwqqx",
+                    ),
+                    value: 7000,
+                    n: 0,
+                },
+            ],
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 54500,
+        immature: 0,
+        trusted_pending: 0,
+        untrusted_pending: 0,
+        spendable: 54500,
+        total: 54500,
+    },
+    tx_count: 3,
+    block_height: 302,
+    account_type: NativeSegwit,
+    next_unused_external_address: AddressInfo {
+        address: "bcrt1q8rysuuyntd94qlnc45t5hpnvz04qmvsc6khpux",
+        path: "m/84'/1'/0'/0/5",
+        transfers: 0,
+    },
+}
+

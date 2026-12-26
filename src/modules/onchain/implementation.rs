@@ -2,32 +2,31 @@ use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 use base64::{engine::general_purpose, Engine as _};
-use bdk::bitcoin::absolute::LockTime;
-use bdk::bitcoin::bip32::{
-    DerivationPath as BdkDerivationPath, ExtendedPrivKey as BdkExtendedPrivKey, ExtendedPubKey,
+use bdk_wallet::template::{Bip44, Bip49, Bip86, DescriptorTemplate, P2Wpkh};
+use bdk_wallet::{KeychainKind, SignOptions, Wallet};
+use bip39::Mnemonic as Bip39Mnemonic;
+use bitcoin::absolute::LockTime;
+use bitcoin::address::{Address, NetworkUnchecked};
+use bitcoin::bip32::{
+    DerivationPath as BdkDerivationPath, Xpriv as BdkExtendedPrivKey, Xpub as ExtendedPubKey,
 };
-use bdk::bitcoin::consensus::{deserialize, serialize};
-use bdk::bitcoin::psbt::PartiallySignedTransaction as Psbt;
-use bdk::bitcoin::secp256k1::Secp256k1;
-use bdk::bitcoin::{
-    Address as BdkAddress, Network as BdkNetwork, OutPoint, PrivateKey as BdkPrivateKey,
+use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
+use bitcoin::consensus::{deserialize, serialize};
+use bitcoin::psbt::Psbt;
+use bitcoin::secp256k1::Secp256k1;
+use bitcoin::{
+    Address as BdkAddress, Amount, Network as BdkNetwork, OutPoint, PrivateKey as BdkPrivateKey,
     PublicKey as BdkPublicKey, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness,
 };
-use bdk::blockchain::ElectrumBlockchain;
-use bdk::database::MemoryDatabase;
-use bdk::electrum_client::{self, ClientType, ElectrumApi};
-use bdk::keys::bip39::Mnemonic as BdkMnemonic;
-use bdk::template::{Bip44, Bip49, Bip86, P2Wpkh};
-use bdk::wallet::signer::SignOptions;
-use bdk::wallet::{AddressIndex as BdkAddressIndex, SyncOptions, Wallet};
-use bdk::KeychainKind;
-use bip39::Mnemonic as Bip39Mnemonic;
-use bitcoin::address::{Address, NetworkUnchecked};
-use bitcoin::bip32::{DerivationPath, Xpriv, Xpub};
 use bitcoin::{Network, NetworkKind};
 use bitcoin_address_generator;
+use electrum_client::{self, ClientType, ElectrumApi};
 
 use super::errors::AccountInfoError;
+use super::synced_wallet::{
+    AddressIndex as BdkAddressIndex, ElectrumBlockchain, MakeWallet, ScanResult, SyncedWallet,
+    TxDetails,
+};
 use super::types::{
     classify_tx, AccountAddresses, AccountInfoResult, AccountType, AccountUtxo, AddressInfo,
     AddressType, ComposeAccount, HistoryTransaction, LegacyRnCloseRecoveryScanResult,
@@ -47,9 +46,9 @@ use crate::onchain::types::{
 use crate::onchain::{AddressError, BroadcastError, SweepError};
 
 struct SweepWallets {
-    legacy_wallet: Wallet<MemoryDatabase>,
-    p2sh_wallet: Wallet<MemoryDatabase>,
-    taproot_wallet: Wallet<MemoryDatabase>,
+    legacy_wallet: SyncedWallet,
+    p2sh_wallet: SyncedWallet,
+    taproot_wallet: SyncedWallet,
 }
 
 pub struct BitcoinAddressValidator;
@@ -238,32 +237,41 @@ impl BitcoinAddressValidator {
     ) -> Result<SweepWallets, SweepError> {
         let bdk_network = onchain_to_bdk_network(network.into());
         let mnemonic =
-            BdkMnemonic::from_str(mnemonic_phrase).map_err(|_| SweepError::InvalidMnemonic)?;
-        let key = (mnemonic.clone(), bip39_passphrase.map(String::from));
+            Bip39Mnemonic::from_str(mnemonic_phrase).map_err(|_| SweepError::InvalidMnemonic)?;
+        let seed = mnemonic.to_seed(bip39_passphrase.unwrap_or(""));
+        let key = BdkExtendedPrivKey::new_master(bdk_network, &seed)
+            .map_err(|e| SweepError::SweepFailed(format!("Failed to derive master key: {}", e)))?;
 
-        let legacy_wallet = Wallet::new(
-            Bip44(key.clone(), KeychainKind::External),
-            Some(Bip44(key.clone(), KeychainKind::Internal)),
-            bdk_network,
-            MemoryDatabase::new(),
-        )
-        .map_err(|e| SweepError::SweepFailed(format!("Failed to create legacy wallet: {}", e)))?;
+        fn wallet<T: DescriptorTemplate + Send + Sync + 'static>(
+            template: fn(BdkExtendedPrivKey, KeychainKind) -> T,
+            key: BdkExtendedPrivKey,
+            network: BdkNetwork,
+        ) -> Result<SyncedWallet, String> {
+            SyncedWallet::new(std::sync::Arc::new(move || {
+                let external = template(key, KeychainKind::External)
+                    .build(network)
+                    .map_err(|e| e.to_string())?;
+                let internal = template(key, KeychainKind::Internal)
+                    .build(network)
+                    .map_err(|e| e.to_string())?;
+                Wallet::create(external, internal)
+                    .network(network)
+                    .lookahead(0)
+                    .create_wallet_no_persist()
+                    .map_err(|e| e.to_string())
+            }))
+        }
 
-        let p2sh_wallet = Wallet::new(
-            Bip49(key.clone(), KeychainKind::External),
-            Some(Bip49(key.clone(), KeychainKind::Internal)),
-            bdk_network,
-            MemoryDatabase::new(),
-        )
-        .map_err(|e| SweepError::SweepFailed(format!("Failed to create P2SH wallet: {}", e)))?;
+        let legacy_wallet = wallet(Bip44, key, bdk_network).map_err(|e| {
+            SweepError::SweepFailed(format!("Failed to create legacy wallet: {}", e))
+        })?;
 
-        let taproot_wallet = Wallet::new(
-            Bip86(key.clone(), KeychainKind::External),
-            Some(Bip86(key, KeychainKind::Internal)),
-            bdk_network,
-            MemoryDatabase::new(),
-        )
-        .map_err(|e| SweepError::SweepFailed(format!("Failed to create Taproot wallet: {}", e)))?;
+        let p2sh_wallet = wallet(Bip49, key, bdk_network)
+            .map_err(|e| SweepError::SweepFailed(format!("Failed to create P2SH wallet: {}", e)))?;
+
+        let taproot_wallet = wallet(Bip86, key, bdk_network).map_err(|e| {
+            SweepError::SweepFailed(format!("Failed to create Taproot wallet: {}", e))
+        })?;
 
         Ok(SweepWallets {
             legacy_wallet,
@@ -272,10 +280,8 @@ impl BitcoinAddressValidator {
         })
     }
 
-    fn create_electrum_client(
-        electrum_url: &str,
-    ) -> Result<bdk::electrum_client::Client, SweepError> {
-        bdk::electrum_client::Client::new(electrum_url)
+    fn create_electrum_client(electrum_url: &str) -> Result<electrum_client::Client, SweepError> {
+        electrum_client::Client::new(electrum_url)
             .map_err(|e| SweepError::SweepFailed(format!("Failed to connect to Electrum: {}", e)))
     }
 
@@ -290,20 +296,17 @@ impl BitcoinAddressValidator {
     ) -> Result<(), SweepError> {
         wallets
             .legacy_wallet
-            .sync(backend, SyncOptions::default())
+            .sync(backend)
             .map_err(|e| SweepError::SweepFailed(format!("Failed to sync legacy wallet: {}", e)))?;
 
         wallets
             .p2sh_wallet
-            .sync(backend, SyncOptions::default())
+            .sync(backend)
             .map_err(|e| SweepError::SweepFailed(format!("Failed to sync P2SH wallet: {}", e)))?;
 
-        wallets
-            .taproot_wallet
-            .sync(backend, SyncOptions::default())
-            .map_err(|e| {
-                SweepError::SweepFailed(format!("Failed to sync Taproot wallet: {}", e))
-            })?;
+        wallets.taproot_wallet.sync(backend).map_err(|e| {
+            SweepError::SweepFailed(format!("Failed to sync Taproot wallet: {}", e))
+        })?;
 
         Ok(())
     }
@@ -389,13 +392,11 @@ impl BitcoinAddressValidator {
                             derivation_path, e
                         ))
                     })?;
-                    let public_key =
-                        BdkPublicKey::new(bdk::bitcoin::secp256k1::PublicKey::from_secret_key(
-                            &secp,
-                            &child.private_key,
-                        ));
+                    let public_key = BdkPublicKey::new(
+                        bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &child.private_key),
+                    );
                     let script =
-                        ScriptBuf::new_v0_p2wpkh(&public_key.wpubkey_hash().ok_or_else(|| {
+                        ScriptBuf::new_p2wpkh(&public_key.wpubkey_hash().map_err(|_| {
                             SweepError::SweepFailed(format!(
                                 "Legacy RN public key {} is not compressed",
                                 derivation_path
@@ -412,7 +413,7 @@ impl BitcoinAddressValidator {
     fn legacy_rn_native_segwit_recovery_spendables(
         mnemonic_phrase: &str,
         network: Network,
-        electrum_client: &bdk::electrum_client::Client,
+        electrum_client: &electrum_client::Client,
         index_limit: u32,
         bip39_passphrase: Option<&str>,
     ) -> Result<Vec<LegacyRnNativeSegwitRecoverySpendable>, SweepError> {
@@ -465,7 +466,7 @@ impl BitcoinAddressValidator {
                         txid: utxo.tx_hash.to_string(),
                         vout: vout_u32,
                         output: TxOut {
-                            value: utxo.value,
+                            value: Amount::from_sat(utxo.value),
                             script_pubkey: ScriptBuf::from_bytes(script_pubkey.clone()),
                         },
                     });
@@ -512,11 +513,12 @@ impl BitcoinAddressValidator {
                     item.derivation_path, e
                 ))
             })?;
-            let public_key = BdkPublicKey::new(
-                bdk::bitcoin::secp256k1::PublicKey::from_secret_key(&secp, &child.private_key),
-            );
+            let public_key = BdkPublicKey::new(bitcoin::secp256k1::PublicKey::from_secret_key(
+                &secp,
+                &child.private_key,
+            ));
             let expected_script =
-                ScriptBuf::new_v0_p2wpkh(&public_key.wpubkey_hash().ok_or_else(|| {
+                ScriptBuf::new_p2wpkh(&public_key.wpubkey_hash().map_err(|_| {
                     SweepError::SweepFailed(format!(
                         "Legacy RN public key {} is not compressed",
                         item.derivation_path
@@ -529,24 +531,19 @@ impl BitcoinAddressValidator {
                 )));
             }
 
-            let wallet = Wallet::new(
-                P2Wpkh(BdkPrivateKey::new(child.private_key, bdk_network)),
-                None,
-                bdk_network,
-                MemoryDatabase::new(),
-            )
-            .map_err(|e| {
-                SweepError::SweepFailed(format!(
-                    "Failed to create recovery signer for {}: {}",
-                    item.derivation_path, e
-                ))
-            })?;
-            wallet.ensure_addresses_cached(1).map_err(|e| {
-                SweepError::SweepFailed(format!(
-                    "Failed to cache recovery signer address {}: {}",
-                    item.derivation_path, e
-                ))
-            })?;
+            let mut wallet =
+                Wallet::create_single(P2Wpkh(BdkPrivateKey::new(child.private_key, bdk_network)))
+                    .network(bdk_network)
+                    .lookahead(0)
+                    .create_wallet_no_persist()
+                    .map_err(|e| {
+                        SweepError::SweepFailed(format!(
+                            "Failed to create recovery signer for {}: {}",
+                            item.derivation_path, e
+                        ))
+                    })?;
+            // The wallet signs for a script it has revealed.
+            let _ = wallet.reveal_addresses_to(KeychainKind::External, 0);
             wallet.sign(psbt, sign_options.clone()).map_err(|e| {
                 SweepError::SweepFailed(format!(
                     "Failed to sign recovery output {}:{}: {}",
@@ -586,7 +583,10 @@ impl BitcoinAddressValidator {
             .map_err(|e| {
                 SweepError::SweepFailed(format!("Network mismatch for destination address: {}", e))
             })?;
-        let total_amount = spendables.iter().map(|item| item.output.value).sum::<u64>();
+        let total_amount = spendables
+            .iter()
+            .map(|item| item.output.value.to_sat())
+            .sum::<u64>();
         let fee_rate_sats = fee_rate_sats_per_vbyte.unwrap_or(1) as u64;
 
         let build_psbt = |output_value: u64| -> Result<Psbt, SweepError> {
@@ -612,11 +612,11 @@ impl BitcoinAddressValidator {
                 .collect::<Result<Vec<_>, SweepError>>()?;
 
             let tx = Transaction {
-                version: 2,
-                lock_time: LockTime::from_consensus(0),
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
                 input: inputs,
                 output: vec![TxOut {
-                    value: output_value,
+                    value: Amount::from_sat(output_value),
                     script_pubkey: dest_addr.script_pubkey(),
                 }],
             };
@@ -637,7 +637,12 @@ impl BitcoinAddressValidator {
             network,
             bip39_passphrase,
         )?;
-        let estimated_vsize = probe_psbt.extract_tx().weight().to_vbytes_ceil();
+        // `extract_tx` refuses a fee rate it finds absurd; the probe pays no fee and the amount
+        // is checked below.
+        let estimated_vsize = probe_psbt
+            .extract_tx_unchecked_fee_rate()
+            .weight()
+            .to_vbytes_ceil();
         let estimated_fee = estimated_vsize.saturating_mul(fee_rate_sats);
 
         if estimated_fee >= total_amount {
@@ -656,11 +661,11 @@ impl BitcoinAddressValidator {
             network,
             bip39_passphrase,
         )?;
-        let tx = final_psbt.extract_tx();
+        let tx = final_psbt.extract_tx_unchecked_fee_rate();
 
         Ok(LegacyRnCloseRecoverySweepPreview {
             tx_hex: hex::encode(serialize(&tx)),
-            txid: tx.txid().to_string(),
+            txid: tx.compute_txid().to_string(),
             total_amount,
             estimated_fee,
             estimated_vsize,
@@ -692,7 +697,10 @@ impl BitcoinAddressValidator {
                     bip39_passphrase.as_deref(),
                 )?;
                 Ok::<_, SweepError>(LegacyRnCloseRecoveryScanResult {
-                    total_amount: spendables.iter().map(|item| item.output.value).sum(),
+                    total_amount: spendables
+                        .iter()
+                        .map(|item| item.output.value.to_sat())
+                        .sum(),
                     outputs_count: u32::try_from(spendables.len()).unwrap_or(u32::MAX),
                 })
             },
@@ -764,24 +772,15 @@ impl BitcoinAddressValidator {
         )
         .await?;
 
-        let legacy_utxos = wallets
-            .legacy_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list legacy UTXOs: {}", e)))?;
+        let legacy_utxos = wallets.legacy_wallet.list_unspent();
 
-        let p2sh_utxos = wallets
-            .p2sh_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list P2SH UTXOs: {}", e)))?;
+        let p2sh_utxos = wallets.p2sh_wallet.list_unspent();
 
-        let taproot_utxos = wallets
-            .taproot_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list Taproot UTXOs: {}", e)))?;
+        let taproot_utxos = wallets.taproot_wallet.list_unspent();
 
-        let legacy_balance: u64 = legacy_utxos.iter().map(|u| u.txout.value).sum();
-        let p2sh_balance: u64 = p2sh_utxos.iter().map(|u| u.txout.value).sum();
-        let taproot_balance: u64 = taproot_utxos.iter().map(|u| u.txout.value).sum();
+        let legacy_balance: u64 = legacy_utxos.iter().map(|u| u.txout.value.to_sat()).sum();
+        let p2sh_balance: u64 = p2sh_utxos.iter().map(|u| u.txout.value.to_sat()).sum();
+        let taproot_balance: u64 = taproot_utxos.iter().map(|u| u.txout.value.to_sat()).sum();
 
         Ok(SweepableBalances {
             legacy_balance,
@@ -828,20 +827,11 @@ impl BitcoinAddressValidator {
         )
         .await?;
 
-        let legacy_utxos: Vec<_> = wallets
-            .legacy_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list legacy UTXOs: {}", e)))?;
+        let legacy_utxos: Vec<_> = wallets.legacy_wallet.list_unspent();
 
-        let p2sh_utxos: Vec<_> = wallets
-            .p2sh_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list P2SH UTXOs: {}", e)))?;
+        let p2sh_utxos: Vec<_> = wallets.p2sh_wallet.list_unspent();
 
-        let taproot_utxos: Vec<_> = wallets
-            .taproot_wallet
-            .list_unspent()
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to list Taproot UTXOs: {}", e)))?;
+        let taproot_utxos: Vec<_> = wallets.taproot_wallet.list_unspent();
 
         let mut all_utxos: Vec<_> = legacy_utxos.iter().collect();
         all_utxos.extend(p2sh_utxos.iter());
@@ -851,7 +841,7 @@ impl BitcoinAddressValidator {
             return Err(SweepError::NoUtxosFound);
         }
 
-        let total_amount: u64 = all_utxos.iter().map(|u| u.txout.value).sum();
+        let total_amount: u64 = all_utxos.iter().map(|u| u.txout.value.to_sat()).sum();
         let legacy_count = legacy_utxos.len();
         let p2sh_count = p2sh_utxos.len();
 
@@ -870,11 +860,11 @@ impl BitcoinAddressValidator {
                 .collect();
 
             let tx = Transaction {
-                version: 2,
-                lock_time: LockTime::from_consensus(0),
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
                 input: inputs,
                 output: vec![TxOut {
-                    value: output_value,
+                    value: Amount::from_sat(output_value),
                     script_pubkey: dest_addr.script_pubkey(),
                 }],
             };
@@ -914,7 +904,11 @@ impl BitcoinAddressValidator {
 
         let mut probe_psbt = build_psbt(total_amount)?;
         Self::sign_psbt(&wallets, &mut probe_psbt)?;
-        let actual_vsize = probe_psbt.extract_tx().weight().to_vbytes_ceil();
+        // `extract_tx` refuses a fee rate it finds absurd; the probe pays no fee.
+        let actual_vsize = probe_psbt
+            .extract_tx_unchecked_fee_rate()
+            .weight()
+            .to_vbytes_ceil();
 
         let fee_rate_sats = fee_rate_sats_per_vbyte.unwrap_or(1) as u64;
         let estimated_fee = actual_vsize * fee_rate_sats;
@@ -959,11 +953,11 @@ impl BitcoinAddressValidator {
             .inputs
             .iter()
             .filter_map(|i| i.witness_utxo.as_ref())
-            .map(|u| u.value)
+            .map(|u| u.value.to_sat())
             .sum();
 
         // Exactly one output: checked just above.
-        let output_amount = psbt.unsigned_tx.output[0].value;
+        let output_amount = psbt.unsigned_tx.output[0].value.to_sat();
         let fee_amount = total_input.saturating_sub(output_amount);
         let utxos_count = psbt.inputs.len() as u32;
 
@@ -993,18 +987,25 @@ impl BitcoinAddressValidator {
             }
         }
 
-        let final_tx = signing_psbt.extract_tx();
-        let txid = final_tx.txid();
+        // The fee is the caller's: `extract_tx` would refuse a rate it finds absurd.
+        let final_tx = signing_psbt.extract_tx_unchecked_fee_rate();
+        let txid = final_tx.compute_txid();
 
         let electrum_url_owned = electrum_url.to_string();
         run_blocking(
             "Broadcast",
             move || {
-                use bdk::blockchain::Blockchain;
                 let backend = Self::create_electrum_backend(&electrum_url_owned)?;
                 backend
-                    .broadcast(&final_tx)
-                    .map_err(|e| SweepError::SweepFailed(format!("Broadcast failed: {}", e)))
+                    .client()
+                    .transaction_broadcast(&final_tx)
+                    .map(|_| ())
+                    .map_err(|e| {
+                        SweepError::SweepFailed(format!(
+                            "Broadcast failed: Electrum client error: {}",
+                            e
+                        ))
+                    })
             },
             SweepError::SweepFailed,
         )
@@ -1046,10 +1047,7 @@ pub(crate) fn is_already_known_broadcast_error(message: &str) -> bool {
 /// Decode a hex-encoded transaction, validate that it deserializes, and compute
 /// its canonical txid. Returns the raw bytes (for broadcast) alongside the txid.
 ///
-/// Note: within this module the transaction is a `bdk::bitcoin::Transaction`
-/// (bitcoin 0.30), whose canonical-txid method is `.txid()` (the equivalent of
-/// `compute_txid()` in newer bitcoin releases). It returns the txid, never the
-/// witness txid (wtxid).
+/// `compute_txid()` returns the txid, never the witness txid (wtxid).
 pub(crate) fn decode_and_compute_txid(
     serialized_tx: &str,
 ) -> Result<(Vec<u8>, Txid), BroadcastError> {
@@ -1062,7 +1060,7 @@ pub(crate) fn decode_and_compute_txid(
             error_details: format!("Invalid transaction data: {}", e),
         })?;
 
-    let txid = tx.txid();
+    let txid = tx.compute_txid();
     Ok((tx_bytes, txid))
 }
 
@@ -1183,7 +1181,7 @@ pub fn normalize_extended_key(extended_key: &str) -> Result<String, AccountInfoE
     match target_version {
         None => Ok(extended_key.to_string()),
         Some(version) => {
-            let mut decoded = bdk::bitcoin::base58::decode_check(extended_key).map_err(|e| {
+            let mut decoded = bitcoin::base58::decode_check(extended_key).map_err(|e| {
                 AccountInfoError::InvalidExtendedKey {
                     error_details: format!("Base58 decode failed: {:?}", e),
                 }
@@ -1196,7 +1194,7 @@ pub fn normalize_extended_key(extended_key: &str) -> Result<String, AccountInfoE
             }
 
             decoded[0..4].copy_from_slice(&version);
-            Ok(bdk::bitcoin::base58::encode_check(&decoded))
+            Ok(bitcoin::base58::encode_check(&decoded))
         }
     }
 }
@@ -1308,8 +1306,8 @@ pub(crate) fn resolve_wallet_setup(
         }
     })?;
     let account_index = match xpub.child_number {
-        bdk::bitcoin::bip32::ChildNumber::Hardened { index } => index,
-        bdk::bitcoin::bip32::ChildNumber::Normal { index } => index,
+        bitcoin::bip32::ChildNumber::Hardened { index } => index,
+        bitcoin::bip32::ChildNumber::Normal { index } => index,
     };
     let base_path = derive_base_path(account_type, detected_network, account_index);
 
@@ -1361,8 +1359,8 @@ pub(crate) fn onchain_to_bdk_network(network: OnchainNetwork) -> BdkNetwork {
 /// Connect to Electrum and return the raw client.
 pub(crate) fn connect_electrum(
     electrum_url: &str,
-) -> Result<bdk::electrum_client::Client, AccountInfoError> {
-    bdk::electrum_client::Client::new(electrum_url).map_err(|e| AccountInfoError::ElectrumError {
+) -> Result<electrum_client::Client, AccountInfoError> {
+    electrum_client::Client::new(electrum_url).map_err(|e| AccountInfoError::ElectrumError {
         error_details: format!("Failed to connect to Electrum: {}", e),
     })
 }
@@ -1373,7 +1371,7 @@ pub(crate) fn connect_electrum(
 /// and the tip height as u32.
 pub(crate) fn connect_and_get_tip(
     electrum_url: &str,
-) -> Result<(bdk::electrum_client::Client, u32), AccountInfoError> {
+) -> Result<(electrum_client::Client, u32), AccountInfoError> {
     let client = connect_electrum(electrum_url)?;
     let header = client
         .block_headers_subscribe()
@@ -1406,16 +1404,27 @@ where
 ///
 /// Addresses can be derived from the returned wallet without syncing; call
 /// [`sync_wallet`] to populate balances and transaction history.
-pub(crate) fn create_wallet(
+pub(crate) fn create_wallet(setup: &WalletSetup) -> Result<SyncedWallet, AccountInfoError> {
+    wallet_over_scan(setup, ScanResult::default())
+}
+
+/// Create a wallet for `setup` that holds what an earlier sync learned.
+pub(crate) fn wallet_over_scan(
     setup: &WalletSetup,
-) -> Result<Wallet<MemoryDatabase>, AccountInfoError> {
-    Wallet::new(
-        &setup.external_desc,
-        Some(&setup.internal_desc),
-        setup.network,
-        MemoryDatabase::new(),
-    )
-    .map_err(|e| AccountInfoError::WalletError {
+    scan: ScanResult,
+) -> Result<SyncedWallet, AccountInfoError> {
+    let external_desc = setup.external_desc.clone();
+    let internal_desc = setup.internal_desc.clone();
+    let network = setup.network;
+    let make: MakeWallet = std::sync::Arc::new(move || {
+        Wallet::create(external_desc.clone(), internal_desc.clone())
+            .network(network)
+            // The wallet knows the scripts a sync scanned and no others, as on bdk 0.30.
+            .lookahead(0)
+            .create_wallet_no_persist()
+            .map_err(|e| e.to_string())
+    });
+    SyncedWallet::from_scan(make, scan).map_err(|e| AccountInfoError::WalletError {
         error_details: format!("Failed to create wallet: {}", e),
     })
 }
@@ -1425,11 +1434,11 @@ pub(crate) fn create_wallet(
 /// Unlike [`create_and_sync_wallet`], the blockchain is borrowed (not consumed),
 /// so a single connection can be reused across repeated syncs.
 pub(crate) fn sync_wallet(
-    wallet: &Wallet<MemoryDatabase>,
+    wallet: &mut SyncedWallet,
     blockchain: &ElectrumBlockchain,
 ) -> Result<(), AccountInfoError> {
     wallet
-        .sync(blockchain, SyncOptions::default())
+        .sync(blockchain)
         .map_err(|e| AccountInfoError::SyncError {
             error_details: format!("Failed to sync wallet: {}", e),
         })
@@ -1441,11 +1450,11 @@ pub(crate) fn sync_wallet(
 /// before passing it here.
 pub(crate) fn create_and_sync_wallet(
     setup: &WalletSetup,
-    client: bdk::electrum_client::Client,
-) -> Result<Wallet<MemoryDatabase>, AccountInfoError> {
-    let wallet = create_wallet(setup)?;
+    client: electrum_client::Client,
+) -> Result<SyncedWallet, AccountInfoError> {
+    let mut wallet = create_wallet(setup)?;
     let blockchain = ElectrumBlockchain::from(client);
-    sync_wallet(&wallet, &blockchain)?;
+    sync_wallet(&mut wallet, &blockchain)?;
     Ok(wallet)
 }
 
@@ -1454,10 +1463,7 @@ pub(crate) fn create_and_sync_wallet(
 // ============================================================================
 
 /// Map a single BDK TransactionDetails to a HistoryTransaction.
-pub(crate) fn map_bdk_tx_to_history(
-    tx: &bdk::TransactionDetails,
-    tip_height: u32,
-) -> HistoryTransaction {
+pub(crate) fn map_bdk_tx_to_history(tx: &TxDetails, tip_height: u32) -> HistoryTransaction {
     let (direction, amount, net) = classify_tx(tx.sent, tx.received, tx.fee);
 
     let (block_height, timestamp, confirmations) = match tx.confirmation_time.as_ref() {
@@ -1468,17 +1474,17 @@ pub(crate) fn map_bdk_tx_to_history(
         None => (None, None, 0),
     };
 
-    // Fee rate (sat/vB) requires both the fee and the raw transaction (for vsize).
-    let fee_rate = match (tx.fee, tx.transaction.as_ref()) {
-        (Some(fee), Some(raw_tx)) => {
-            let vsize = raw_tx.vsize();
+    // Fee rate (sat/vB) requires the fee.
+    let fee_rate = match tx.fee {
+        Some(fee) => {
+            let vsize = tx.transaction.vsize();
             if vsize > 0 {
                 Some(fee as f64 / vsize as f64)
             } else {
                 None
             }
         }
-        _ => None,
+        None => None,
     };
 
     HistoryTransaction {
@@ -1510,8 +1516,8 @@ pub(crate) fn sort_history_transactions(history: &mut [HistoryTransaction]) {
 /// per-output ownership, fee rate, vsize). Requires `tx.transaction` to be present,
 /// i.e. the tx must come from `list_transactions(true)`.
 pub(crate) fn map_bdk_tx_to_detail(
-    wallet: &Wallet<MemoryDatabase>,
-    tx: &bdk::TransactionDetails,
+    wallet: &SyncedWallet,
+    tx: &TxDetails,
     tip_height: u32,
     wallet_network: BdkNetwork,
 ) -> Result<TransactionDetail, AccountInfoError> {
@@ -1525,12 +1531,7 @@ pub(crate) fn map_bdk_tx_to_detail(
         None => (None, None, 0),
     };
 
-    let raw_tx = tx
-        .transaction
-        .as_ref()
-        .ok_or_else(|| AccountInfoError::WalletError {
-            error_details: format!("Raw transaction data not available for {}", tx.txid),
-        })?;
+    let raw_tx = tx.transaction.as_ref();
 
     let inputs: Vec<TxDetailInput> = raw_tx
         .input
@@ -1551,14 +1552,9 @@ pub(crate) fn map_bdk_tx_to_detail(
             let address = BdkAddress::from_script(&out.script_pubkey, wallet_network)
                 .ok()
                 .map(|a| a.to_string());
-            let is_mine =
-                wallet
-                    .is_mine(&out.script_pubkey)
-                    .map_err(|e| AccountInfoError::WalletError {
-                        error_details: format!("Failed to check script ownership: {}", e),
-                    })?;
+            let is_mine = wallet.is_mine(&out.script_pubkey);
             Ok(TxDetailOutput {
-                value: out.value,
+                value: out.value.to_sat(),
                 script_pubkey: hex::encode(out.script_pubkey.as_bytes()),
                 address,
                 is_mine,
@@ -1566,7 +1562,7 @@ pub(crate) fn map_bdk_tx_to_detail(
         })
         .collect::<Result<Vec<_>, AccountInfoError>>()?;
 
-    let size = u32::try_from(raw_tx.size()).unwrap_or(u32::MAX);
+    let size = u32::try_from(raw_tx.total_size()).unwrap_or(u32::MAX);
     let vsize = u32::try_from(raw_tx.vsize()).unwrap_or(u32::MAX);
     let weight = u32::try_from(raw_tx.weight().to_wu()).unwrap_or(u32::MAX);
     let fee_rate = match tx.fee {
@@ -1822,19 +1818,10 @@ pub async fn get_account_info(
         }
 
         // Extract UTXOs
-        let utxos = wallet
-            .list_unspent()
-            .map_err(|e| AccountInfoError::WalletError {
-                error_details: format!("Failed to list UTXOs: {}", e),
-            })?;
+        let utxos = wallet.list_unspent();
 
         // Get transaction details for confirmation info and coinbase detection
-        let transactions =
-            wallet
-                .list_transactions(true)
-                .map_err(|e| AccountInfoError::WalletError {
-                    error_details: format!("Failed to list transactions: {}", e),
-                })?;
+        let transactions = wallet.list_transactions();
 
         // Map UTXOs to AccountUtxo
         let mut account_utxos: Vec<AccountUtxo> = Vec::new();
@@ -1869,14 +1856,12 @@ pub async fn get_account_info(
                 })
                 .unwrap_or((0, 0));
 
-            let coinbase = tx_detail
-                .and_then(|tx| tx.transaction.as_ref())
-                .map_or(false, |t| t.is_coin_base());
+            let coinbase = tx_detail.map_or(false, |tx| tx.transaction.is_coinbase());
 
             account_utxos.push(AccountUtxo {
                 txid: utxo.outpoint.txid.to_string(),
                 vout: utxo.outpoint.vout,
-                amount: utxo.txout.value,
+                amount: utxo.txout.value.to_sat(),
                 block_height,
                 address: addr_str,
                 path: utxo_path,
@@ -1887,7 +1872,7 @@ pub async fn get_account_info(
             });
         }
 
-        let balance: u64 = utxos.iter().map(|u| u.txout.value).sum();
+        let balance: u64 = utxos.iter().map(|u| u.txout.value.to_sat()).sum();
 
         Ok((
             used_addresses,
@@ -1948,20 +1933,11 @@ pub async fn get_transaction_history(
         let wallet = create_and_sync_wallet(&setup, client)?;
 
         // Balance
-        let bdk_balance = wallet
-            .get_balance()
-            .map_err(|e| AccountInfoError::WalletError {
-                error_details: format!("Failed to get balance: {}", e),
-            })?;
-        let balance: WalletBalance = bdk_balance.into();
+        let balance: WalletBalance = wallet.balance().into();
 
         // Transaction history. `true` includes the raw transaction so
         // map_bdk_tx_to_history can derive fee_rate from the tx vsize.
-        let txs = wallet
-            .list_transactions(true)
-            .map_err(|e| AccountInfoError::WalletError {
-                error_details: format!("Failed to list transactions: {}", e),
-            })?;
+        let txs = wallet.list_transactions();
 
         let mut history: Vec<HistoryTransaction> = txs
             .iter()
@@ -2013,11 +1989,7 @@ pub async fn get_transaction_detail(
         let wallet = create_and_sync_wallet(&setup, client)?;
 
         // Include raw transaction data
-        let txs = wallet
-            .list_transactions(true)
-            .map_err(|e| AccountInfoError::WalletError {
-                error_details: format!("Failed to list transactions: {}", e),
-            })?;
+        let txs = wallet.list_transactions();
 
         let tx = txs.iter().find(|t| t.txid == target_txid).ok_or_else(|| {
             AccountInfoError::TransactionNotFound {
