@@ -11,7 +11,7 @@ use super::{
     history::{canonical_id, timestamp, validate_amount},
     requests::Requests,
     validate_peer, LegacyPaykitPaymentAttempt,
-    LegacyPaykitPaymentOutcome::{Failed, Succeeded},
+    LegacyPaykitPaymentOutcome::{Failed, Succeeded, Unresolved},
 };
 
 /// Bitkit 3.2 showed a request in another currency by its amount in sats.
@@ -24,6 +24,9 @@ struct Event {
     billing_period: Option<Period>,
     /// Only a payment by an Allowance has one.
     allowance_id: Option<IgnoredAny>,
+    /// What tells the payee of the payment. A message without it proves nothing.
+    #[serde(rename = "proof")]
+    _proof: HashMap<String, IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -49,9 +52,9 @@ struct Amount {
     asset: String,
 }
 
-/// Adds what was paid without an attempt, and ends an attempt that has a proof.
-/// Bitkit 3.2 showed a request or period with a proof as paid, whatever the
-/// ledger said.
+/// Adds the payments the ledger lacks. If it has an unresolved attempt for the
+/// same request and period, that one is paid, as its proof says: the attempt
+/// itself may never have gone out.
 pub(super) fn add(
     proofs: Vec<Proof<'_>>,
     received: &Requests<'_>,
@@ -63,6 +66,7 @@ pub(super) fn add(
             attempt.counterparty.clone(),
             attempt.payment_request_id.clone(),
             attempt.period_starts_at.clone(),
+            attempt.period_ends_at.clone(),
         )
     };
     let mut known: HashMap<_, _> = attempts
@@ -78,8 +82,12 @@ pub(super) fn add(
         match known.entry(occasion(&paid)) {
             Entry::Occupied(i) => {
                 let attempt = &mut attempts[*i.get()];
-                if attempt.period_ends_at == paid.period_ends_at {
-                    attempt.outcome = Succeeded;
+                if attempt.outcome == Unresolved {
+                    // The ID stays: a newer copy of the state can have this attempt as succeeded.
+                    *attempt = LegacyPaykitPaymentAttempt {
+                        attempt_id: std::mem::take(&mut attempt.attempt_id),
+                        ..paid
+                    };
                 }
             }
             Entry::Vacant(i) => {
@@ -170,7 +178,7 @@ mod tests {
             period_starts_at: period.map(|p| p.0.into()),
             period_ends_at: period.map(|p| p.1.into()),
             attempt_id: "attempt".into(),
-            amount: "0.0002".into(),
+            amount: "0.0003".into(),
             asset: "btc".into(),
             admitted_at: "2026-06-22T12:00:00Z".into(),
             outcome,
@@ -216,23 +224,24 @@ mod tests {
 
     #[test]
     fn test_legacy_paykit_proof_and_attempt_are_one_payment() {
-        use LegacyPaykitPaymentOutcome::Unresolved;
         let (once, monthly) = (request("0.0002", "btc"), subscription("0.0002", "btc"));
         let june = ("2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z");
         for (request, json, period) in [(once, "null", None), (monthly, JUNE, Some(june))] {
             let proof = proof(FIRST, json);
-            for outcome in [Unresolved, Succeeded] {
-                let paid = paid(&[&request], &[&proof], vec![attempt(period, outcome)]);
-                assert_eq!(ids(&paid), ["attempt"]);
-                assert!(paid[0].outcome == Succeeded && paid[0].is_automatic);
-                assert_eq!(paid[0].admitted_at, "2026-06-22T12:00:00Z");
-            }
+            let with = |attempts| paid(&[&request], &[&proof], attempts);
+            let mut by_hand = with(vec![]);
+            assert_eq!(ids(&by_hand), [FIRST]);
+            assert!(by_hand[0].outcome == Succeeded && !by_hand[0].is_automatic);
+            assert_eq!(by_hand[0].admitted_at, "2026-06-23T08:00:00Z");
             // The payment that went through came after the one that failed.
-            let paid = paid(&[&request], &[&proof], vec![attempt(period, Failed)]);
-            assert_eq!(ids(&paid), ["attempt", FIRST]);
-            assert!(paid[0].outcome == Failed && paid[1].outcome == Succeeded);
-            assert_eq!(paid[1].admitted_at, "2026-06-23T08:00:00Z");
-            assert!(!paid[1].is_automatic);
+            let again = with(vec![attempt(period, Failed)]);
+            assert_eq!(ids(&again), ["attempt", FIRST]);
+            assert!(again[0].outcome == Failed && again[1..] == by_hand[..]);
+            let done = with(vec![attempt(period, Succeeded)]);
+            assert!(done == [attempt(period, Succeeded)]);
+            // An Allowance's attempt that never went out, and then the payment by hand.
+            by_hand[0].attempt_id = "attempt".into();
+            assert!(with(vec![attempt(period, Unresolved)]) == by_hand);
         }
     }
 
@@ -240,18 +249,27 @@ mod tests {
     fn test_legacy_paykit_each_period_is_one_payment() {
         let request = subscription("0.0002", "btc");
         let (june, again, july) = (proof(FIRST, JUNE), proof(SECOND, JUNE), proof(SECOND, JULY));
-        let pending = attempt(
-            Some(("2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z")),
-            LegacyPaykitPaymentOutcome::Unresolved,
-        );
         assert_eq!(
             ids(&paid(&[&request], &[&june, &july], vec![])),
             [FIRST, SECOND]
         );
         assert_eq!(ids(&paid(&[&request], &[&june, &again], vec![])), [FIRST]);
-        let beside = paid(&[&request], &[&july], vec![pending]);
-        assert_eq!(ids(&beside), ["attempt", SECOND]);
-        assert!(beside[0].outcome == LegacyPaykitPaymentOutcome::Unresolved);
+        let open = |starts_at, ends_at| attempt(Some((starts_at, ends_at)), Unresolved);
+        let of_june = || open("2026-06-01T00:00:00Z", "2026-07-01T00:00:00Z");
+        let of_july = || open("2026-07-01T00:00:00Z", "2026-08-01T00:00:00Z");
+        let of_a_week = || open("2026-07-01T00:00:00Z", "2026-07-08T00:00:00Z");
+        // Both ends count, in whichever order the attempts come.
+        for (attempts, expected) in [
+            (vec![of_june()], [Unresolved, Succeeded]),
+            (vec![of_a_week()], [Unresolved, Succeeded]),
+            (vec![of_a_week(), of_july()], [Unresolved, Succeeded]),
+            (vec![of_july(), of_a_week()], [Succeeded, Unresolved]),
+        ] {
+            let paid = paid(&[&request], &[&july], attempts);
+            assert!(paid.iter().map(|a| &a.outcome).eq(&expected));
+            let paid = paid.iter().find(|a| a.outcome == Succeeded).unwrap();
+            assert_eq!(paid.period_ends_at.as_deref(), Some("2026-08-01T00:00:00Z"));
+        }
     }
 
     #[test]
@@ -283,6 +301,8 @@ mod tests {
             proof(FIRST, r#""June""#),
             proof(FIRST, &reversed),
             proof(FIRST, JUNE).replace(REQUEST, "aaaabbbb-1111-4222-8333-000000000002"),
+            proof(FIRST, JUNE).replace(r#","proof":{}"#, ""),
+            proof(FIRST, JUNE).replace("{}", "null"),
         ] {
             let paid = paid(&[&monthly], &[&unclear, &clear], vec![]);
             assert_eq!(ids(&paid), [SECOND], "{unclear}");
@@ -298,16 +318,9 @@ mod tests {
             assert!(paid(requests, &[&clear], vec![]).is_empty(), "{requests:?}");
         }
         assert!(paid_to(OTHER, &[&monthly], &[&clear], vec![]).is_empty());
-        // An attempt stays as it was without its request, and for another period.
-        for (requests, ends_at) in [
-            (&[][..], "2026-08-01T00:00:00Z"),
-            (&[&*monthly], "2026-07-08T00:00:00Z"),
-        ] {
-            let period = Some(("2026-07-01T00:00:00Z", ends_at));
-            let pending = attempt(period, LegacyPaykitPaymentOutcome::Unresolved);
-            let left = paid(requests, &[&clear], vec![pending]);
-            assert_eq!(ids(&left), ["attempt"]);
-            assert!(left[0].outcome == LegacyPaykitPaymentOutcome::Unresolved);
-        }
+        // An attempt stays as it was when the request for the proof is missing.
+        let period = Some(("2026-07-01T00:00:00Z", "2026-08-01T00:00:00Z"));
+        let left = paid(&[], &[&clear], vec![attempt(period, Unresolved)]);
+        assert!(left == [attempt(period, Unresolved)]);
     }
 }

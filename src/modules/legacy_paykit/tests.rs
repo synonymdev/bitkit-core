@@ -101,22 +101,52 @@ pub(super) fn assert_history(backup: &LegacyPaykitBackup) {
         .payment_attempts
         .iter()
         .map(|a| {
-            let request = a.payment_request_id.rsplit('0').next().unwrap();
-            let month = a.period_starts_at.as_deref().map(|at| &at[..7]);
-            (request, month, a.is_automatic, a.note.as_deref())
+            let (starts_at, ends_at) = (&a.period_starts_at, &a.period_ends_at);
+            let period = starts_at.as_deref().zip(ends_at.as_deref());
+            assert_eq!(starts_at.is_some(), ends_at.is_some());
+            let request = a.payment_request_id.as_str();
+            (request, period, a.is_automatic, a.note.as_deref())
         })
         .collect();
+    let gym = "aaaabbbb-1111-4222-8333-000000000007";
+    let coffee = "aaaabbbb-1111-4222-8333-000000000003";
+    let [february, march, april, may] = [
+        "2026-02-01T00:00:00Z",
+        "2026-03-01T00:00:00Z",
+        "2026-04-01T00:00:00Z",
+        "2026-05-01T00:00:00Z",
+    ];
+    let [june, july, august] = [
+        "2026-06-01T00:00:00Z",
+        "2026-07-01T00:00:00Z",
+        "2026-08-01T00:00:00Z",
+    ];
     assert_eq!(
         attempts,
         [
-            ("1", None, false, Some("Lunch last week")),
-            ("2", None, false, None),
-            ("3", Some("2026-06"), true, Some("Coffee club")),
-            ("8", Some("2026-02"), false, Some("Magazine")),
-            ("7", Some("2026-03"), false, Some("Gym")),
-            ("7", Some("2026-04"), false, Some("Gym")),
-            ("6", None, false, Some("Old bill")),
-            ("3", Some("2026-07"), false, Some("Coffee club")),
+            (
+                "aaaabbbb-1111-4222-8333-000000000001",
+                None,
+                false,
+                Some("Lunch last week")
+            ),
+            ("aaaabbbb-1111-4222-8333-000000000002", None, false, None),
+            (coffee, Some((june, july)), true, Some("Coffee club")),
+            (
+                "aaaabbbb-1111-4222-8333-000000000008",
+                Some((february, march)),
+                false,
+                Some("Magazine")
+            ),
+            (gym, Some((march, april)), false, Some("Gym")),
+            (gym, Some((april, may)), false, Some("Gym")),
+            (
+                "aaaabbbb-1111-4222-8333-000000000006",
+                None,
+                false,
+                Some("Old bill")
+            ),
+            (coffee, Some((july, august)), false, Some("Coffee club")),
         ]
     );
     let paid: Vec<_> = backup.payment_attempts[3..]
@@ -124,12 +154,8 @@ pub(super) fn assert_history(backup: &LegacyPaykitBackup) {
         .map(|a| {
             assert!(matches!(a.outcome, LegacyPaykitPaymentOutcome::Succeeded));
             assert_eq!(a.counterparty, backup.payment_attempts[0].counterparty);
-            let id = a
-                .attempt_id
-                .strip_prefix("bbbbcccc-1111-4222-8333-0000000000");
-            let ends_at = a.period_ends_at.as_deref();
             let amount = (a.amount.as_str(), a.asset.as_str());
-            (id.unwrap(), ends_at, amount, a.admitted_at.as_str())
+            (a.attempt_id.as_str(), amount, a.admitted_at.as_str())
         })
         .collect();
     let price = ("0.0002", "btc");
@@ -138,27 +164,27 @@ pub(super) fn assert_history(backup: &LegacyPaykitBackup) {
         paid,
         [
             (
-                "82",
-                Some("2026-03-01T00:00:00Z"),
+                "bbbbcccc-1111-4222-8333-000000000082",
                 price,
                 "2026-02-03T09:30:00Z"
             ),
             (
-                "72",
-                Some("2026-04-01T00:00:00Z"),
+                "bbbbcccc-1111-4222-8333-000000000072",
                 price,
                 "2026-03-03T09:30:00Z"
             ),
             (
-                "73",
-                Some("2026-05-01T00:00:00Z"),
+                "bbbbcccc-1111-4222-8333-000000000073",
                 price,
                 "2026-04-04T09:30:00Z"
             ),
-            ("62", None, ("5.00", "usd"), "2026-04-11T09:30:00Z"),
             (
-                "33",
-                Some("2026-08-01T00:00:00Z"),
+                "bbbbcccc-1111-4222-8333-000000000062",
+                ("5.00", "usd"),
+                "2026-04-11T09:30:00Z"
+            ),
+            (
+                "bbbbcccc-1111-4222-8333-000000000033",
                 price,
                 "2026-07-06T09:30:00Z"
             ),
@@ -222,7 +248,7 @@ fn test_legacy_paykit_malformed_request_has_no_note() {
 }
 
 #[test]
-fn test_legacy_paykit_counts_the_proofs_that_bitkit_3_2_counted() {
+fn test_legacy_paykit_leaves_out_invalid_and_replaced_proofs() {
     let bytes = hex::decode(NOTES).unwrap();
     let proof = b"bbbbcccc-1111-4222-8333-000000000062";
     let start = bytes.windows(proof.len()).position(|w| w == proof).unwrap();
@@ -237,19 +263,57 @@ fn test_legacy_paykit_counts_the_proofs_that_bitkit_3_2_counted() {
         let mut bytes = bytes.clone();
         bytes[at..at + value.len()].copy_from_slice(value);
         let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into());
-        backup.unwrap().payment_attempts.len()
+        backup.unwrap().payment_attempts
     };
+    let all = || payments_with(status, &[5]);
+    let mut others = all();
+    others.retain(|a| a.attempt_id.as_bytes() != proof);
+    assert_eq!(others.len() + 1, all().len());
     // It was paid before the first try to send it.
-    for sent in [0, 1, 2, 3, 5] {
-        assert_eq!(payments_with(status, &[sent]), 8, "{sent}");
+    for sent in [0, 1, 2, 3] {
+        assert!(payments_with(status, &[sent]) == all(), "{sent}");
     }
     for void in [4, 6] {
-        assert_eq!(payments_with(status, &[void]), 7, "{void}");
+        assert!(payments_with(status, &[void]) == others, "{void}");
     }
-    assert_eq!(payments_with(before.unwrap() + 1, b"server"), 7);
+    assert!(payments_with(before.unwrap() + 1, b"server") == others);
     // One that can't be read changes nothing else.
-    assert_eq!(payments_with(start, b"no ID"), 7);
-    assert_eq!(payments_with(start + proof.len(), b" "), 7);
+    assert!(payments_with(start, b"no ID") == others);
+    assert!(payments_with(start + proof.len(), b" ") == others);
+}
+
+/// The apps save the payments by ID and can read two copies of the state: an
+/// older one, which has the proof but not yet the outcome, and a newer one.
+#[test]
+fn test_legacy_paykit_payment_has_the_same_id_in_two_copies() {
+    let bytes = hex::decode(NOTES).unwrap();
+    let read = |bytes: &[u8]| {
+        let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into());
+        backup.unwrap().payment_attempts
+    };
+    let newer = read(&bytes);
+    // One paid by hand, and one an Allowance paid.
+    for (index, is_automatic) in [(0, false), (2, true)] {
+        let id = newer[index].attempt_id.as_bytes();
+        let start = bytes.windows(id.len()).position(|w| w == id).unwrap() + id.len();
+        // The status follows the time.
+        let status = start + bytes[start..].iter().position(|b| *b == b'Z').unwrap() + 1;
+        assert_eq!(bytes[status], 3);
+        let mut older = bytes.clone();
+        older[status] = 2;
+        let older = read(&older);
+        let ids = |payments: &[LegacyPaykitPaymentAttempt]| -> Vec<_> {
+            payments.iter().map(|a| a.attempt_id.clone()).collect()
+        };
+        assert_eq!(ids(&older), ids(&newer));
+        let paid = &older[index];
+        assert!(matches!(
+            paid.outcome,
+            LegacyPaykitPaymentOutcome::Succeeded
+        ));
+        assert_eq!(paid.admitted_at, "2026-06-22T09:30:00Z");
+        assert_eq!(paid.is_automatic, is_automatic);
+    }
 }
 
 fn modified_backup(

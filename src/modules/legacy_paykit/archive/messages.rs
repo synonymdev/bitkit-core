@@ -77,7 +77,7 @@ where
 impl<'a> From<Outbound<'a>> for Message<'a> {
     fn from(message: Outbound<'a>) -> Self {
         let Outbound { peer, json, .. } = message;
-        // Bitkit 3.2 didn't count these two either.
+        // Bitkit 3.2 had set these aside.
         let is_void = matches!(
             message.status,
             OutboundStatus::Invalid | OutboundStatus::Superseded
