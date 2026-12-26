@@ -1,6 +1,8 @@
 use bdk_wallet::KeychainKind;
 use serde::{Deserialize, Serialize};
 
+use crate::modules::activity::{TxInput, TxOutput};
+
 /// Highest BIP 44 account index.
 pub const MAX_ONCHAIN_WALLET_ACCOUNT_INDEX: u32 = (1 << 31) - 1;
 
@@ -213,7 +215,9 @@ pub struct OnchainWalletStatus {
 }
 
 /// A fee rate in satoshis per 1000 weight units. 1 sat/vB is 250.
-#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    uniffi::Record, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
+)]
 pub struct OnchainFeeRate {
     pub sat_per_kwu: u64,
 }
@@ -360,4 +364,70 @@ pub struct OnchainFeeEstimate {
     pub target_blocks: u32,
     /// `None` when the server has no estimate for the target.
     pub fee_rate: Option<OnchainFeeRate>,
+}
+
+/// A transaction as an event carries it: what an activity needs, taken when the event was
+/// made, so that handling the event later does not depend on what the wallet holds then.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnchainEventTransaction {
+    /// Received minus sent, over the accounts the app has. Negative for a payment, fee
+    /// included.
+    pub amount_sats: i64,
+    /// Known when the wallet knows every input's previous output.
+    pub fee_sats: Option<u64>,
+    pub fee_rate: Option<OnchainFeeRate>,
+    /// For an incoming payment the wallet's address it pays, for an outgoing one the first
+    /// address that is not the wallet's.
+    pub address: Option<String>,
+    /// When the wallet first saw the transaction unconfirmed, or else when the event was
+    /// made, in seconds.
+    pub first_seen: u64,
+    pub inputs: Vec<TxInput>,
+    pub outputs: Vec<TxOutput>,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OnchainWalletEventKind {
+    /// The transaction is in the wallet's list, unconfirmed: a new one, or one that was
+    /// evicted and is back.
+    Received {
+        transaction: OnchainEventTransaction,
+    },
+    /// The transaction is in a block: for the first time, or in another block than before.
+    Confirmed {
+        transaction: OnchainEventTransaction,
+        block_hash: String,
+        block_height: u32,
+        /// The block's time, in seconds.
+        block_time: u64,
+    },
+    /// The transaction left the list, and `conflicts` are the listed transactions that spend
+    /// one of its inputs.
+    ///
+    /// Also told for the transaction a new fee bump of this wallet replaces when that one
+    /// had left the list before, as a dropped one whose `Evicted` was told: `conflicts` is
+    /// the bump.
+    Replaced { conflicts: Vec<String> },
+    /// The transaction was confirmed and is unconfirmed again.
+    Reorged,
+    /// The transaction left the list and nothing listed spends its inputs.
+    Evicted,
+}
+
+/// A change to the wallet's list of transactions, kept in the store until
+/// `acknowledge_events` names its id.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OnchainWalletEvent {
+    /// Rises with every event of a store and is never used twice.
+    #[serde(skip)]
+    pub id: u64,
+    pub txid: String,
+    /// The app's own doing, which it need not announce: a transaction this wallet made,
+    /// also when a sync finds it again after it was dropped, a transaction replaced only
+    /// by ones this wallet made, or a dropped one the app dismissed.
+    pub own: bool,
+    /// Found by a full scan, so it can be old: the app builds its activity from it and
+    /// does not announce it.
+    pub history: bool,
+    pub kind: OnchainWalletEventKind,
 }

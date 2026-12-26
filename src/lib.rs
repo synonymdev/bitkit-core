@@ -104,12 +104,13 @@ pub use modules::onchain;
 pub use modules::onchain_wallet::{
     onchain_wallet_delete_store, OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType,
     OnchainAddressTypeBalance, OnchainBroadcastKind, OnchainBroadcastRejection,
-    OnchainBroadcastState, OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate,
-    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainRebroadcastResult,
-    OnchainSendAllQuote, OnchainSendResult, OnchainSyncKind, OnchainSyncResult, OnchainWallet,
-    OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig,
-    OnchainWalletError, OnchainWalletStatus, OnchainWalletTransaction, OnchainWalletUtxo,
-    PreparedOnchainSend,
+    OnchainBroadcastState, OnchainCoinSelectionAlgorithm, OnchainEventTransaction,
+    OnchainFeeEstimate, OnchainFeeRate, OnchainKeychainKind, OnchainOutPoint,
+    OnchainPendingBroadcast, OnchainRebroadcastResult, OnchainSendAllQuote, OnchainSendResult,
+    OnchainSyncKind, OnchainSyncResult, OnchainWallet, OnchainWalletAccount,
+    OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletError,
+    OnchainWalletEvent, OnchainWalletEventKind, OnchainWalletStatus, OnchainWalletTransaction,
+    OnchainWalletUtxo, PreparedOnchainSend,
 };
 pub use modules::paykit_route::{
     PaykitAmount, PaykitBalance, PaykitEndpoint, PaykitEndpointFilter, PaykitEndpointSkip,
@@ -674,6 +675,25 @@ pub fn upsert_onchain_activity_preserving_fee_rate(
             error_details: "Database not initialized. Call init_db first.".to_string(),
         })?;
     db.upsert_onchain_activity_preserving_fee_rate(&activity)
+}
+
+/// Applies events read from `OnchainWallet::list_pending_events` to the on-chain activities
+/// of `wallet_id`, in order and in one transaction, and returns the ids of the activities it
+/// created. Applying the same events again changes nothing more, so acknowledge them after
+/// this returned.
+#[uniffi::export]
+pub fn apply_onchain_wallet_events(
+    wallet_id: String,
+    events: Vec<OnchainWalletEvent>,
+) -> Result<Vec<String>, ActivityError> {
+    let mut guard = get_activity_db()?;
+    let db = guard
+        .activity_db
+        .as_mut()
+        .ok_or(ActivityError::ConnectionError {
+            error_details: "Database not initialized. Call init_db first.".to_string(),
+        })?;
+    db.apply_onchain_wallet_events(&wallet_id, &events)
 }
 
 #[uniffi::export]

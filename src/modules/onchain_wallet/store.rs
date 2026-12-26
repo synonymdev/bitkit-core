@@ -1,6 +1,6 @@
 //! The wallet's SQLite file: one row of metadata, the loaded accounts, each account's BDK
-//! change sets, appended as JSON and merged on load, and the transactions the wallet
-//! broadcast that are not confirmed yet.
+//! change sets, appended as JSON and merged on load, the transactions the wallet
+//! broadcast that are not confirmed yet, and the events the app has not acknowledged.
 //!
 //! Change sets and broadcasts hold public data only (public descriptors, signed
 //! transactions, indexes). Nothing here ever receives a mnemonic, seed or private key.
@@ -22,6 +22,7 @@ use rusqlite::{params, Connection, ErrorCode, OptionalExtension, TransactionBeha
 use super::errors::OnchainWalletError;
 use super::types::{
     OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
+    OnchainWalletEvent,
 };
 use crate::ffi_guard::lock_or_recover;
 
@@ -30,10 +31,10 @@ pub(super) const STORE_FILE_NAME: &str = "onchain_wallet.sqlite";
 /// Version of the schema below, kept in `PRAGMA user_version`. A later version adds a
 /// migration step in [`Store::migrate`]; a store with a higher version is refused.
 ///
-/// Versions 1 and 2 were schemas of builds from before the first release. No release
+/// Versions 1 to 3 were schemas of builds from before the first release. No release
 /// wrote them and nothing migrates them: such a store is refused as corrupt, and the app
 /// deletes it and scans again.
-pub(super) const SCHEMA_VERSION: u32 = 3;
+pub(super) const SCHEMA_VERSION: u32 = 4;
 
 /// Rows of one account above which a load rewrites them as one.
 const COMPACT_ROWS_ON_LOAD: usize = 32;
@@ -71,6 +72,10 @@ const SCHEMA: &str = "
         attempts INTEGER NOT NULL,
         payments TEXT NOT NULL,
         missed_at INTEGER
+    );
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        data TEXT NOT NULL
     );
 ";
 
@@ -337,7 +342,7 @@ impl Store {
         if version > SCHEMA_VERSION {
             return Err(OnchainWalletError::StoreUnsupportedVersion { found: version });
         }
-        // Versions 1 and 2: see `SCHEMA_VERSION`.
+        // Versions 1 to 3: see `SCHEMA_VERSION`.
         if version != 0 && version < SCHEMA_VERSION {
             return Err(OnchainWalletError::corrupt(
                 "the store was written by a development version of this library",
@@ -561,24 +566,31 @@ impl Store {
                 side_writes: side_writes.to_vec(),
             }],
             &[],
+            &[],
         )
     }
 
-    /// Appends each account's change set, applies its side writes and applies
-    /// `broadcasts`, all in one transaction: after a crash either every part is stored or
-    /// none is. This is the only write of change sets, side writes and broadcasts.
+    /// Appends each account's change set, applies its side writes, applies `broadcasts`
+    /// and appends `events`, all in one transaction: after a crash either every part is
+    /// stored or none is. This is the only write of change sets, side writes, broadcasts
+    /// and events.
     pub(super) fn write_batch(
         &self,
         accounts: &[AccountWrite],
         broadcasts: &[BroadcastWrite],
+        events: &[OnchainWalletEvent],
     ) -> Result<(), OnchainWalletError> {
         let nothing = accounts
             .iter()
             .all(|account| account.changeset.is_none() && account.side_writes.is_empty());
-        if nothing && broadcasts.is_empty() {
+        if nothing && broadcasts.is_empty() && events.is_empty() {
             return Ok(());
         }
         self.check_writable()?;
+        let events = events
+            .iter()
+            .map(|event| serde_json::to_string(event).map_err(OnchainWalletError::persistence))
+            .collect::<Result<Vec<String>, _>>()?;
         let mut encoded = Vec::with_capacity(accounts.len());
         for account in accounts {
             let data = match &account.changeset {
@@ -659,12 +671,50 @@ impl Store {
                 }
             }
         }
+        for data in events {
+            tx.execute("INSERT INTO events (data) VALUES (?1)", params![data])
+                .map_err(sql_error)?;
+        }
         #[cfg(test)]
         if self.fail_commits.load(std::sync::atomic::Ordering::SeqCst) {
             // Dropping the transaction rolls it back, as a crash before the commit would.
             return Err(OnchainWalletError::persistence("commit failed (test)"));
         }
         tx.commit().map_err(sql_error)
+    }
+
+    /// The oldest `limit` events that are not acknowledged, oldest first.
+    pub(super) fn pending_events(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<OnchainWalletEvent>, OnchainWalletError> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT id, data FROM events ORDER BY id LIMIT ?1")
+            .map_err(sql_error)?;
+        let mut query = statement.query([limit]).map_err(sql_error)?;
+        let mut events = Vec::new();
+        while let Some(row) = query.next().map_err(sql_error)? {
+            let id: i64 = row.get(0).map_err(sql_error)?;
+            let data: String = row.get(1).map_err(sql_error)?;
+            let bad = || OnchainWalletError::corrupt("unreadable stored event");
+            let mut event: OnchainWalletEvent = serde_json::from_str(&data).map_err(|_| bad())?;
+            event.id = u64::try_from(id).map_err(|_| bad())?;
+            events.push(event);
+        }
+        Ok(events)
+    }
+
+    /// Deletes the events up to `up_to_id`. One that is not there is not an error.
+    pub(super) fn acknowledge_events(&self, up_to_id: u64) -> Result<(), OnchainWalletError> {
+        self.check_writable()?;
+        self.connection()
+            .execute(
+                "DELETE FROM events WHERE id <= ?1",
+                [i64::try_from(up_to_id).unwrap_or(i64::MAX)],
+            )
+            .map(|_| ())
+            .map_err(sql_error)
     }
 
     /// The stored broadcasts that are tracked, oldest first.

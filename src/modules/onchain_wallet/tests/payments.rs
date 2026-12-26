@@ -12,7 +12,8 @@
 //! Three more checks run inside the histories: after quiet syncs the list says what the
 //! server has, and a settled payment leaves a new send to its address alone; an app that
 //! does what each error says gets its payment out; and at the end no payment has two
-//! confirmed transactions and no two of its transactions can both confirm.
+//! confirmed transactions and no two of its transactions can both confirm. And after
+//! every step the stored events, applied to the list the app had, give the wallet's list.
 //!
 //! The histories send, name coins, send everything, make children, prepare sends and
 //! fee bumps, await answers while other calls run, stop the wallet during a broadcast,
@@ -27,6 +28,7 @@ use bitcoin::{ScriptBuf, Transaction, Txid};
 use super::super::errors::OnchainWalletError;
 use super::super::types::*;
 use super::super::wallet::{OnchainWallet, PreparedOnchainSend};
+use super::events::take_events;
 use super::send::*;
 use super::support::*;
 
@@ -35,7 +37,7 @@ use OnchainBroadcastRejection as Rejection;
 
 // ── What the histories reach ────────────────────────────────────────────
 
-const NAMES: [&str; 37] = [
+const NAMES: [&str; 42] = [
     "histories",
     "steps",
     "new_payment_ok",
@@ -73,8 +75,13 @@ const NAMES: [&str; 37] = [
     "max_versions_of_one_payment",
     "partly_answered_syncs",
     "synced_again_at_once",
+    "events_told",
+    "events_replaced",
+    "events_evicted",
+    "event_checks",
+    "events_kept_over_a_restart",
 ];
-static COUNTS: [AtomicU64; 37] = [const { AtomicU64::new(0) }; 37];
+static COUNTS: [AtomicU64; 42] = [const { AtomicU64::new(0) }; 42];
 
 fn count(name: &str) {
     count_by(name, 1);
@@ -512,6 +519,11 @@ struct Run {
     options: Options,
     blocks: usize,
     funded_tip: u32,
+    /// The list an app has that only applied the wallet's events: each transaction with
+    /// the height it is confirmed at.
+    told: HashMap<String, Option<u32>>,
+    /// The Taproot type is off the monitored ones.
+    away: bool,
 }
 
 impl Run {
@@ -618,10 +630,30 @@ impl Run {
     /// the wallet opens without the Taproot account: with `apart` it stays unloaded for a
     /// while first, and it is loaded again before the history goes on.
     async fn reopen(&mut self, step: usize, apart: bool) {
-        let old = std::mem::replace(&mut self.wallet, open(self.dir.path(), &self.chain));
+        // The same accounts as before the restart: the events go on where they were, and
+        // what the app applied before must still give the list afterwards.
+        let same_accounts = !apart && !self.away;
+        let mut config = config(OnchainAddressType::NativeSegwit);
+        if same_accounts {
+            config.address_types_to_monitor = vec![Taproot];
+        }
+        let opened = open_with(
+            self.dir.path(),
+            &self.chain,
+            MNEMONIC,
+            bitcoin::Network::Regtest,
+            config,
+        )
+        .unwrap();
+        let old = std::mem::replace(&mut self.wallet, opened);
         drop(old);
         self.tune();
         self.model.streak.clear();
+        if same_accounts {
+            count("events_kept_over_a_restart");
+            return;
+        }
+        self.start_events_over().await;
         if apart {
             count("opened_without_a_type");
             self.unloaded(step).await;
@@ -638,6 +670,83 @@ impl Run {
             .add_address_type_to_monitor(Taproot)
             .await
             .unwrap();
+        self.away = false;
+        self.start_events_over().await;
+    }
+
+    async fn wallet_list(&self) -> HashMap<String, Option<u32>> {
+        let listed = self.wallet.clone().list_transactions().await;
+        listed
+            .unwrap_or_default()
+            .into_iter()
+            .map(|tx| (tx.txid, tx.confirmation_height))
+            .collect()
+    }
+
+    /// The accounts the app sees changed, which changes the list and tells nothing: the
+    /// app reads the list again.
+    async fn start_events_over(&mut self) {
+        if self.wallet.clone().list_pending_events(1).await.is_ok() {
+            take_events(&self.wallet).await;
+        }
+        self.told = self.wallet_list().await;
+    }
+
+    /// Applies the events stored since the last step. When nothing waits for a write or
+    /// an answer, the result is the wallet's list.
+    async fn check_events(&mut self) -> Result<(), String> {
+        if self.wallet.clone().list_pending_events(1).await.is_err() {
+            return Ok(());
+        }
+        for event in take_events(&self.wallet).await {
+            count("events_told");
+            match event.kind {
+                OnchainWalletEventKind::Received { .. } => {
+                    self.told.insert(event.txid, None);
+                }
+                OnchainWalletEventKind::Confirmed { block_height, .. } => {
+                    self.told.insert(event.txid, Some(block_height));
+                }
+                OnchainWalletEventKind::Reorged => {
+                    if self.told.insert(event.txid.clone(), None).is_none() {
+                        return Err(format!("reorged {} was never told", event.txid));
+                    }
+                }
+                OnchainWalletEventKind::Replaced { conflicts } => {
+                    count("events_replaced");
+                    if let Some(missing) = conflicts.iter().find(|c| !self.told.contains_key(*c)) {
+                        return Err(format!("{} replaced by untold {missing}", event.txid));
+                    }
+                    self.told.remove(&event.txid);
+                }
+                OnchainWalletEventKind::Evicted => {
+                    count("events_evicted");
+                    self.told.remove(&event.txid);
+                }
+            }
+        }
+        if self.wallet.events_wait_for_test() {
+            return Ok(());
+        }
+        count("event_checks");
+        let listed = self.wallet_list().await;
+        if listed != self.told {
+            let differ = |a: &HashMap<String, Option<u32>>, b: &HashMap<String, Option<u32>>| {
+                let mut lines: Vec<String> = a
+                    .iter()
+                    .filter(|(txid, height)| b.get(*txid) != Some(height))
+                    .map(|(txid, height)| format!("{}:{height:?}", &txid[..8]))
+                    .collect();
+                lines.sort();
+                lines.join(" ")
+            };
+            return Err(format!(
+                "the events do not give the list: listed [{}], told [{}]",
+                differ(&listed, &self.told),
+                differ(&self.told, &listed)
+            ));
+        }
+        Ok(())
     }
 
     /// While no loaded account knows the Taproot transactions: the server loses some,
@@ -900,7 +1009,7 @@ impl Run {
         let answered = rough.then(|| self.rough.below(4));
         *self.chain.lookups_before_failure.lock().unwrap() = answered;
         self.chain.lookups.lock().unwrap().clear();
-        let before: HashSet<String> = listed(&self.wallet).await.into_iter().collect();
+        let before = self.wallet.counted_for_test();
         let synced = self.wallet.clone().sync().await;
         *self.chain.lookups_before_failure.lock().unwrap() = None;
         let asked = self.chain.lookups.lock().unwrap().len();
@@ -916,13 +1025,17 @@ impl Run {
         // A sync brings no transaction into the wallet that the server does not have: one
         // that counts again because its replacement was dropped is taken out in the same
         // sync. While a send waits for its answer, that send's transaction may come in.
+        // One that a turned-off account counted all along was in the wallet before: it can
+        // come into the list when what stood in front of it in the other accounts is lost.
         if synced.is_ok() && note != "meanwhile" && self.broken.is_none() {
             for txid in listed(&self.wallet).await {
                 let Ok(parsed) = txid.parse::<Txid>() else {
                     continue;
                 };
                 let on_server = self.chain.has_tx(parsed) || self.chain.is_confirmed(parsed);
-                if !before.contains(&txid) && self.model.by_txid.contains_key(&parsed) && !on_server
+                if !before.contains(&parsed)
+                    && self.model.by_txid.contains_key(&parsed)
+                    && !on_server
                 {
                     self.broken = Some(format!(
                         "SYNC: the {note} sync brought {} into the wallet, which the server \
@@ -1262,6 +1375,8 @@ impl Run {
                     .push(format!("{step} the Taproot type is removed -> {removed:?}"));
                 if removed.is_ok() {
                     count("type_removed");
+                    self.away = true;
+                    self.start_events_over().await;
                     self.unloaded(step).await;
                     self.load().await;
                     self.sync(true, "loaded").await;
@@ -1919,6 +2034,8 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
         options,
         blocks: 0,
         funded_tip,
+        told: HashMap::new(),
+        away: false,
     };
     run.tune();
     count("histories");
@@ -1931,11 +2048,16 @@ async fn history(seed: u64, options: Options, log: &mut Vec<String>) -> Result<(
             .await
             .unwrap();
         count("started_away");
+        run.away = true;
     }
+    run.start_events_over().await;
     let mut outcome = Ok(());
     for step in 0..options.steps {
         count("steps");
         outcome = run.step(step).await;
+        if outcome.is_ok() {
+            outcome = run.check_events().await;
+        }
         if let (Ok(()), Some(broken)) = (&outcome, run.broken.take()) {
             outcome = Err(broken);
         }
@@ -2059,6 +2181,11 @@ async fn no_history_pays_a_payment_twice_3() {
         ("settled_addresses_quoted", 20),
         ("partly_answered_syncs", 20),
         ("synced_again_at_once", 20),
+        ("events_told", 200),
+        ("events_replaced", 10),
+        ("events_evicted", 30),
+        ("event_checks", 1_000),
+        ("events_kept_over_a_restart", 10),
     ] {
         assert!(reached_of(name) >= least, "{name}: {}", reached());
     }
@@ -2083,7 +2210,9 @@ async fn no_history_pays_a_payment_twice_3() {
 ///   was lost;
 /// - 960225, 960774: no fault of the wallet. A dismissed payment that a server listed again
 ///   was bumped, and the check asked the bump to share a coin with the payment made after
-///   the dismissal.
+///   the dismissal;
+/// - 906030: no fault of the wallet. A payment only a turned-off account counted came
+///   into the list, and the check took it for a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_histories_that_found_something_hold() {
     let as_found = Options {
@@ -2101,7 +2230,7 @@ async fn the_histories_that_found_something_hold() {
         ..PROMISED
     };
     histories(720_044, 1, as_found).await;
-    for seed in [604_033, 960_437, 960_225, 960_774] {
+    for seed in [604_033, 960_437, 960_225, 960_774, 906_030] {
         histories(seed, 1, PROMISED).await;
     }
 }
