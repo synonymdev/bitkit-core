@@ -8,6 +8,8 @@ use serde::{
 use super::{Discard, Timestamp};
 
 const REQUEST: &str = "paykit.payment_request";
+const PROOF: &str = "paykit.payment_proof";
+const APP: &str = "bitkit";
 
 /// A payment request as it was sent or received. It borrows from the state.
 pub struct Request<'a> {
@@ -15,22 +17,44 @@ pub struct Request<'a> {
     pub json: &'a str,
 }
 
-/// The payment requests among the messages. The others are read one at a time
-/// and dropped, like the rows of a [`Discard`].
-pub struct Requests<'a, T>(pub Vec<Request<'a>>, PhantomData<T>);
+/// What this wallet sent to a payee once it had paid.
+pub struct Proof<'a> {
+    pub peer: &'a str,
+    pub json: &'a str,
+    /// When it was written, however often it was sent.
+    pub created_at: Timestamp,
+}
 
-impl<'de: 'a, 'a, T> Deserialize<'de> for Requests<'a, T>
+pub enum Message<'a> {
+    Request(Request<'a>),
+    Proof(Proof<'a>),
+    Other,
+}
+
+/// The payment requests among the messages, and the proofs this wallet sent.
+/// The others are read one at a time and dropped, like the rows of a [`Discard`].
+pub struct Messages<'a, T> {
+    pub requests: Vec<Request<'a>>,
+    pub proofs: Vec<Proof<'a>>,
+    _stored: PhantomData<T>,
+}
+
+impl<'de: 'a, 'a, T> Deserialize<'de> for Messages<'a, T>
 where
-    T: Deserialize<'de> + Into<Option<Request<'a>>>,
+    T: Deserialize<'de> + Into<Message<'a>>,
 {
     fn deserialize<D: Deserializer<'de>>(de: D) -> Result<Self, D::Error> {
-        de.deserialize_seq(Self(Vec::new(), PhantomData))
+        de.deserialize_seq(Self {
+            requests: Vec::new(),
+            proofs: Vec::new(),
+            _stored: PhantomData,
+        })
     }
 }
 
-impl<'de: 'a, 'a, T> Visitor<'de> for Requests<'a, T>
+impl<'de: 'a, 'a, T> Visitor<'de> for Messages<'a, T>
 where
-    T: Deserialize<'de> + Into<Option<Request<'a>>>,
+    T: Deserialize<'de> + Into<Message<'a>>,
 {
     type Value = Self;
 
@@ -40,29 +64,46 @@ where
 
     fn visit_seq<A: SeqAccess<'de>>(mut self, mut seq: A) -> Result<Self, A::Error> {
         while let Some(message) = seq.next_element::<T>()? {
-            let request: Option<Request<'a>> = message.into();
-            self.0.extend(request);
+            match message.into() {
+                Message::Request(request) => self.requests.push(request),
+                Message::Proof(proof) => self.proofs.push(proof),
+                Message::Other => {}
+            }
         }
         Ok(self)
     }
 }
 
-impl<'a> From<Outbound<'a>> for Option<Request<'a>> {
+impl<'a> From<Outbound<'a>> for Message<'a> {
     fn from(message: Outbound<'a>) -> Self {
-        (message.kind == REQUEST).then_some(Request {
-            peer: message.peer,
-            json: message.json,
-        })
+        let Outbound { peer, json, .. } = message;
+        // Bitkit 3.2 didn't count these two either.
+        let is_void = matches!(
+            message.status,
+            OutboundStatus::Invalid | OutboundStatus::Superseded
+        );
+        match message.kind {
+            REQUEST => Self::Request(Request { peer, json }),
+            PROOF if message.app == APP && !is_void => Self::Proof(Proof {
+                peer,
+                json,
+                created_at: message.created,
+            }),
+            _ => Self::Other,
+        }
     }
 }
 
-impl<'a> From<Incoming<'a>> for Option<Request<'a>> {
+impl<'a> From<Incoming<'a>> for Message<'a> {
+    // Only the proofs this wallet sent tell of its own payments.
     fn from(message: Incoming<'a>) -> Self {
+        let Incoming { peer, json, .. } = message;
         let is_valid = matches!(message.status, ParseStatus::Valid);
-        (is_valid && message.kind == Some(REQUEST)).then_some(Request {
-            peer: message.peer,
-            json: message.json,
-        })
+        if is_valid && message.kind == Some(REQUEST) {
+            Self::Request(Request { peer, json })
+        } else {
+            Self::Other
+        }
     }
 }
 
@@ -70,12 +111,12 @@ impl<'a> From<Incoming<'a>> for Option<Request<'a>> {
 pub struct Outbound<'a> {
     _id: u64,
     peer: &'a str,
-    _app: &'a str,
+    app: &'a str,
     kind: &'a str,
     json: &'a str,
-    _status: OutboundStatus,
+    status: OutboundStatus,
     _attempts: u32,
-    _created: Timestamp,
+    created: Timestamp,
     _updated: Timestamp,
     _last_attempt: Option<Timestamp>,
     _sent: Option<Timestamp>,

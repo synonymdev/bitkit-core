@@ -1,17 +1,10 @@
 //! What a payee wrote about the requests behind the attempts and receipts.
-use std::collections::HashMap;
-
 use serde::Deserialize;
 
-use super::{archive::Request, LegacyPaykitPaymentAttempt, LegacyPaykitReceipt};
+use super::{requests::Requests, LegacyPaykitPaymentAttempt, LegacyPaykitReceipt};
 
 /// Bitkit 3.2 showed no more of a note.
 const MAX_CHARS: usize = 256;
-
-#[derive(Deserialize)]
-struct Id {
-    payment_request_id: String,
-}
 
 #[derive(Deserialize)]
 struct Event {
@@ -28,69 +21,28 @@ struct Metadata {
     note: Option<String>,
 }
 
-/// The counterparty and the request of an attempt or receipt, and its note.
-type Row<'a> = (&'a str, &'a str, &'a mut Option<String>);
-
 /// An attempt and a payee's receipt take the note of a request that was
 /// received, a receipt made here that of one that was sent.
 pub(super) fn add(
-    sent: Vec<Request<'_>>,
-    received: Vec<Request<'_>>,
+    sent: &Requests<'_>,
+    received: &Requests<'_>,
     attempts: &mut [LegacyPaykitPaymentAttempt],
     receipts: &mut [LegacyPaykitReceipt],
 ) {
-    let mut paid: Vec<Row> = attempts
-        .iter_mut()
-        .map(|a| {
-            (
-                a.counterparty.as_str(),
-                a.payment_request_id.as_str(),
-                &mut a.note,
-            )
-        })
-        .collect();
-    let mut issued = Vec::new();
+    for attempt in attempts {
+        let request = received.get(&attempt.counterparty, &attempt.payment_request_id);
+        attempt.note = request.and_then(note);
+    }
     for receipt in receipts {
-        let Some(id) = receipt.payment_request_id.as_deref() else {
+        let Some(id) = &receipt.payment_request_id else {
             continue;
         };
-        let row = (receipt.counterparty.as_str(), id, &mut receipt.note);
-        if receipt.prepared_locally {
-            issued.push(row);
+        let requests = if receipt.prepared_locally {
+            sent
         } else {
-            paid.push(row);
-        }
-    }
-    fill(received, paid);
-    fill(sent, issued);
-}
-
-/// A request that can't be read, or that came in two versions, has no note.
-fn fill(requests: Vec<Request<'_>>, rows: Vec<Row<'_>>) {
-    let index: HashMap<_, _> = rows
-        .iter()
-        .enumerate()
-        .map(|(i, (peer, id, _))| ((*peer, *id), i))
-        .collect();
-    let mut found = vec![None; rows.len()];
-    for Request { peer, json } in requests {
-        let Ok(Id { payment_request_id }) = serde_json::from_str(json) else {
-            continue;
+            received
         };
-        let Some(&i) = index.get(&(peer, payment_request_id.as_str())) else {
-            continue;
-        };
-        match &mut found[i] {
-            None => found[i] = Some((json, note(json))),
-            // A peer sends a request again as it was until it is confirmed.
-            Some((first, note)) if *first != json => *note = None,
-            Some(_) => {}
-        }
-    }
-    for (peer, id, note) in rows {
-        *note = found[index[&(peer, id)]]
-            .as_ref()
-            .and_then(|(_, note)| note.clone());
+        receipt.note = requests.get(&receipt.counterparty, id).and_then(note);
     }
 }
 
@@ -106,7 +58,7 @@ fn note(json: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::LegacyPaykitPaymentOutcome;
+    use crate::{modules::legacy_paykit::archive::Request, LegacyPaykitPaymentOutcome};
 
     const PEER: &str = "a53kaica1hg81a3znuj6szbw469h84jpwsg8gifuxgmpujfx8k3y";
     const REQUEST: &str = "aaaabbbb-1111-4222-8333-000000000001";
@@ -149,8 +101,8 @@ mod tests {
         }
     }
 
-    fn requests<'a>(peer: &'a str, messages: &[&'a str]) -> Vec<Request<'a>> {
-        messages.iter().map(|json| Request { peer, json }).collect()
+    fn requests<'a>(peer: &'a str, messages: &[&'a str]) -> Requests<'a> {
+        Requests::new(messages.iter().map(|json| Request { peer, json }).collect())
     }
 
     /// The note of a payment for `REQUEST` when `PEER` sent these messages.
@@ -160,7 +112,12 @@ mod tests {
 
     fn note_from(peer: &str, messages: &[&str]) -> Option<String> {
         let mut attempts = [attempt()];
-        add(vec![], requests(peer, messages), &mut attempts, &mut []);
+        add(
+            &requests(peer, &[]),
+            &requests(peer, messages),
+            &mut attempts,
+            &mut [],
+        );
         attempts[0].note.take()
     }
 
@@ -234,8 +191,8 @@ mod tests {
             let mut attempts = [attempt()];
             let mut receipts = [receipt(false), receipt(true)];
             add(
-                requests(PEER, sent),
-                requests(PEER, received),
+                &requests(PEER, sent),
+                &requests(PEER, received),
                 &mut attempts,
                 &mut receipts,
             );

@@ -76,10 +76,10 @@ fn test_shared_state_released_writer_preserves_contacts_blocks_and_history() {
 }
 
 #[test]
-fn test_shared_state_notes_and_automatic_payments() {
+fn test_shared_state_notes_automatic_payments_and_proofs() {
     let data = hex::decode(include_str!("../fixtures/shared-notes.hex")).unwrap();
     let backup = snapshot(&[1; 32], OWNER, 1, Some(FIRST), Some(&data)).unwrap();
-    super::super::tests::assert_notes(&backup.unwrap());
+    super::super::tests::assert_history(&backup.unwrap());
 }
 
 #[test]

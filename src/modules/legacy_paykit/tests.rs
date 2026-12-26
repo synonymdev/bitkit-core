@@ -92,23 +92,76 @@ fn test_legacy_paykit_accounting_and_retrieved_receipt() {
 }
 
 /// What the released SDK wrote for a request paid by hand, a subscription paid
-/// under an Allowance, a request sent and paid, and a request nobody paid.
-pub(super) fn assert_notes(backup: &LegacyPaykitBackup) {
+/// under an Allowance, a request sent and paid, and a request nobody paid. Then
+/// what it has only proofs for: a period of a canceled subscription, two of a
+/// running one whose third failed, a request paid in USDT, and the period after
+/// the Allowance's. The request sent has a proof of its payer. One was declined.
+pub(super) fn assert_history(backup: &LegacyPaykitBackup) {
     let attempts: Vec<_> = backup
         .payment_attempts
         .iter()
         .map(|a| {
             let request = a.payment_request_id.rsplit('0').next().unwrap();
-            let is_period = a.period_starts_at.is_some();
-            (request, is_period, a.is_automatic, a.note.as_deref())
+            let month = a.period_starts_at.as_deref().map(|at| &at[..7]);
+            (request, month, a.is_automatic, a.note.as_deref())
         })
         .collect();
     assert_eq!(
         attempts,
         [
-            ("1", false, false, Some("Lunch last week")),
-            ("2", false, false, None),
-            ("3", true, true, Some("Coffee club")),
+            ("1", None, false, Some("Lunch last week")),
+            ("2", None, false, None),
+            ("3", Some("2026-06"), true, Some("Coffee club")),
+            ("8", Some("2026-02"), false, Some("Magazine")),
+            ("7", Some("2026-03"), false, Some("Gym")),
+            ("7", Some("2026-04"), false, Some("Gym")),
+            ("6", None, false, Some("Old bill")),
+            ("3", Some("2026-07"), false, Some("Coffee club")),
+        ]
+    );
+    let paid: Vec<_> = backup.payment_attempts[3..]
+        .iter()
+        .map(|a| {
+            assert!(matches!(a.outcome, LegacyPaykitPaymentOutcome::Succeeded));
+            assert_eq!(a.counterparty, backup.payment_attempts[0].counterparty);
+            let id = a
+                .attempt_id
+                .strip_prefix("bbbbcccc-1111-4222-8333-0000000000");
+            let ends_at = a.period_ends_at.as_deref();
+            let amount = (a.amount.as_str(), a.asset.as_str());
+            (id.unwrap(), ends_at, amount, a.admitted_at.as_str())
+        })
+        .collect();
+    let price = ("0.0002", "btc");
+    // Each went out only six days after it was written.
+    assert_eq!(
+        paid,
+        [
+            (
+                "82",
+                Some("2026-03-01T00:00:00Z"),
+                price,
+                "2026-02-03T09:30:00Z"
+            ),
+            (
+                "72",
+                Some("2026-04-01T00:00:00Z"),
+                price,
+                "2026-03-03T09:30:00Z"
+            ),
+            (
+                "73",
+                Some("2026-05-01T00:00:00Z"),
+                price,
+                "2026-04-04T09:30:00Z"
+            ),
+            ("62", None, ("5.00", "usd"), "2026-04-11T09:30:00Z"),
+            (
+                "33",
+                Some("2026-08-01T00:00:00Z"),
+                price,
+                "2026-07-06T09:30:00Z"
+            ),
         ]
     );
     let receipts: Vec<_> = backup
@@ -126,8 +179,8 @@ pub(super) fn assert_notes(backup: &LegacyPaykitBackup) {
 }
 
 #[test]
-fn test_legacy_paykit_notes_and_automatic_payments() {
-    assert_notes(&read_legacy_paykit_backup(NOTES.into(), ACCOUNT.into()).unwrap());
+fn test_legacy_paykit_notes_automatic_payments_and_proofs() {
+    assert_history(&read_legacy_paykit_backup(NOTES.into(), ACCOUNT.into()).unwrap());
 }
 
 #[test]
@@ -139,9 +192,7 @@ fn test_legacy_paykit_unknown_mode_is_no_automatic_payment() {
     assert_eq!(bytes[mode], 0);
     bytes[mode] = 2;
     let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into()).unwrap();
-    let [_, _, changed] = &backup.payment_attempts[..] else {
-        panic!("expected three attempts")
-    };
+    let changed = &backup.payment_attempts[2];
     assert_eq!(changed.attempt_id.as_bytes(), attempt);
     assert!(!changed.is_automatic);
     assert_eq!(changed.note.as_deref(), Some("Coffee club"));
@@ -168,6 +219,37 @@ fn test_legacy_paykit_malformed_request_has_no_note() {
         backup.payment_attempts[2].note.as_deref(),
         Some("Coffee club")
     );
+}
+
+#[test]
+fn test_legacy_paykit_counts_the_proofs_that_bitkit_3_2_counted() {
+    let bytes = hex::decode(NOTES).unwrap();
+    let proof = b"bbbbcccc-1111-4222-8333-000000000062";
+    let start = bytes.windows(proof.len()).position(|w| w == proof).unwrap();
+    // The app and the kind precede the message, and the status follows it.
+    let app = b"\x06bitkit\x14paykit.payment_proof";
+    let before = bytes[..start].windows(app.len()).rposition(|w| w == app);
+    let end = bytes[start..].windows(2).position(|w| w == b"}}").unwrap();
+    let status = start + end + 2;
+    // The state went through a restore, which left it to be sent again.
+    assert_eq!(bytes[status], 5);
+    let payments_with = |at: usize, value: &[u8]| {
+        let mut bytes = bytes.clone();
+        bytes[at..at + value.len()].copy_from_slice(value);
+        let backup = read_legacy_paykit_backup(hex::encode(bytes), ACCOUNT.into());
+        backup.unwrap().payment_attempts.len()
+    };
+    // It was paid before the first try to send it.
+    for sent in [0, 1, 2, 3, 5] {
+        assert_eq!(payments_with(status, &[sent]), 8, "{sent}");
+    }
+    for void in [4, 6] {
+        assert_eq!(payments_with(status, &[void]), 7, "{void}");
+    }
+    assert_eq!(payments_with(before.unwrap() + 1, b"server"), 7);
+    // One that can't be read changes nothing else.
+    assert_eq!(payments_with(start, b"no ID"), 7);
+    assert_eq!(payments_with(start + proof.len(), b" "), 7);
 }
 
 fn modified_backup(
