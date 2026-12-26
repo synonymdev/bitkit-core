@@ -56,7 +56,8 @@ enum Disposition<'a> {
 #[derive(Deserialize)]
 pub struct Attempt<'a> {
     pub attempt_id: &'a str,
-    _mode: ExecutionMode,
+    // The index of the mode, so one that isn't known doesn't fail the import.
+    mode: u32,
     _allowance: Option<&'a str>,
     _association_revision: Option<u64>,
     pub amount: Amount<'a>,
@@ -65,10 +66,11 @@ pub struct Attempt<'a> {
     _epoch: &'a str,
 }
 
-#[derive(Deserialize)]
-enum ExecutionMode {
-    Automatic,
-    Manual,
+impl Attempt<'_> {
+    /// Whether an Allowance started it. The only other mode is manual.
+    pub fn is_automatic(&self) -> bool {
+        self.mode == 0
+    }
 }
 
 #[derive(Deserialize)]

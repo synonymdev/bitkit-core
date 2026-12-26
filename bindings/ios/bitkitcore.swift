@@ -7794,13 +7794,27 @@ public struct LegacyPaykitPaymentAttempt {
     public var asset: String
     public var admittedAt: String
     public var outcome: LegacyPaykitPaymentOutcome
+    /**
+     * Whether an Allowance started it, not the user.
+     */
+    public var isAutomatic: Bool
+    /**
+     * What the payee wrote the request is for, or the name of the subscription.
+     */
+    public var note: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(counterparty: String, paymentRequestId: String, periodStartsAt: String?, periodEndsAt: String?, 
         /**
          * Local accounting identifier. It does not establish a wallet transaction match.
-         */attemptId: String, amount: String, asset: String, admittedAt: String, outcome: LegacyPaykitPaymentOutcome) {
+         */attemptId: String, amount: String, asset: String, admittedAt: String, outcome: LegacyPaykitPaymentOutcome, 
+        /**
+         * Whether an Allowance started it, not the user.
+         */isAutomatic: Bool, 
+        /**
+         * What the payee wrote the request is for, or the name of the subscription.
+         */note: String?) {
         self.counterparty = counterparty
         self.paymentRequestId = paymentRequestId
         self.periodStartsAt = periodStartsAt
@@ -7810,6 +7824,8 @@ public struct LegacyPaykitPaymentAttempt {
         self.asset = asset
         self.admittedAt = admittedAt
         self.outcome = outcome
+        self.isAutomatic = isAutomatic
+        self.note = note
     }
 }
 
@@ -7847,6 +7863,12 @@ extension LegacyPaykitPaymentAttempt: Equatable, Hashable {
         if lhs.outcome != rhs.outcome {
             return false
         }
+        if lhs.isAutomatic != rhs.isAutomatic {
+            return false
+        }
+        if lhs.note != rhs.note {
+            return false
+        }
         return true
     }
 
@@ -7860,6 +7882,8 @@ extension LegacyPaykitPaymentAttempt: Equatable, Hashable {
         hasher.combine(asset)
         hasher.combine(admittedAt)
         hasher.combine(outcome)
+        hasher.combine(isAutomatic)
+        hasher.combine(note)
     }
 }
 
@@ -7882,7 +7906,9 @@ public struct FfiConverterTypeLegacyPaykitPaymentAttempt: FfiConverterRustBuffer
                 amount: FfiConverterString.read(from: &buf), 
                 asset: FfiConverterString.read(from: &buf), 
                 admittedAt: FfiConverterString.read(from: &buf), 
-                outcome: FfiConverterTypeLegacyPaykitPaymentOutcome.read(from: &buf)
+                outcome: FfiConverterTypeLegacyPaykitPaymentOutcome.read(from: &buf), 
+                isAutomatic: FfiConverterBool.read(from: &buf), 
+                note: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -7896,6 +7922,8 @@ public struct FfiConverterTypeLegacyPaykitPaymentAttempt: FfiConverterRustBuffer
         FfiConverterString.write(value.asset, into: &buf)
         FfiConverterString.write(value.admittedAt, into: &buf)
         FfiConverterTypeLegacyPaykitPaymentOutcome.write(value.outcome, into: &buf)
+        FfiConverterBool.write(value.isAutomatic, into: &buf)
+        FfiConverterOptionString.write(value.note, into: &buf)
     }
 }
 
@@ -7937,6 +7965,10 @@ public struct LegacyPaykitReceipt {
      * Time of local preparation or successful retrieval.
      */
     public var recordedAt: String
+    /**
+     * What the payee wrote the request is for, or the name of the subscription.
+     */
+    public var note: String?
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -7946,7 +7978,10 @@ public struct LegacyPaykitReceipt {
          */preparedLocally: Bool, 
         /**
          * Time of local preparation or successful retrieval.
-         */recordedAt: String) {
+         */recordedAt: String, 
+        /**
+         * What the payee wrote the request is for, or the name of the subscription.
+         */note: String?) {
         self.counterparty = counterparty
         self.appId = appId
         self.receiptId = receiptId
@@ -7959,6 +7994,7 @@ public struct LegacyPaykitReceipt {
         self.asset = asset
         self.preparedLocally = preparedLocally
         self.recordedAt = recordedAt
+        self.note = note
     }
 }
 
@@ -8005,6 +8041,9 @@ extension LegacyPaykitReceipt: Equatable, Hashable {
         if lhs.recordedAt != rhs.recordedAt {
             return false
         }
+        if lhs.note != rhs.note {
+            return false
+        }
         return true
     }
 
@@ -8021,6 +8060,7 @@ extension LegacyPaykitReceipt: Equatable, Hashable {
         hasher.combine(asset)
         hasher.combine(preparedLocally)
         hasher.combine(recordedAt)
+        hasher.combine(note)
     }
 }
 
@@ -8046,7 +8086,8 @@ public struct FfiConverterTypeLegacyPaykitReceipt: FfiConverterRustBuffer {
                 amount: FfiConverterOptionString.read(from: &buf), 
                 asset: FfiConverterOptionString.read(from: &buf), 
                 preparedLocally: FfiConverterBool.read(from: &buf), 
-                recordedAt: FfiConverterString.read(from: &buf)
+                recordedAt: FfiConverterString.read(from: &buf), 
+                note: FfiConverterOptionString.read(from: &buf)
         )
     }
 
@@ -8063,6 +8104,7 @@ public struct FfiConverterTypeLegacyPaykitReceipt: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.asset, into: &buf)
         FfiConverterBool.write(value.preparedLocally, into: &buf)
         FfiConverterString.write(value.recordedAt, into: &buf)
+        FfiConverterOptionString.write(value.note, into: &buf)
     }
 }
 

@@ -1,9 +1,9 @@
 //! Bitkit 3.2's encrypted state stores maps, unlike the exported backup.
 //! Check the keys before using their values, especially the denial records.
 use super::{
-    accounting::Accounting, messages, receipts::Access, Contact, Cursor, Discard, Endpoint, Intake,
-    InvalidBackup, Issued, LegacyPaykitBackupError, Link, LinkedPeer, ReceiptHistory, Received,
-    Reservation, Timestamp, UnsupportedVersion,
+    accounting::Accounting, messages, receipts::Access, Contact, Cursor, Discard, Endpoint,
+    Incoming, Intake, InvalidBackup, Issued, LegacyPaykitBackupError, Link, LinkedPeer, Outbound,
+    ReceiptHistory, Received, Requests, Reservation, Timestamp, UnsupportedVersion,
 };
 use serde::Deserialize;
 
@@ -34,9 +34,9 @@ struct State<'a> {
     _app_leases: Discard<(&'a str, Lease<'a>)>,
     _next_app_lease: u64,
     _claims: Discard<(Pair<'a>, Claim<'a>)>,
-    _outbound: Discard<messages::Outbound<'a>>,
+    requests_sent: Requests<'a, Outbound<'a>>,
     _next_outbound: u64,
-    _stream: Discard<messages::Incoming<'a>>,
+    requests_received: Requests<'a, Incoming<'a>>,
     _next_batch: u64,
     _next_item: u64,
     _dedup: Discard<(Pair<'a>, messages::Dedup<'a>)>,
@@ -102,6 +102,8 @@ pub(in super::super) fn read(
         values(state.contacts, |r| r.public_key)?,
         state.accounting,
         receipts,
+        state.requests_sent.0,
+        state.requests_received.0,
         owner,
     )
 }

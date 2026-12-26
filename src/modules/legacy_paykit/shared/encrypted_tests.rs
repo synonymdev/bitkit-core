@@ -76,6 +76,13 @@ fn test_shared_state_released_writer_preserves_contacts_blocks_and_history() {
 }
 
 #[test]
+fn test_shared_state_notes_and_automatic_payments() {
+    let data = hex::decode(include_str!("../fixtures/shared-notes.hex")).unwrap();
+    let backup = snapshot(&[1; 32], OWNER, 1, Some(FIRST), Some(&data)).unwrap();
+    super::super::tests::assert_notes(&backup.unwrap());
+}
+
+#[test]
 fn test_shared_state_rotation_does_not_replace_or_lower_generation() {
     let first = hex::decode(include_str!("../fixtures/shared-1.hex")).unwrap();
     let rotated = hex::decode(include_str!("../fixtures/shared-3.hex")).unwrap();
