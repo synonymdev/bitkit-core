@@ -1533,9 +1533,19 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_session_delete(RustBuffer session_secre
 uint64_t uniffi_bitkitcore_fn_func_pubky_session_get(RustBuffer session_secret, RustBuffer path, uint64_t max_bytes, RustBuffer timeout_ms
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_IS_CURRENT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_IS_CURRENT
+uint64_t uniffi_bitkitcore_fn_func_pubky_session_is_current(RustBuffer session_secret, RustBuffer timeout_ms
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST
 uint64_t uniffi_bitkitcore_fn_func_pubky_session_list(RustBuffer session_secret, RustBuffer dir_path
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST_FILES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_LIST_FILES
+uint64_t uniffi_bitkitcore_fn_func_pubky_session_list_files(RustBuffer session_secret, RustBuffer dir_path, RustBuffer timeout_ms
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_SESSION_PUT
@@ -3197,9 +3207,21 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_session_get(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_IS_CURRENT
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_IS_CURRENT
+uint16_t uniffi_bitkitcore_checksum_func_pubky_session_is_current(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_LIST
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_LIST
 uint16_t uniffi_bitkitcore_checksum_func_pubky_session_list(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_LIST_FILES
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_SESSION_LIST_FILES
+uint16_t uniffi_bitkitcore_checksum_func_pubky_session_list_files(void
     
 );
 #endif

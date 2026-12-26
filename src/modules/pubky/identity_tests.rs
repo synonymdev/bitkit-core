@@ -625,8 +625,17 @@ async fn grant_auth_await_checks_its_input_and_stops_on_cancel() {
 
 /// A stored grant secret expiring at `exp` (Unix seconds), built offline.
 fn offline_grant_secret(exp: u64) -> String {
+    let homeserver = pubky::Keypair::random().public_key();
+    grant_secret(&pubky::Keypair::random(), &homeserver, exp)
+}
+
+/// [`offline_grant_secret`] of `user`, for its session at `homeserver`.
+pub(super) fn grant_secret(
+    user: &pubky::Keypair,
+    homeserver: &pubky::PublicKey,
+    exp: u64,
+) -> String {
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-    let user = pubky::Keypair::random();
     let client = pubky::Keypair::random();
     let claims = pubky::GrantClaims {
         iss: user.public_key(),
@@ -639,9 +648,9 @@ fn offline_grant_secret(exp: u64) -> String {
     };
     format!(
         "pubky-grant-credential-v1:{}:{}:{}",
-        pubky::Keypair::random().public_key().z32(),
+        homeserver.z32(),
         URL_SAFE_NO_PAD.encode(client.secret()),
-        claims.sign(&user, pubky::GRANT_JWS_TYP),
+        claims.sign(user, pubky::GRANT_JWS_TYP),
     )
 }
 

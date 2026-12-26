@@ -1679,6 +1679,61 @@ pub async fn pubky_session_list(
     .await
 }
 
+/// The names of all files directly in `dir_path`, a path that ends with `/`,
+/// read from every page of the listing through the user's grant session,
+/// `/priv/` directories included. Directories in it are left out.
+///
+/// Every page is read or the call fails, as it does after 1,000 pages of up to
+/// 1,000 entries or 64 MiB of names, a stop against a homeserver that never
+/// ends. The list is empty only for a missing directory or one without files. A
+/// refusal is [`PubkyError::Identity`] with HTTP 401 or 403 in its reason, or
+/// [`PubkyError::AuthFailed`] when the homeserver refuses to restore the
+/// session, which says nothing about the directory.
+///
+/// Every page comes from the homeserver the grant names, also when the identity
+/// has left it, as [`pubky_session_is_current`] tells. A cookie session is
+/// refused with [`PubkyError::Identity`].
+///
+/// The list isn't a snapshot: a file written or deleted while the pages are
+/// read can be missing.
+///
+/// `timeout_ms` limits the whole call, as for [`pubky_session_get`].
+#[uniffi::export(default(timeout_ms = None))]
+pub async fn pubky_session_list_files(
+    session_secret: String,
+    dir_path: String,
+    timeout_ms: Option<u64>,
+) -> Result<Vec<String>, PubkyError> {
+    read_pubky_within(
+        timeout_ms,
+        crate::modules::pubky::pubky_session_list_files(session_secret, dir_path),
+    )
+    .await
+}
+
+/// Whether the identity behind a grant session names the session's homeserver
+/// now, by its record fetched past every cache. A session keeps answering at a
+/// homeserver that the identity has left.
+///
+/// `false` when the record names another homeserver or none, or when a newer
+/// record in the caches does. When it can't be fetched, isn't found or doesn't
+/// verify, the call fails with [`PubkyError::Transport`]. It doesn't show
+/// whether the homeserver still accepts the session. A cookie session is
+/// refused with [`PubkyError::Identity`].
+///
+/// `timeout_ms` limits the whole call, as for [`pubky_session_get`].
+#[uniffi::export(default(timeout_ms = None))]
+pub async fn pubky_session_is_current(
+    session_secret: String,
+    timeout_ms: Option<u64>,
+) -> Result<bool, PubkyError> {
+    read_pubky_within(
+        timeout_ms,
+        crate::modules::pubky::pubky_session_is_current(session_secret),
+    )
+    .await
+}
+
 // ============================================================================
 // Pubky identity: grant sessions, Ring approval, profiles and keys
 // (ported from Paykit v0.1)

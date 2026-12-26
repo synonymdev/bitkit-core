@@ -203,12 +203,7 @@ async fn revoke_expired_grant(
 ) -> Result<(), PubkyError> {
     let credential = pubky::GrantCredential::from_shared_secret(session_secret)
         .map_err(|e| retryable_or_identity("read expired Pubky grant", e))?;
-    // The stored secret names the grant's homeserver second, after its version.
-    let homeserver = session_secret
-        .split(':')
-        .nth(1)
-        .and_then(|z32| PublicKey::try_from_z32(z32).ok())
-        .ok_or_else(|| PubkyError::identity("stored Pubky grant names no homeserver"))?;
+    let homeserver = grant_homeserver(session_secret)?;
     let client = get_pubky()?.client().clone();
     let session = PubkySession::from_grant_credential(client.clone(), credential);
     validate_grant_client(&session, client_id).await?;
@@ -222,6 +217,26 @@ async fn revoke_expired_grant(
     // logout again on its own and, when that check fails, sends an empty
     // bearer that the homeserver answers with 200 without ending anything.
     proof_logout(&client, &homeserver, session_secret).await
+}
+
+/// The grant in a session secret and the homeserver it names, the only one its
+/// session is for. A cookie session secret names none and is refused with
+/// [`PubkyError::Identity`].
+pub(super) fn read_grant(
+    session_secret: &str,
+) -> Result<(pubky::GrantCredential, PublicKey), PubkyError> {
+    let grant = pubky::GrantCredential::from_shared_secret(session_secret)
+        .map_err(|e| retryable_or_identity("read Pubky grant session", e))?;
+    Ok((grant, grant_homeserver(session_secret)?))
+}
+
+/// The homeserver that a stored grant names second, after its version.
+fn grant_homeserver(session_secret: &str) -> Result<PublicKey, PubkyError> {
+    session_secret
+        .split(':')
+        .nth(1)
+        .and_then(|z32| PublicKey::try_from_z32(z32).ok())
+        .ok_or_else(|| PubkyError::identity("stored Pubky grant names no homeserver"))
 }
 
 /// Sign the grant in `session_secret` out with a proof of it, as pubky 0.16.2
@@ -788,6 +803,46 @@ async fn refresh_identity_record(identity: &PublicKey) -> Result<bool, PubkyErro
             &e.into(),
         ))),
     }
+}
+
+/// Whether the identity behind a grant session names the session's homeserver
+/// now. A session keeps answering at a homeserver that the identity has left.
+///
+/// The identity record is fetched past every cache. `false` when it names
+/// another homeserver or none, or when a newer record in the caches does. When
+/// it can't be fetched, isn't found or its signature doesn't verify, the call
+/// fails with [`PubkyError::Transport`]: nothing then shows where the identity
+/// is.
+///
+/// This reads only the record, so it doesn't show whether the homeserver still
+/// accepts the session. A cookie session secret names no homeserver and is
+/// refused with [`PubkyError::Identity`].
+pub async fn pubky_session_is_current(session_secret: String) -> Result<bool, PubkyError> {
+    let session_secret = Zeroizing::new(session_secret);
+    let (grant, homeserver) = read_grant(&session_secret)?;
+    let client = get_pubky()?.client().clone();
+    let identity = PubkySession::from_grant_credential(client.clone(), grant).public_key();
+    let pkarr = client.pkarr();
+    // Right after a move the network can still answer with the record before it,
+    // and another call can see the move while this one waits for the network.
+    let before = pkarr.resolve(&identity, ResolvePolicy::CacheOnly).await;
+    let fetched = pkarr
+        .resolve(&identity, ResolvePolicy::NetworkOnly)
+        .await
+        .map_err(|e| retryable_or_identity("resolve Pubky identity record", e.into()))?;
+    let after = pkarr.resolve(&identity, ResolvePolicy::CacheOnly).await;
+    let mut newest = &fetched;
+    for cached in [&before, &after].into_iter().flatten() {
+        if cached.more_recent_than(newest) {
+            newest = cached;
+        }
+    }
+    let names_homeserver = |record: &pubky::pkarr::SignedPacket| {
+        record_homeserver(record)
+            .and_then(|z32| PublicKey::try_from_z32(&z32).ok())
+            .is_some_and(|named| named == homeserver)
+    };
+    Ok(names_homeserver(&fetched) && names_homeserver(newest))
 }
 
 /// Rebroadcast the newest signed identity record of `public_key` found on the

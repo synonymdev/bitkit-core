@@ -1,5 +1,6 @@
 //! Tests for the time limit of the two file reads, through the exported calls,
-//! against local stand-ins for the homeserver and the PKARR relay.
+//! against local stand-ins for the homeserver and the PKARR relay. The tests of
+//! the other session reads use the stand-in homeserver too.
 //!
 //! An error at the limit alone would not show that the read stopped, so the
 //! stand-ins report when the client closed each unanswered connection. They
@@ -8,24 +9,27 @@
 // What the stand-ins saw is printed, for a run with `--nocapture`.
 #![allow(clippy::print_stderr)]
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
 use pubky::{Capabilities, Capability, CookieSessionRecord};
+use pubky_common::auth::grant_session_responses::{GrantSessionInfo, GrantSessionResponse};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
 
 use super::client::{has_session_slot, use_test_client};
-use super::identity_tests::CLIENT_CONFIG;
+use super::identity_tests::{grant_secret, CLIENT_CONFIG};
 use super::{pubky_configure_client, PubkyClientConfig, PubkyError};
 use crate::{fetch_pubky_file_bounded, pubky_session_get};
 
 const CONTENT: &[u8] = b"file content";
 /// Long enough to reach the homeserver, short enough to wait for.
 const LIMIT: Duration = Duration::from_millis(500);
-const LIMIT_MS: Option<u64> = Some(500);
+pub(super) const LIMIT_MS: Option<u64> = Some(500);
 /// How long after the call the homeserver must have seen the connection end.
 /// Well before pubky's own 5 seconds for `/info` and 30 for a request.
 const CLOSED_BY: Duration = Duration::from_millis(2_000);
@@ -33,13 +37,21 @@ const CLOSED_BY: Duration = Duration::from_millis(2_000);
 const PROMPT: Option<u64> = Some(3_000);
 const INFO: &str = "GET /info";
 const SESSION: &str = "GET /session";
+pub(super) const GRANT_SESSION: &str = "POST /auth/grant/session";
+/// Asks whether the bearer is still good.
+pub(super) const GRANT_CHECK: &str = "GET /auth/grant/session";
 const PRIVATE_FILE: &str = "GET /priv/file";
 const PUBLIC_FILE: &str = "GET /pub/file";
+pub(super) const FOLDER: &str = "GET /priv/folder/";
 
 #[derive(Clone, Copy, Debug)]
-enum Answer {
+pub(super) enum Answer {
+    /// As without a script, to reach a later request of the same line.
+    Usual,
     /// Never answer the TLS handshake.
     NoHandshake,
+    /// Without the body's length: it ends with the connection.
+    NoLength,
     /// Read the request and never answer.
     Silence,
     /// Answer with the start of the body and never send the rest.
@@ -50,16 +62,70 @@ enum Answer {
 }
 
 #[derive(Default)]
-struct Script {
+pub(super) struct Script {
     /// The answers the next requests get instead of the usual one, each for
-    /// its request line. [`Answer::NoHandshake`] takes the next connection.
-    next: Vec<(&'static str, Answer)>,
+    /// its request line without the query. [`Answer::NoHandshake`] takes the
+    /// next connection.
+    pub(super) next: Vec<(&'static str, Answer)>,
+    /// The request lines, without the query.
     requests: Vec<String>,
+    pub(super) folder: Folder,
+    /// Whether the homeserver takes the owner of a folder in the path, as newer
+    /// ones do, and not in the `pubky-host` header.
+    pub(super) path_addressed: bool,
+    /// Runs before the next answer for [`FOLDER`].
+    pub(super) meanwhile: Option<Box<dyn FnOnce() + Send>>,
+    /// The session of [`Homeserver::grant`].
+    grant: Option<GrantSessionInfo>,
+    /// How many bearers the grant got. Only the last one is good.
+    bearers: usize,
+}
+
+impl Script {
+    /// Whether a request carries the grant's last bearer.
+    fn is_signed_in(&self, head: &str) -> bool {
+        let bearer = format!("authorization: Bearer bearer-{}", self.bearers);
+        self.bearers > 0 && head.lines().any(|line| line == bearer)
+    }
+}
+
+/// What [`FOLDER`] lists.
+#[derive(Default)]
+pub(super) struct Folder {
+    /// The entries in the homeserver's order, folders with their `/`. The
+    /// folder is missing without any.
+    pub(super) entries: Vec<String>,
+    /// The most entries in a page, whatever the request asks for.
+    pub(super) page: Option<usize>,
+    pub(super) ignores_cursor: bool,
+}
+
+impl Folder {
+    /// The answer for a request with this query.
+    fn list(&self, user: &pubky::PublicKey, query: &str) -> (u16, Vec<u8>) {
+        if self.entries.is_empty() {
+            return (404, vec![]);
+        }
+        let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
+        assert!(query.contains_key("shallow"));
+        let folder = format!("pubky://{}/priv/folder/", user.z32());
+        let after = query.get("cursor").filter(|_| !self.ignores_cursor);
+        let after = after.map_or("", |cursor| cursor.strip_prefix(&folder).unwrap());
+        let limit = query["limit"].parse().unwrap();
+        let page: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.as_str() > after)
+            .take(self.page.unwrap_or(limit).min(limit))
+            .map(|entry| format!("{folder}{entry}"))
+            .collect();
+        (200, page.join("\n").into_bytes())
+    }
 }
 
 /// An unanswered connection that the client closed, as the server saw it.
 #[derive(Debug)]
-struct Closed {
+pub(super) struct Closed {
     line: String,
     /// When reading from the client ended.
     at: Instant,
@@ -114,22 +180,19 @@ async fn write(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io:
     stream.flush().await
 }
 
-/// The request line, or `None` when the client closed first.
-async fn request_line(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
+/// The request line and headers, or `None` when the client closed first.
+pub(super) async fn request_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
     let mut request = Vec::new();
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
         if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
             return None;
         }
     }
-    let head = String::from_utf8(request).unwrap();
-    Some(
-        head.lines()
-            .next()
-            .unwrap()
-            .trim_end_matches(" HTTP/1.1")
-            .to_string(),
-    )
+    Some(String::from_utf8(request).unwrap())
+}
+
+fn request_line(head: &str) -> &str {
+    head.lines().next().unwrap().trim_end_matches(" HTTP/1.1")
 }
 
 async fn serve(
@@ -150,9 +213,21 @@ async fn serve(
         return;
     }
     let mut stream = tls.accept(stream).await.unwrap();
-    let Some(line) = request_line(&mut stream).await else {
+    let Some(head) = request_head(&mut stream).await else {
         return;
     };
+    let (line, query) = match request_line(&head).split_once('?') {
+        Some((line, query)) => (line.to_string(), query.to_string()),
+        None => (request_line(&head).to_string(), String::new()),
+    };
+    let owner = user.z32();
+    let (line, in_path) = match line.strip_prefix(&format!("GET /storage/{owner}/")) {
+        Some(path) => (format!("GET /{path}"), true),
+        None => (line, false),
+    };
+    let in_header = head
+        .lines()
+        .any(|line| line == format!("pubky-host: {owner}"));
     let scripted = {
         let mut script = script.lock().unwrap();
         script.requests.push(line.clone());
@@ -164,13 +239,51 @@ async fn serve(
             let root = Capabilities::from(vec![Capability::root()]);
             (200, CookieSessionRecord::new(&user, root, None).serialize())
         }
+        GRANT_SESSION => {
+            let mut script = script.lock().unwrap();
+            script.bearers += 1;
+            let session = script.grant.clone().unwrap();
+            let token = format!("bearer-{}", script.bearers);
+            let answer = GrantSessionResponse { token, session };
+            (200, serde_json::to_vec(&answer).unwrap())
+        }
+        GRANT_CHECK => {
+            let script = script.lock().unwrap();
+            match &script.grant {
+                Some(session) if script.is_signed_in(&head) => {
+                    (200, serde_json::to_vec(session).unwrap())
+                }
+                _ => (401, vec![]),
+            }
+        }
+        INFO if script.lock().unwrap().path_addressed => {
+            (200, br#"{"features":["path-addressed-storage"]}"#.to_vec())
+        }
         PRIVATE_FILE | PUBLIC_FILE => (200, CONTENT.to_vec()),
+        FOLDER => {
+            let mut script = script.lock().unwrap();
+            if let Some(meanwhile) = script.meanwhile.take() {
+                meanwhile();
+            }
+            let names_owner = if script.path_addressed {
+                in_path
+            } else {
+                in_header
+            };
+            if !names_owner {
+                (400, vec![])
+            } else if script.is_signed_in(&head) {
+                script.folder.list(&user, &query)
+            } else {
+                (401, vec![])
+            }
+        }
         _ => (404, vec![]),
     };
     let mut length = body.len();
     let mut drip: &[u8] = &[];
     let sent = match scripted {
-        None => length,
+        None | Some(Answer::Usual | Answer::NoLength) => length,
         Some(Answer::Silence | Answer::NoHandshake) => {
             let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
             return;
@@ -185,34 +298,84 @@ async fn serve(
             0
         }
     };
-    let mut reply =
-        format!("HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
-            .into_bytes();
+    let size = match scripted {
+        Some(Answer::NoLength) => String::new(),
+        _ => format!("content-length: {length}\r\n"),
+    };
+    let mut reply = format!("HTTP/1.1 {status} X\r\n{size}connection: close\r\n\r\n").into_bytes();
     reply.extend_from_slice(&body[..sent]);
-    write(&mut stream, &reply).await.unwrap();
+    if write(&mut stream, &reply).await.is_err() {
+        // The client hung up on an answer that is too long for it.
+        return;
+    }
     if sent == length {
         let _ = stream.shutdown().await;
+        // Closing with an unread request body would reset the connection.
+        let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
     } else {
         let _ = closed.send(wait_for_close(stream, &line, drip, Some(sent)).await);
     }
 }
 
-struct Homeserver {
+pub(super) struct Homeserver {
     user: String,
-    script: Arc<Mutex<Script>>,
-    closed: UnboundedReceiver<Closed>,
+    identity: pubky::Keypair,
+    key: pubky::PublicKey,
+    cache: Arc<InMemoryCache>,
+    pub(super) script: Arc<Mutex<Script>>,
+    pub(super) closed: UnboundedReceiver<Closed>,
 }
 
 impl Homeserver {
     /// Start a homeserver for one identity and point the shared client at it,
     /// found through a PKARR cache and no network. Hold [`CLIENT_CONFIG`].
-    async fn start(next: &[(&'static str, Answer)]) -> Self {
-        use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
+    pub(super) async fn start(next: &[(&'static str, Answer)]) -> Self {
+        let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
+        let mut client = pubky::PubkyHttpClient::builder();
+        client.pkarr(|pkarr| {
+            pkarr
+                .no_default_network()
+                .bootstrap(&["127.0.0.1:1"])
+                .cache(cache.clone())
+        });
+        client.request_timeout(Duration::from_secs(30));
+        use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
 
+        let homeserver = Self::start_for(pubky::Keypair::random(), cache, next).await;
+        homeserver.name_it()();
+        homeserver
+    }
+
+    /// Another homeserver for the same identity, whose record doesn't name it.
+    pub(super) async fn start_another(&self) -> Self {
+        Self::start_for(self.identity.clone(), self.cache.clone(), &[]).await
+    }
+
+    /// Makes the identity's cached record name this homeserver.
+    pub(super) fn name_it(&self) -> impl FnOnce() + Send + 'static {
+        let (identity, cache) = (self.identity.clone(), self.cache.clone());
+        let host = self.key.z32();
+        move || {
+            let record = SignedPacket::builder()
+                .https(
+                    "_pubky".try_into().unwrap(),
+                    SVCB::new(0, host.as_str().try_into().unwrap()),
+                    3600,
+                )
+                .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
+                .unwrap();
+            cache.put(&record.public_key().into(), &record);
+        }
+    }
+
+    async fn start_for(
+        identity: pubky::Keypair,
+        cache: Arc<InMemoryCache>,
+        next: &[(&'static str, Answer)],
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let homeserver = pkarr::Keypair::random();
-        let identity = pubky::Keypair::random();
         let mut endpoint = SVCB::new(1, ".".try_into().unwrap());
         endpoint.set_port(address.port());
         let homeserver_record = SignedPacket::builder()
@@ -221,31 +384,11 @@ impl Homeserver {
             .sign(&homeserver)
             .unwrap();
         let host = homeserver.public_key().to_string();
-        let identity_record = SignedPacket::builder()
-            .https(
-                "_pubky".try_into().unwrap(),
-                SVCB::new(0, host.as_str().try_into().unwrap()),
-                3600,
-            )
-            .sign(&pkarr::Keypair::from_secret_key(&identity.secret()))
-            .unwrap();
-        let cache = Arc::new(InMemoryCache::new(10.try_into().unwrap()));
-        for record in [&homeserver_record, &identity_record] {
-            cache.put(&record.public_key().into(), record);
-        }
-        let mut client = pubky::PubkyHttpClient::builder();
-        client.pkarr(|pkarr| {
-            pkarr
-                .no_default_network()
-                .bootstrap(&["127.0.0.1:1"])
-                .cache(cache)
-        });
-        client.request_timeout(Duration::from_secs(30));
-        use_test_client(pubky::Pubky::with_client(client.build().unwrap()));
+        cache.put(&homeserver_record.public_key().into(), &homeserver_record);
 
         let script = Arc::new(Mutex::new(Script {
             next: next.to_vec(),
-            requests: Vec::new(),
+            ..Script::default()
         }));
         let (closed_sender, closed) = unbounded_channel();
         let user = identity.public_key();
@@ -266,6 +409,9 @@ impl Homeserver {
         });
         Self {
             user: user.z32(),
+            identity,
+            key: pubky::PublicKey::try_from_z32(&host).unwrap(),
+            cache,
             script,
             closed,
         }
@@ -275,15 +421,32 @@ impl Homeserver {
         format!("pubky://{}/pub/file", self.user)
     }
 
-    fn secret(&self) -> String {
+    pub(super) fn secret(&self) -> String {
         format!("{}:cookie", self.user)
     }
 
-    fn requests(&self) -> Vec<String> {
+    /// The secret of a grant session whose bearer is always due for renewal.
+    pub(super) fn grant(&self) -> String {
+        let secret = grant_secret(&self.identity, &self.key, u64::MAX);
+        let claims = pubky::GrantClaims::decode(secret.split(':').nth(3).unwrap()).unwrap();
+        self.script.lock().unwrap().grant = Some(GrantSessionInfo {
+            homeserver: self.key.clone(),
+            pubky: claims.iss,
+            client_id: claims.client_id,
+            capabilities: claims.caps,
+            grant_id: claims.jti,
+            token_expires_at: 0,
+            grant_expires_at: claims.exp,
+            created_at: 0,
+        });
+        secret
+    }
+
+    pub(super) fn requests(&self) -> Vec<String> {
         self.script.lock().unwrap().requests.clone()
     }
 
-    fn count(&self, line: &str) -> usize {
+    pub(super) fn count(&self, line: &str) -> usize {
         self.requests().iter().filter(|r| *r == line).count()
     }
 
@@ -299,7 +462,7 @@ impl Homeserver {
 
 /// Wait for the server to report the connection of `line` closed, and check
 /// that the client closed it at the limit of the call made at `called`.
-async fn assert_closed_at_limit(
+pub(super) async fn assert_closed_at_limit(
     closed: &mut UnboundedReceiver<Closed>,
     called: Instant,
     line: &str,
@@ -329,14 +492,14 @@ fn sent(body_sent: Option<usize>) -> String {
     }
 }
 
-async fn default_client() {
+pub(super) async fn default_client() {
     pubky_configure_client(PubkyClientConfig::default())
         .await
         .unwrap();
 }
 
 #[track_caller]
-fn assert_over_limit(result: Result<Option<Vec<u8>>, PubkyError>) {
+pub(super) fn assert_over_limit<T: std::fmt::Debug>(result: Result<T, PubkyError>) {
     assert!(
         matches!(&result, Err(PubkyError::Transport { reason })
             if reason == "Pubky read exceeded its time limit of 500 ms"),
@@ -479,7 +642,8 @@ async fn a_read_ends_at_its_limit_during_the_address_look_up() {
         while let Ok((mut stream, _)) = listener.accept().await {
             let (asked, closed) = (asked_sender.clone(), closed_sender.clone());
             tokio::spawn(async move {
-                if let Some(line) = request_line(&mut stream).await {
+                if let Some(head) = request_head(&mut stream).await {
+                    let line = request_line(&head).to_string();
                     let _ = asked.send(line.clone());
                     let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
                 }

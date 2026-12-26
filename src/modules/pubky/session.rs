@@ -1,12 +1,25 @@
 //! Legacy cookie-session helpers. Grant sessions live in `grant.rs`.
 #![allow(deprecated)]
 
-use pubky::{PubkySession, PublicKey, ResourcePath};
+use pubky::{PubkyResource, PubkySession, PublicKey, ResourcePath};
 
 use super::client::{get_pubky, with_session};
 use super::errors::{is_not_found, PubkyError};
+use super::grant::read_grant;
 use super::keys::keypair_from_hex;
-use super::resolve::{read_response, MAX_PUBKY_FILE_BYTES};
+use super::resolve::{
+    decode_pubky_uri, directory_page, list_url, read_page, read_response, MAX_PUBKY_FILE_BYTES,
+};
+
+/// Entries asked for in each page of [`pubky_session_list_files`], the most a
+/// homeserver gives. The pages are read one after the other, so few are fast.
+const LIST_PAGE_LIMIT: u16 = 1_000;
+/// Pages after which [`pubky_session_list_files`] fails. Directories may grow
+/// for years, so this only stops a homeserver whose listing never ends.
+const LIST_MAX_PAGES: usize = 1_000;
+/// Bytes of names after which [`pubky_session_list_files`] fails, so that long
+/// names on that many pages can't fill the memory.
+const LIST_MAX_NAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn export_cookie_secret(session: &PubkySession) -> Result<String, PubkyError> {
     session
@@ -203,6 +216,141 @@ pub async fn pubky_session_list(
         Ok(entries.iter().map(|e| e.to_pubky_url()).collect())
     })
     .await
+}
+
+/// The names of all files directly in `dir_path`, read through the user's grant
+/// session, so `/priv/` directories can be listed too. `dir_path` must end with
+/// `/`. Directories in it are left out.
+///
+/// The names come from every page of the listing, or the call fails, as it does
+/// after 1,000 pages of up to 1,000 entries or 64 MiB of names: a list is never
+/// cut off. It is empty only when the homeserver answers that the directory is
+/// missing or holds no file. A refusal is [`PubkyError::Identity`] with HTTP
+/// 401 or 403 in its reason, or [`PubkyError::AuthFailed`] when the homeserver
+/// refuses to restore the session, which says nothing about the directory.
+///
+/// Every page comes from the homeserver the grant names, also when the identity
+/// has left it. A cookie session secret names none and is refused with
+/// [`PubkyError::Identity`].
+///
+/// The list isn't a snapshot: a file written or deleted while the pages are
+/// read can be missing.
+pub async fn pubky_session_list_files(
+    session_secret: String,
+    dir_path: String,
+) -> Result<Vec<String>, PubkyError> {
+    list_files(
+        &session_secret,
+        &dir_path,
+        LIST_MAX_PAGES,
+        LIST_MAX_NAME_BYTES,
+    )
+    .await
+}
+
+/// [`pubky_session_list_files`] of at most `max_pages` pages and
+/// `max_name_bytes` of names.
+pub(super) async fn list_files(
+    session_secret: &str,
+    dir_path: &str,
+    max_pages: usize,
+    max_name_bytes: usize,
+) -> Result<Vec<String>, PubkyError> {
+    const CONTEXT: &str = "list Pubky directory";
+    plain_session_path(dir_path)?;
+    if !dir_path.ends_with('/') {
+        return Err(PubkyError::invalid(format!(
+            "{CONTEXT}: path must end with /"
+        )));
+    }
+    // One for the whole list, also when the session is restored: an identity that
+    // moves meanwhile must not get the files of two homeservers in it.
+    let (_, homeserver) = read_grant(session_secret)?;
+    let homeserver = &homeserver;
+    with_session(session_secret, |session| async move {
+        let invalid = |e: pubky::Error| PubkyError::invalid(format!("{CONTEXT}: {e}"));
+        let directory = PubkyResource::new(session.public_key(), dir_path).map_err(invalid)?;
+        let mut files = Vec::new();
+        let mut name_bytes = 0;
+        let mut last: Option<PubkyResource> = None;
+        // Homeservers may return short pages, so only an empty one ends the
+        // list, one request after the last page.
+        for _ in 0..=max_pages {
+            let cursor = last.as_ref();
+            let entries = session_page(&session, homeserver, &directory, cursor, CONTEXT).await?;
+            let Some(next) = entries.last().cloned() else {
+                return Ok(files);
+            };
+            for uri in directory_page(&directory, cursor, LIST_PAGE_LIMIT, entries)? {
+                let uri = decode_pubky_uri(&uri, CONTEXT)?;
+                // A directory ends with `/`, which leaves no name.
+                if let Some(name) = uri.rsplit('/').next().filter(|name| !name.is_empty()) {
+                    name_bytes += name.len();
+                    if name_bytes > max_name_bytes {
+                        return Err(PubkyError::invalid(format!(
+                            "{CONTEXT}: names exceeded {max_name_bytes} bytes"
+                        )));
+                    }
+                    files.push(name.to_string());
+                }
+            }
+            last = Some(next);
+        }
+        Err(PubkyError::invalid(format!(
+            "{CONTEXT}: listing exceeded {max_pages} pages"
+        )))
+    })
+    .await
+}
+
+/// One shallow page of a directory at `homeserver` after the entry `last`, read
+/// through the session, or an empty page when the directory is missing.
+///
+/// pubky's own list call can renew the grant with its request, and a 404 to
+/// that would read as a missing directory. This sends the credentials that are
+/// there after [`renew_grant`], so every answer is the listing's own.
+async fn session_page(
+    session: &PubkySession,
+    homeserver: &PublicKey,
+    directory: &PubkyResource,
+    last: Option<&PubkyResource>,
+    context: &str,
+) -> Result<Vec<PubkyResource>, PubkyError> {
+    let failed = |e| session_read_error(context, e);
+    let grant = session
+        .as_grant()
+        .ok_or_else(|| PubkyError::identity("Pubky session must be grant-backed"))?;
+    // Due in the middle of a long list too.
+    renew_grant(session).await?;
+    // The homeserver expects a decoded storage cursor.
+    let last = last.map(PubkyResource::to_pubky_url);
+    let cursor = last
+        .as_deref()
+        .map(|last| decode_pubky_uri(last, context))
+        .transpose()?;
+    let mut url = list_url(directory, cursor.as_deref(), LIST_PAGE_LIMIT, context)?;
+    // The identity's own address would be looked up again for every page.
+    url.set_host(Some(&homeserver.z32()))
+        .map_err(|e| PubkyError::invalid(format!("{context}: {e}")))?;
+    let request = session
+        .client()
+        .request_async(pubky::Method::GET, url)
+        .await
+        .map_err(failed)?;
+    let request = request.bearer_auth(grant.current_bearer().await);
+    let response = request.send().await.map_err(|e| failed(e.into()))?;
+    let status = response.status();
+    if status.is_success() {
+        return read_page(response, LIST_PAGE_LIMIT, context).await;
+    }
+    // Never read an error body.
+    let message = String::new();
+    let error = pubky::Error::from(pubky::errors::RequestError::Server { status, message });
+    // After the first page the names read so far would be a cut list.
+    if last.is_none() && is_not_found(&error) {
+        return Ok(Vec::new());
+    }
+    Err(failed(error))
 }
 
 /// A failed session read: a rejection as [`session_error`] maps it, a failure
