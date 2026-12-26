@@ -10,11 +10,15 @@ use super::resolve::{
     decode_pubky_uri, directory_page, list_url, read_page, read_response, MAX_PUBKY_FILE_BYTES,
 };
 
-/// Entries asked for in each page of [`pubky_session_list_files`].
-const LIST_PAGE_LIMIT: u16 = 100;
+/// Entries asked for in each page of [`pubky_session_list_files`], the most a
+/// homeserver gives. The pages are read one after the other, so few are fast.
+const LIST_PAGE_LIMIT: u16 = 1_000;
 /// Pages after which [`pubky_session_list_files`] fails. Directories may grow
 /// for years, so this only stops a homeserver whose listing never ends.
-const LIST_MAX_PAGES: usize = 10_000;
+const LIST_MAX_PAGES: usize = 1_000;
+/// Bytes of names after which [`pubky_session_list_files`] fails, so that long
+/// names on that many pages can't fill the memory.
+const LIST_MAX_NAME_BYTES: usize = 64 * 1024 * 1024;
 
 pub(super) fn export_cookie_secret(session: &PubkySession) -> Result<String, PubkyError> {
     session
@@ -218,11 +222,11 @@ pub async fn pubky_session_list(
 /// `/`. Directories in it are left out.
 ///
 /// The names come from every page of the listing, or the call fails, as it does
-/// after 10,000 pages of up to 100 entries: a list is never cut off. It is
-/// empty only when the homeserver answers that the directory is missing or
-/// holds no file. A refusal is [`PubkyError::Identity`] with HTTP 401 or 403 in
-/// its reason, or [`PubkyError::AuthFailed`] when the homeserver refuses to
-/// restore the session, which says nothing about the directory.
+/// after 1,000 pages of up to 1,000 entries or 64 MiB of names: a list is never
+/// cut off. It is empty only when the homeserver answers that the directory is
+/// missing or holds no file. A refusal is [`PubkyError::Identity`] with HTTP
+/// 401 or 403 in its reason, or [`PubkyError::AuthFailed`] when the homeserver
+/// refuses to restore the session, which says nothing about the directory.
 ///
 /// The list isn't a snapshot: a file written or deleted while the pages are
 /// read can be missing. Accepts cookie and grant session secrets.
@@ -230,39 +234,55 @@ pub async fn pubky_session_list_files(
     session_secret: String,
     dir_path: String,
 ) -> Result<Vec<String>, PubkyError> {
-    list_files(session_secret, dir_path, LIST_MAX_PAGES).await
+    list_files(
+        &session_secret,
+        &dir_path,
+        LIST_MAX_PAGES,
+        LIST_MAX_NAME_BYTES,
+    )
+    .await
 }
 
-/// [`pubky_session_list_files`] of at most `max_pages` pages.
+/// [`pubky_session_list_files`] of at most `max_pages` pages and
+/// `max_name_bytes` of names.
 pub(super) async fn list_files(
-    session_secret: String,
-    dir_path: String,
+    session_secret: &str,
+    dir_path: &str,
     max_pages: usize,
+    max_name_bytes: usize,
 ) -> Result<Vec<String>, PubkyError> {
     const CONTEXT: &str = "list Pubky directory";
-    plain_session_path(&dir_path)?;
+    plain_session_path(dir_path)?;
     if !dir_path.ends_with('/') {
         return Err(PubkyError::invalid(format!(
             "{CONTEXT}: path must end with /"
         )));
     }
-    let dir_path = dir_path.as_str();
-    with_session(&session_secret, |session| async move {
+    with_session(session_secret, |session| async move {
         let invalid = |e: pubky::Error| PubkyError::invalid(format!("{CONTEXT}: {e}"));
         let directory = PubkyResource::new(session.public_key(), dir_path).map_err(invalid)?;
         let mut files = Vec::new();
+        let mut name_bytes = 0;
         let mut last: Option<PubkyResource> = None;
         // Homeservers may return short pages, so only an empty one ends the
         // list, one request after the last page.
         for _ in 0..=max_pages {
-            let entries = session_page(&session, &directory, last.as_ref(), CONTEXT).await?;
+            let cursor = last.as_ref();
+            let entries =
+                session_page(&session, session_secret, &directory, cursor, CONTEXT).await?;
             let Some(next) = entries.last().cloned() else {
                 return Ok(files);
             };
-            for uri in directory_page(&directory, last.as_ref(), LIST_PAGE_LIMIT, entries)? {
+            for uri in directory_page(&directory, cursor, LIST_PAGE_LIMIT, entries)? {
                 let uri = decode_pubky_uri(&uri, CONTEXT)?;
                 // A directory ends with `/`, which leaves no name.
                 if let Some(name) = uri.rsplit('/').next().filter(|name| !name.is_empty()) {
+                    name_bytes += name.len();
+                    if name_bytes > max_name_bytes {
+                        return Err(PubkyError::invalid(format!(
+                            "{CONTEXT}: names exceeded {max_name_bytes} bytes"
+                        )));
+                    }
                     files.push(name.to_string());
                 }
             }
@@ -283,6 +303,7 @@ pub(super) async fn list_files(
 /// there after [`renew_grant`], so every answer is the listing's own.
 async fn session_page(
     session: &PubkySession,
+    session_secret: &str,
     directory: &PubkyResource,
     last: Option<&PubkyResource>,
     context: &str,
@@ -304,10 +325,10 @@ async fn session_page(
         .map_err(failed)?;
     let request = match session.as_grant() {
         Some(grant) => request.bearer_auth(grant.current_bearer().await),
-        // The cookie is named after the user, as in the secret.
+        // The secret of a cookie session is the cookie's name and value.
         None => request.header(
             reqwest13::header::COOKIE,
-            export_cookie_secret(session)?.replacen(':', "=", 1),
+            session_secret.replacen(':', "=", 1),
         ),
     };
     let response = request.send().await.map_err(|e| failed(e.into()))?;

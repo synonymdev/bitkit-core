@@ -1683,10 +1683,10 @@ pub async fn pubky_session_list(
 /// read from every page of the listing through the user's session, `/priv/`
 /// directories included. Directories in it are left out.
 ///
-/// Every page is read or the call fails, as it does after 10,000 pages of up to
-/// 100 entries, a stop against a homeserver that never ends. The list is empty
-/// only for a missing directory or one without files. A refusal is
-/// [`PubkyError::Identity`] with HTTP 401 or 403 in its reason, or
+/// Every page is read or the call fails, as it does after 1,000 pages of up to
+/// 1,000 entries or 64 MiB of names, a stop against a homeserver that never
+/// ends. The list is empty only for a missing directory or one without files. A
+/// refusal is [`PubkyError::Identity`] with HTTP 401 or 403 in its reason, or
 /// [`PubkyError::AuthFailed`] when the homeserver refuses to restore the
 /// session, which says nothing about the directory.
 ///

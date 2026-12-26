@@ -47,6 +47,8 @@ pub(super) enum Answer {
     Usual,
     /// Never answer the TLS handshake.
     NoHandshake,
+    /// Without the body's length: it ends with the connection.
+    NoLength,
     /// Read the request and never answer.
     Silence,
     /// Answer with the start of the body and never send the rest.
@@ -67,6 +69,18 @@ pub(super) struct Script {
     pub(super) folder: Folder,
     /// The session of [`Homeserver::grant`].
     grant: Option<GrantSessionInfo>,
+    /// How many bearers the grant got. Only the last one is good.
+    bearers: usize,
+}
+
+impl Script {
+    /// Whether a request carries the cookie or the last bearer of `user`.
+    fn is_signed_in(&self, user: &pubky::PublicKey, head: &str) -> bool {
+        let cookie = format!("cookie: {}=cookie", user.z32());
+        let bearer = format!("authorization: Bearer bearer-{}", self.bearers);
+        head.lines()
+            .any(|line| line == cookie || (line == bearer && self.bearers > 0))
+    }
 }
 
 /// What [`FOLDER`] lists.
@@ -160,22 +174,19 @@ async fn write(stream: &mut (impl AsyncWrite + Unpin), bytes: &[u8]) -> std::io:
     stream.flush().await
 }
 
-/// The request line, or `None` when the client closed first.
-pub(super) async fn request_line(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
+/// The request line and headers, or `None` when the client closed first.
+pub(super) async fn request_head(stream: &mut (impl AsyncRead + Unpin)) -> Option<String> {
     let mut request = Vec::new();
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
         if stream.read_buf(&mut request).await.unwrap_or(0) == 0 {
             return None;
         }
     }
-    let head = String::from_utf8(request).unwrap();
-    Some(
-        head.lines()
-            .next()
-            .unwrap()
-            .trim_end_matches(" HTTP/1.1")
-            .to_string(),
-    )
+    Some(String::from_utf8(request).unwrap())
+}
+
+fn request_line(head: &str) -> &str {
+    head.lines().next().unwrap().trim_end_matches(" HTTP/1.1")
 }
 
 async fn serve(
@@ -196,12 +207,12 @@ async fn serve(
         return;
     }
     let mut stream = tls.accept(stream).await.unwrap();
-    let Some(line) = request_line(&mut stream).await else {
+    let Some(head) = request_head(&mut stream).await else {
         return;
     };
-    let (line, query) = match line.split_once('?') {
+    let (line, query) = match request_line(&head).split_once('?') {
         Some((line, query)) => (line.to_string(), query.to_string()),
-        None => (line, String::new()),
+        None => (request_line(&head).to_string(), String::new()),
     };
     let scripted = {
         let mut script = script.lock().unwrap();
@@ -215,19 +226,28 @@ async fn serve(
             (200, CookieSessionRecord::new(&user, root, None).serialize())
         }
         GRANT_SESSION => {
-            let session = script.lock().unwrap().grant.clone().unwrap();
-            let token = "bearer".into();
+            let mut script = script.lock().unwrap();
+            script.bearers += 1;
+            let session = script.grant.clone().unwrap();
+            let token = format!("bearer-{}", script.bearers);
             let answer = GrantSessionResponse { token, session };
             (200, serde_json::to_vec(&answer).unwrap())
         }
         PRIVATE_FILE | PUBLIC_FILE => (200, CONTENT.to_vec()),
-        FOLDER => script.lock().unwrap().folder.list(&user, &query),
+        FOLDER => {
+            let script = script.lock().unwrap();
+            if script.is_signed_in(&user, &head) {
+                script.folder.list(&user, &query)
+            } else {
+                (401, vec![])
+            }
+        }
         _ => (404, vec![]),
     };
     let mut length = body.len();
     let mut drip: &[u8] = &[];
     let sent = match scripted {
-        None | Some(Answer::Usual) => length,
+        None | Some(Answer::Usual | Answer::NoLength) => length,
         Some(Answer::Silence | Answer::NoHandshake) => {
             let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
             return;
@@ -242,9 +262,11 @@ async fn serve(
             0
         }
     };
-    let mut reply =
-        format!("HTTP/1.1 {status} X\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n")
-            .into_bytes();
+    let size = match scripted {
+        Some(Answer::NoLength) => String::new(),
+        _ => format!("content-length: {length}\r\n"),
+    };
+    let mut reply = format!("HTTP/1.1 {status} X\r\n{size}connection: close\r\n\r\n").into_bytes();
     reply.extend_from_slice(&body[..sent]);
     if write(&mut stream, &reply).await.is_err() {
         // The client hung up on an answer that is too long for it.
@@ -562,7 +584,8 @@ async fn a_read_ends_at_its_limit_during_the_address_look_up() {
         while let Ok((mut stream, _)) = listener.accept().await {
             let (asked, closed) = (asked_sender.clone(), closed_sender.clone());
             tokio::spawn(async move {
-                if let Some(line) = request_line(&mut stream).await {
+                if let Some(head) = request_head(&mut stream).await {
+                    let line = request_line(&head).to_string();
                     let _ = asked.send(line.clone());
                     let _ = closed.send(wait_for_close(stream, &line, &[], None).await);
                 }

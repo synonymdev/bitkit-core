@@ -14,7 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 use super::client::use_test_client;
 use super::identity_tests::{grant_secret, CLIENT_CONFIG};
 use super::read_limit_tests::{
-    assert_closed_at_limit, assert_over_limit, default_client, request_line, Answer, Folder,
+    assert_closed_at_limit, assert_over_limit, default_client, request_head, Answer, Folder,
     Homeserver, FOLDER, GRANT_SESSION, LIMIT_MS, SESSION,
 };
 use super::session::list_files;
@@ -25,15 +25,20 @@ async fn list(secret: String, timeout_ms: Option<u64>) -> Result<Vec<String>, Pu
     pubky_session_list_files(secret, "/priv/folder/".into(), timeout_ms).await
 }
 
-/// A homeserver whose folder holds this many files.
+/// A homeserver whose folder holds this many files, and which gives at most 100
+/// of them in a page.
 async fn holding(files: usize) -> Homeserver {
     let homeserver = Homeserver::start(&[]).await;
-    homeserver.script.lock().unwrap().folder.entries = names(files);
+    homeserver.script.lock().unwrap().folder = Folder {
+        entries: names(files),
+        page: Some(100),
+        ..Folder::default()
+    };
     homeserver
 }
 
 fn names(files: usize) -> Vec<String> {
-    (0..files).map(|file| format!("{file:03}")).collect()
+    (0..files).map(|file| format!("{file:04}")).collect()
 }
 
 #[tokio::test]
@@ -44,10 +49,11 @@ async fn a_list_has_the_files_of_every_page() {
     for (files, page, requests) in [
         (0, None, 1),
         (1, None, 2),
-        (99, None, 2),
-        (100, None, 2),
-        (101, None, 3),
-        (250, None, 4),
+        (999, None, 2),
+        (1_000, None, 2),
+        (1_001, None, 3),
+        (2_500, None, 4),
+        (250, Some(100), 4),
         (101, Some(1), 102),
     ] {
         let homeserver = holding(files).await;
@@ -202,14 +208,18 @@ async fn a_list_that_does_not_end_fails() {
 
     let homeserver = holding(3).await;
     homeserver.script.lock().unwrap().folder.page = Some(1);
-    let list_pages = |max| list_files(homeserver.secret(), "/priv/folder/".into(), max);
-    assert_eq!(list_pages(3).await.unwrap(), names(3));
-    let result = list_pages(2).await;
-    assert!(
-        matches!(&result, Err(PubkyError::InvalidInput { reason })
-            if reason.contains("exceeded 2 pages")),
-        "{result:?}"
-    );
+    let secret = homeserver.secret();
+    let list_up_to = |pages, bytes| list_files(&secret, "/priv/folder/", pages, bytes);
+    // Three names of four bytes each.
+    assert_eq!(list_up_to(3, 12).await.unwrap(), names(3));
+    for (pages, bytes, exceeded) in [(2, 12, "exceeded 2 pages"), (3, 11, "exceeded 11 bytes")] {
+        let result = list_up_to(pages, bytes).await;
+        assert!(
+            matches!(&result, Err(PubkyError::InvalidInput { reason })
+                if reason.ends_with(exceeded)),
+            "{result:?}"
+        );
+    }
     default_client().await;
 }
 
@@ -218,15 +228,18 @@ async fn a_list_refuses_a_page_over_its_size_limit() {
     let _client = CLIENT_CONFIG.lock().await;
     let homeserver = Homeserver::start(&[]).await;
     let long = "a".repeat(5_000);
-    let entries = names(100).into_iter().map(|name| name + &long).collect();
+    let entries = names(1_000).into_iter().map(|name| name + &long).collect();
     homeserver.script.lock().unwrap().folder.entries = entries;
-    let result = list(homeserver.secret(), None).await;
-    assert!(
-        matches!(&result, Err(PubkyError::InvalidInput { reason })
-            if reason == "list Pubky directory: response exceeds 409600 bytes"),
-        "{:?}",
-        result.map(|names| names.len())
-    );
+    for answer in [Answer::Usual, Answer::NoLength] {
+        homeserver.script.lock().unwrap().next = vec![(FOLDER, answer)];
+        let result = list(homeserver.secret(), None).await;
+        assert!(
+            matches!(&result, Err(PubkyError::InvalidInput { reason })
+                if reason == "list Pubky directory: response exceeds 4096000 bytes"),
+            "{answer:?}: {:?}",
+            result.map(|names| names.len())
+        );
+    }
     default_client().await;
 }
 
@@ -321,7 +334,7 @@ async fn relay(answers: Option<(u16, Vec<u8>)>, cached: Option<&SignedPacket>) {
     tokio::spawn(async move {
         let mut open = Vec::new();
         while let Ok((mut stream, _)) = listener.accept().await {
-            let _ = request_line(&mut stream).await;
+            let _ = request_head(&mut stream).await;
             match &answers {
                 Some((status, body)) => answer(stream, *status, body).await,
                 None => open.push(stream),
@@ -413,7 +426,7 @@ async fn a_move_seen_during_the_check_counts() {
     let cache = use_relay(&address, Some(&here));
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
-            let _ = request_line(&mut stream).await;
+            let _ = request_head(&mut stream).await;
             // Another call learns of the move before this relay answers.
             cache.put(&moved.public_key().into(), &moved);
             answer(stream, 200, &here.to_relay_payload()).await;
