@@ -87,7 +87,7 @@ async fn opening_makes_no_network_call_and_reads_everything_from_disk() {
     assert_eq!(transactions[0].txid, pending.to_string());
     assert!(!transactions[0].is_confirmed);
     assert_eq!(transactions[0].amount_sats, 30_000);
-    assert_eq!(transactions[0].last_seen, Some(1_800_000_000));
+    assert_eq!(transactions[0].last_seen, Some(chain.first_sync_time));
     assert_eq!(transactions[1].txid, confirmed.to_string());
     assert_eq!(transactions[1].confirmation_height, Some(1));
     assert_eq!(transactions[1].confirmation_time, Some(1_700_000_001));

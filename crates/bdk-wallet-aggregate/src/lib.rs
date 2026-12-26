@@ -973,6 +973,7 @@ where
 	///    wallets and retries.
 	fn build_cross_wallet_rbf_with_fallback(
 		&mut self, original_tx: &Transaction, new_fee_rate: FeeRate,
+		excluded_outpoints: &HashSet<OutPoint>,
 	) -> Result<Transaction, Error> {
 		// Attempt 1: change-only bump.
 		match rbf::build_cross_wallet_rbf(
@@ -1006,6 +1007,7 @@ where
 			.into_iter()
 			.filter(|u| !original_outpoints.contains(&u.outpoint))
 			.filter(|u| u.outpoint.txid != original_txid)
+			.filter(|u| !excluded_outpoints.contains(&u.outpoint))
 			.collect();
 
 		if available.is_empty() {
@@ -1060,6 +1062,26 @@ where
 			excluded_outpoints,
 			wallets: &self.wallets,
 			recipient_script: None,
+			include_payment_overhead: true,
+		})
+	}
+
+	/// Run coin selection across all wallets for a payment to `recipient_script`, whose exact
+	/// output weight is charged. A selection this returns funds a transaction with that one
+	/// recipient at `fee_rate`, with or without change.
+	pub fn select_utxos_for_payment(
+		&self, target_amount: u64, available_utxos: Vec<LocalOutput>, fee_rate: FeeRate,
+		algorithm: CoinSelectionAlgorithm, drain_script: &Script, recipient_script: &Script,
+	) -> Result<Vec<OutPoint>, Error> {
+		utxo::select_utxos_with_algorithm(utxo::SelectionRequest {
+			target_amount,
+			available_utxos,
+			fee_rate,
+			algorithm,
+			drain_script,
+			excluded_outpoints: &[],
+			wallets: &self.wallets,
+			recipient_script: Some(recipient_script),
 			include_payment_overhead: true,
 		})
 	}
@@ -1134,6 +1156,21 @@ where
 		&self, deficit: Amount, fee_rate: FeeRate, excluded_txids: &HashSet<Txid>,
 		segwit_only: bool, algorithm: CoinSelectionAlgorithm,
 	) -> Result<Vec<UtxoPsbtInfo>, Error> {
+		self.select_non_primary_foreign_utxos_excluding(
+			deficit,
+			fee_rate,
+			excluded_txids,
+			&HashSet::new(),
+			segwit_only,
+			algorithm,
+		)
+	}
+
+	fn select_non_primary_foreign_utxos_excluding(
+		&self, deficit: Amount, fee_rate: FeeRate, excluded_txids: &HashSet<Txid>,
+		excluded_outpoints: &HashSet<OutPoint>, segwit_only: bool,
+		algorithm: CoinSelectionAlgorithm,
+	) -> Result<Vec<UtxoPsbtInfo>, Error> {
 		let primary_outpoints: HashSet<OutPoint> =
 			self.primary_wallet().list_unspent().map(|u| u.outpoint).collect();
 
@@ -1142,6 +1179,7 @@ where
 			.into_iter()
 			.filter(|u| !primary_outpoints.contains(&u.outpoint))
 			.filter(|u| !excluded_txids.contains(&u.outpoint.txid))
+			.filter(|u| !excluded_outpoints.contains(&u.outpoint))
 			.filter(|u| {
 				!segwit_only
 					|| u.txout.script_pubkey.witness_version().is_some()
@@ -1285,7 +1323,7 @@ where
 			bal_b.cmp(&bal_a)
 		});
 
-		let build_key = matching_keys[0];
+		let build_key = *matching_keys.first().ok_or(Error::NoSpendableOutputs)?;
 
 		let psbt = self.build_tx_unified(
 			&build_key,
@@ -1534,6 +1572,16 @@ where
 	pub fn build_rbf(
 		&mut self, txid: Txid, new_fee_rate: FeeRate,
 	) -> Result<(Transaction, Amount), Error> {
+		self.build_rbf_excluding(txid, new_fee_rate, &HashSet::new())
+	}
+
+	/// [`Self::build_rbf`], never adding one of `excluded_outpoints` as an extra input.
+	///
+	/// A caller that holds coins for another transaction it has built but not yet recorded in
+	/// the wallets names them here, so the replacement cannot spend them too.
+	pub fn build_rbf_excluding(
+		&mut self, txid: Txid, new_fee_rate: FeeRate, excluded_outpoints: &HashSet<OutPoint>,
+	) -> Result<(Transaction, Amount), Error> {
 		// Find original transaction.
 		let original_tx = self.find_tx(txid).ok_or(Error::TransactionNotFound)?;
 
@@ -1555,9 +1603,13 @@ where
 		let is_primary = self.is_primary_only_tx(txid);
 
 		let tx = if is_primary {
-			self.build_rbf_primary_with_fallback(txid, new_fee_rate)?
+			self.build_rbf_primary_with_fallback(txid, new_fee_rate, excluded_outpoints)?
 		} else {
-			self.build_cross_wallet_rbf_with_fallback(&original_tx, new_fee_rate)?
+			self.build_cross_wallet_rbf_with_fallback(
+				&original_tx,
+				new_fee_rate,
+				excluded_outpoints,
+			)?
 		};
 
 		Ok((tx, original_fee))
@@ -1567,14 +1619,16 @@ where
 	/// enough funds for the higher fee, fall back to adding non-primary
 	/// UTXOs as additional inputs.
 	fn build_rbf_primary_with_fallback(
-		&mut self, txid: Txid, fee_rate: FeeRate,
+		&mut self, txid: Txid, fee_rate: FeeRate, excluded_outpoints: &HashSet<OutPoint>,
 	) -> Result<Transaction, Error> {
+		let unspendable: Vec<OutPoint> = excluded_outpoints.iter().copied().collect();
 		// Attempt 1: primary-only fee bump.
 		let primary_result: Result<Psbt, Error> = {
 			let wallet = self.wallets.get_mut(&self.primary).ok_or(Error::WalletNotFound)?;
 			match wallet.build_fee_bump(txid) {
 				Ok(mut builder) => {
 					builder.fee_rate(fee_rate);
+					builder.unspendable(unspendable.clone());
 					builder.finish().map_err(|e| {
 						log::debug!("Primary-only RBF failed: {}", e);
 						map_tx_builder_error(e)
@@ -1606,10 +1660,11 @@ where
 				let deficit = required_value.checked_sub(absorbable).unwrap_or(Amount::ZERO);
 
 				let excluded_txids = HashSet::from([txid]);
-				let non_primary_infos = self.select_non_primary_foreign_utxos(
+				let non_primary_infos = self.select_non_primary_foreign_utxos_excluding(
 					deficit,
 					fee_rate,
 					&excluded_txids,
+					excluded_outpoints,
 					false,
 					CoinSelectionAlgorithm::BranchAndBound,
 				)?;
@@ -1623,6 +1678,7 @@ where
 					Error::OnchainTxCreationFailed
 				})?;
 				builder.fee_rate(fee_rate);
+				builder.unspendable(unspendable);
 
 				for info in &non_primary_infos {
 					builder
@@ -2189,6 +2245,160 @@ mod tests {
 		builder.finish().expect("builder must accept the changeless low-fee selection");
 	}
 
+	/// A wallet of a few large coins and many coins that cost more to spend than they hold.
+	fn wallet_with_uneconomical_coins() -> AggregateWallet<u8, NoopPersister> {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		for index in 0..4u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(9_000), index + 1);
+		}
+		for index in 0..14u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(2_000), index + 0x40);
+		}
+		AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![])
+	}
+
+	/// At 40 sat/vB a P2WPKH input costs 2,720 sats, so the 2,000 sat coins only lower what a
+	/// selection pays. The large coins fund the payment alone; a random draw over every coin
+	/// used to fail here depending on the order it drew them in.
+	#[test]
+	fn selection_leaves_out_coins_that_cost_more_than_they_hold() {
+		let fee_rate = FeeRate::from_sat_per_vb(40).unwrap();
+		let target_amount = 15_000u64;
+		for algorithm in [
+			CoinSelectionAlgorithm::BranchAndBound,
+			CoinSelectionAlgorithm::LargestFirst,
+			CoinSelectionAlgorithm::OldestFirst,
+			CoinSelectionAlgorithm::SingleRandomDraw,
+		] {
+			// The random algorithms draw another order each run.
+			for _ in 0..40 {
+				let mut aggregate = wallet_with_uneconomical_coins();
+				let drain_script = aggregate
+					.primary_wallet()
+					.peek_address(KeychainKind::Internal, 0)
+					.address
+					.script_pubkey();
+				let recipient = recipient_script();
+				let unspent = aggregate.list_unspent();
+				let selected = aggregate
+					.select_utxos_for_payment(
+						target_amount,
+						unspent.clone(),
+						fee_rate,
+						algorithm,
+						&drain_script,
+						&recipient,
+					)
+					.unwrap_or_else(|e| panic!("{algorithm:?} selection failed: {e:?}"));
+				assert!(!selected.is_empty());
+				for utxo in unspent.iter().filter(|u| selected.contains(&u.outpoint)) {
+					assert_eq!(utxo.txout.value.to_sat(), 9_000, "{algorithm:?}");
+				}
+
+				let infos = aggregate.prepare_outpoints_for_psbt(&selected).unwrap();
+				let mut builder = aggregate.primary_wallet_mut().build_tx();
+				builder
+					.add_recipient(recipient, Amount::from_sat(target_amount))
+					.fee_rate(fee_rate);
+				utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
+				builder.manually_selected_only();
+				builder.finish().unwrap_or_else(|e| panic!("{algorithm:?} build failed: {e}"));
+			}
+		}
+	}
+
+	#[test]
+	fn selection_over_only_uneconomical_coins_reports_insufficient_funds() {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		for index in 0..10u8 {
+			fund_wallet(&mut wallet, Amount::from_sat(2_000), index + 1);
+		}
+		let aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+		let drain_script = aggregate
+			.primary_wallet()
+			.peek_address(KeychainKind::Internal, 0)
+			.address
+			.script_pubkey();
+		for algorithm in [
+			CoinSelectionAlgorithm::BranchAndBound,
+			CoinSelectionAlgorithm::LargestFirst,
+			CoinSelectionAlgorithm::OldestFirst,
+			CoinSelectionAlgorithm::SingleRandomDraw,
+		] {
+			assert_eq!(
+				aggregate.select_utxos_for_payment(
+					1_000,
+					aggregate.list_unspent(),
+					FeeRate::from_sat_per_vb(40).unwrap(),
+					algorithm,
+					&drain_script,
+					&recipient_script(),
+				),
+				Err(Error::InsufficientFunds),
+				"{algorithm:?}"
+			);
+		}
+	}
+
+	/// The wallet of synonymdev/bitkit-android#843: every algorithm funds the payment, at
+	/// every fee rate the coins can carry it at, and the builder accepts what was selected.
+	#[test]
+	fn fragmented_wallet_funds_a_payment_with_every_algorithm_and_fee_rate() {
+		let utxo_amounts = [
+			2_000u64, 3_500, 4_200, 5_000, 6_100, 7_800, 2_500, 3_000, 8_900, 4_500, 2_100, 5_500,
+			3_200, 6_700, 9_100, 4_800, 2_700, 7_300,
+		];
+		let target_amount = 35_000u64;
+		for sat_per_vb in [1u64, 2, 3, 5, 8, 10, 15, 20] {
+			let fee_rate = FeeRate::from_sat_per_vb(sat_per_vb).unwrap();
+			for algorithm in [
+				CoinSelectionAlgorithm::BranchAndBound,
+				CoinSelectionAlgorithm::LargestFirst,
+				CoinSelectionAlgorithm::OldestFirst,
+				CoinSelectionAlgorithm::SingleRandomDraw,
+			] {
+				for _ in 0..10 {
+					let mut persister = NoopPersister;
+					let mut wallet = create_empty_wallet(&mut persister);
+					for (index, amount) in utxo_amounts.iter().enumerate() {
+						fund_wallet(&mut wallet, Amount::from_sat(*amount), index as u8 + 1);
+					}
+					let mut aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+					let drain_script = aggregate
+						.primary_wallet()
+						.peek_address(KeychainKind::Internal, 0)
+						.address
+						.script_pubkey();
+					let recipient = recipient_script();
+					let selected = aggregate
+						.select_utxos_for_payment(
+							target_amount,
+							aggregate.list_unspent(),
+							fee_rate,
+							algorithm,
+							&drain_script,
+							&recipient,
+						)
+						.unwrap_or_else(|e| {
+							panic!("{algorithm:?} at {sat_per_vb} sat/vB failed: {e:?}")
+						});
+					let infos = aggregate.prepare_outpoints_for_psbt(&selected).unwrap();
+					let mut builder = aggregate.primary_wallet_mut().build_tx();
+					builder
+						.add_recipient(recipient, Amount::from_sat(target_amount))
+						.fee_rate(fee_rate);
+					utxo::add_utxos_to_tx_builder(&mut builder, &infos).unwrap();
+					builder.manually_selected_only();
+					builder.finish().unwrap_or_else(|e| {
+						panic!("{algorithm:?} at {sat_per_vb} sat/vB did not build: {e}")
+					});
+				}
+			}
+		}
+	}
+
 	#[test]
 	fn p2wpkh_change_below_generic_dust_limit_is_accepted() {
 		let mut persister = NoopPersister;
@@ -2647,6 +2857,66 @@ mod tests {
 		assert!(replacement_fee >= original_fee + minimum_fee_increase);
 	}
 
+	/// The primary changed after the payment, so its change is on the old primary's keychain.
+	#[test]
+	fn rbf_reduces_the_change_of_a_payment_built_before_the_primary_changed() {
+		let mut old_primary_persister = NoopPersister;
+		let mut old_primary =
+			create_empty_wallet_from_xprv(&mut old_primary_persister, test_xprv_from_byte(0x81));
+		let funding = fund_wallet(&mut old_primary, Amount::from_sat(100_000), 0x82);
+		let funding_outpoint = OutPoint { txid: funding.compute_txid(), vout: 0 };
+		let mut new_primary_persister = NoopPersister;
+		let mut new_primary =
+			create_empty_wallet_from_xprv(&mut new_primary_persister, test_xprv_from_byte(0x83));
+		confirm_transactions(&mut [&mut old_primary, &mut new_primary], &[funding]);
+
+		let mut psbt = {
+			let mut builder = old_primary.build_tx();
+			builder
+				.add_utxo(funding_outpoint)
+				.unwrap()
+				.add_recipient(recipient_script(), Amount::from_sat(40_000))
+				.fee_rate(FeeRate::from_sat_per_kwu(250))
+				.manually_selected_only();
+			builder.finish().unwrap()
+		};
+		assert!(old_primary.sign(&mut psbt, SignOptions::default()).unwrap());
+		let original_tx = psbt.extract_tx().unwrap();
+		let change = original_tx
+			.output
+			.iter()
+			.find(|output| output.script_pubkey != recipient_script())
+			.unwrap()
+			.clone();
+		old_primary.apply_unconfirmed_txs([(original_tx.clone(), 2)]);
+
+		let mut aggregate = AggregateWallet::new(
+			old_primary,
+			old_primary_persister,
+			0u8,
+			vec![(1u8, new_primary, new_primary_persister)],
+		);
+		aggregate.set_primary(1).unwrap();
+
+		let fee_rate = FeeRate::from_sat_per_kwu(2_500);
+		let (replacement, original_fee) =
+			aggregate.build_rbf(original_tx.compute_txid(), fee_rate).unwrap();
+
+		assert_eq!(replacement.input.len(), 1);
+		assert_eq!(replacement.input[0].previous_output, funding_outpoint);
+		assert!(replacement.output.iter().any(|output| {
+			output.script_pubkey == recipient_script() && output.value == Amount::from_sat(40_000)
+		}));
+		let new_change = replacement
+			.output
+			.iter()
+			.find(|output| output.script_pubkey == change.script_pubkey)
+			.unwrap();
+		let new_fee = aggregate.calculate_tx_fee(&replacement).unwrap();
+		assert_eq!(change.value - new_change.value, new_fee - original_fee);
+		assert!(new_fee >= fee_rate.fee_wu(replacement.weight()).unwrap());
+	}
+
 	fn cross_wallet_dust_rbf_fixture(
 		confirm_spare: bool,
 	) -> (AggregateWallet<u8, NoopPersister>, Transaction, OutPoint, ScriptBuf) {
@@ -2726,6 +2996,101 @@ mod tests {
 		let required_fee = std::cmp::max(target_fee, original_fee + incremental_fee);
 		let excess_fee = replacement_fee.checked_sub(required_fee).unwrap();
 		assert!(excess_fee <= Amount::from_sat(5));
+	}
+
+	#[test]
+	fn cross_wallet_rbf_does_not_add_an_excluded_input() {
+		let (mut aggregate, original_tx, spare_outpoint, _) = cross_wallet_dust_rbf_fixture(true);
+
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(
+					original_tx.compute_txid(),
+					FeeRate::from_sat_per_kwu(1_200),
+					&HashSet::from([spare_outpoint]),
+				)
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
+	}
+
+	/// A payment that leaves dust-sized change, so a higher fee needs another input.
+	fn primary_rbf_fixture(
+		secondary_spare: bool,
+	) -> (AggregateWallet<u8, NoopPersister>, Txid, OutPoint) {
+		let mut primary_persister = NoopPersister;
+		let mut primary =
+			create_empty_wallet_from_xprv(&mut primary_persister, test_xprv_from_byte(0x71));
+		let funding = fund_wallet(&mut primary, Amount::from_sat(52_000), 0x72);
+		let funding_outpoint = OutPoint { txid: funding.compute_txid(), vout: 0 };
+
+		let mut secondary_persister = NoopPersister;
+		let mut secondary =
+			create_empty_wallet_from_xprv(&mut secondary_persister, test_xprv_from_byte(0x73));
+		let spare = if secondary_spare {
+			fund_wallet(&mut secondary, Amount::from_sat(40_000), 0x74)
+		} else {
+			fund_wallet(&mut primary, Amount::from_sat(40_000), 0x74)
+		};
+		let spare_outpoint = OutPoint { txid: spare.compute_txid(), vout: 0 };
+		confirm_transactions(&mut [&mut primary, &mut secondary], &[funding, spare]);
+
+		let mut psbt = {
+			let mut builder = primary.build_tx();
+			builder
+				.add_utxo(funding_outpoint)
+				.unwrap()
+				.add_recipient(recipient_script(), Amount::from_sat(50_000))
+				.fee_rate(FeeRate::from_sat_per_kwu(250))
+				.manually_selected_only();
+			builder.finish().unwrap()
+		};
+		assert!(primary.sign(&mut psbt, SignOptions::default()).unwrap());
+		let original_tx = psbt.extract_tx().unwrap();
+		let txid = original_tx.compute_txid();
+		primary.apply_unconfirmed_txs([(original_tx, 2)]);
+
+		let aggregate = AggregateWallet::new(
+			primary,
+			primary_persister,
+			0u8,
+			vec![(1u8, secondary, secondary_persister)],
+		);
+		(aggregate, txid, spare_outpoint)
+	}
+
+	#[test]
+	fn primary_rbf_does_not_add_an_excluded_primary_input() {
+		let fee_rate = FeeRate::from_sat_per_kwu(25_000);
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(false);
+		let (replacement, _) = aggregate.build_rbf(txid, fee_rate).unwrap();
+		assert!(replacement.input.iter().any(|input| input.previous_output == spare_outpoint));
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(false);
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(txid, fee_rate, &HashSet::from([spare_outpoint]))
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
+	}
+
+	#[test]
+	fn primary_rbf_does_not_add_an_excluded_secondary_input() {
+		let fee_rate = FeeRate::from_sat_per_kwu(25_000);
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(true);
+		let (replacement, _) = aggregate.build_rbf(txid, fee_rate).unwrap();
+		assert!(replacement.input.iter().any(|input| input.previous_output == spare_outpoint));
+
+		let (mut aggregate, txid, spare_outpoint) = primary_rbf_fixture(true);
+		assert_eq!(
+			aggregate
+				.build_rbf_excluding(txid, fee_rate, &HashSet::from([spare_outpoint]))
+				.unwrap_err(),
+			Error::InsufficientFunds
+		);
 	}
 
 	#[test]
@@ -3636,6 +4001,42 @@ mod tests {
 			}],
 		};
 		assert_eq!(aggregate.sign_owned_inputs(tx), Err(Error::OnchainTxSigningFailed));
+	}
+
+	// Whose an input is does not depend on what the PSBT says it spends: an output of ours
+	// named with someone else's script is still ours, and must not come back unsigned.
+	#[test]
+	fn an_owned_outpoint_is_ours_whatever_script_the_psbt_names() {
+		let mut persister = NoopPersister;
+		let mut wallet = create_empty_wallet(&mut persister);
+		let funding_tx = fund_wallet(&mut wallet, Amount::from_sat(100_000), 7);
+		let mut aggregate = AggregateWallet::<u8, _>::new(wallet, persister, 0, vec![]);
+		let tx = Transaction {
+			version: bitcoin::transaction::Version::TWO,
+			lock_time: bitcoin::blockdata::locktime::absolute::LockTime::ZERO,
+			input: vec![TxIn {
+				previous_output: OutPoint { txid: funding_tx.compute_txid(), vout: 0 },
+				..Default::default()
+			}],
+			output: vec![TxOut {
+				value: Amount::from_sat(90_000),
+				script_pubkey: recipient_script(),
+			}],
+		};
+
+		// With the output it really spends, both ways of carrying it: signed.
+		let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(tx.clone()).unwrap();
+		psbt.inputs[0].witness_utxo = Some(funding_tx.output[0].clone());
+		psbt.inputs[0].non_witness_utxo = Some(funding_tx.clone());
+		let signed = aggregate.sign_psbt_all(psbt).unwrap();
+		assert!(!signed.input[0].witness.is_empty());
+
+		let mut psbt = bitcoin::psbt::Psbt::from_unsigned_tx(tx).unwrap();
+		psbt.inputs[0].witness_utxo = Some(TxOut {
+			value: Amount::from_sat(100_000),
+			script_pubkey: p2wsh_recipient_script(),
+		});
+		assert_eq!(aggregate.sign_psbt_all(psbt), Err(Error::OnchainTxSigningFailed));
 	}
 
 	// Repro, LDK-shaped: BumpTransactionEventHandler builds the anchor/HTLC PSBT with the foreign
