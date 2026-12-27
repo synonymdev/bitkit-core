@@ -5,7 +5,8 @@ use uuid::{Uuid, Variant};
 
 use super::{archive, validate_peer, IdentityMismatch, InvalidBackup, LegacyPaykitBackupError};
 
-/// A historical attempt from the payer's accounting ledger.
+/// A payment this wallet made or tried to make: an attempt in its accounting ledger or,
+/// where that has none, a proof it sent to the payee.
 #[cfg_attr(test, derive(PartialEq))]
 #[derive(uniffi::Record)]
 pub struct LegacyPaykitPaymentAttempt {
@@ -13,10 +14,11 @@ pub struct LegacyPaykitPaymentAttempt {
     pub payment_request_id: String,
     pub period_starts_at: Option<String>,
     pub period_ends_at: Option<String>,
-    /// Local accounting identifier. It does not establish a wallet transaction match.
+    /// Identifier of the attempt or proof. It does not establish a wallet transaction match.
     pub attempt_id: String,
     pub amount: String,
     pub asset: String,
+    /// When the payment started, or its proof was written.
     pub admitted_at: String,
     pub outcome: LegacyPaykitPaymentOutcome,
     /// Whether an Allowance started it, not the user.

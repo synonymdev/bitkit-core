@@ -7575,7 +7575,7 @@ public struct LegacyPaykitBackup {
      */
     public var blockedPublicKeys: [String]
     /**
-     * Historical payer accounting entries. No attempt may be dispatched from this data.
+     * What this wallet paid or tried to pay. No attempt may be dispatched from this data.
      */
     public var paymentAttempts: [LegacyPaykitPaymentAttempt]
     /**
@@ -7593,7 +7593,7 @@ public struct LegacyPaykitBackup {
          * Raw z32 public keys, including blocks without a saved contact.
          */blockedPublicKeys: [String], 
         /**
-         * Historical payer accounting entries. No attempt may be dispatched from this data.
+         * What this wallet paid or tried to pay. No attempt may be dispatched from this data.
          */paymentAttempts: [LegacyPaykitPaymentAttempt], 
         /**
          * Previously retrieved receipts and locally issued receipt summaries.
@@ -7779,7 +7779,8 @@ public func FfiConverterTypeLegacyPaykitContact_lower(_ value: LegacyPaykitConta
 
 
 /**
- * A historical attempt from the payer's accounting ledger.
+ * A payment this wallet made or tried to make: an attempt in its accounting ledger or,
+ * where that has none, a proof it sent to the payee.
  */
 public struct LegacyPaykitPaymentAttempt {
     public var counterparty: String
@@ -7787,11 +7788,14 @@ public struct LegacyPaykitPaymentAttempt {
     public var periodStartsAt: String?
     public var periodEndsAt: String?
     /**
-     * Local accounting identifier. It does not establish a wallet transaction match.
+     * Identifier of the attempt or proof. It does not establish a wallet transaction match.
      */
     public var attemptId: String
     public var amount: String
     public var asset: String
+    /**
+     * When the payment started, or its proof was written.
+     */
     public var admittedAt: String
     public var outcome: LegacyPaykitPaymentOutcome
     /**
@@ -7807,8 +7811,11 @@ public struct LegacyPaykitPaymentAttempt {
     // declare one manually.
     public init(counterparty: String, paymentRequestId: String, periodStartsAt: String?, periodEndsAt: String?, 
         /**
-         * Local accounting identifier. It does not establish a wallet transaction match.
-         */attemptId: String, amount: String, asset: String, admittedAt: String, outcome: LegacyPaykitPaymentOutcome, 
+         * Identifier of the attempt or proof. It does not establish a wallet transaction match.
+         */attemptId: String, amount: String, asset: String, 
+        /**
+         * When the payment started, or its proof was written.
+         */admittedAt: String, outcome: LegacyPaykitPaymentOutcome, 
         /**
          * Whether an Allowance started it, not the user.
          */isAutomatic: Bool, 

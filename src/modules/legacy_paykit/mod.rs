@@ -4,7 +4,9 @@
 mod archive;
 mod history;
 mod notes;
+mod proofs;
 mod receipts;
+mod requests;
 mod shared;
 pub use shared::fetch_legacy_paykit_state;
 #[cfg(test)]
@@ -17,6 +19,7 @@ use zeroize::Zeroizing;
 
 use super::pubky::parse_public_key;
 pub use history::{LegacyPaykitPaymentAttempt, LegacyPaykitPaymentOutcome, LegacyPaykitReceipt};
+use requests::Requests;
 use LegacyPaykitBackupError::{IdentityMismatch, InvalidBackup, UnsupportedVersion};
 
 // The shared state backing a 3.2 export is limited to 64 MiB.
@@ -30,7 +33,7 @@ pub struct LegacyPaykitBackup {
     pub contacts: Vec<LegacyPaykitContact>,
     /// Raw z32 public keys, including blocks without a saved contact.
     pub blocked_public_keys: Vec<String>,
-    /// Historical payer accounting entries. No attempt may be dispatched from this data.
+    /// What this wallet paid or tried to pay. No attempt may be dispatched from this data.
     pub payment_attempts: Vec<LegacyPaykitPaymentAttempt>,
     /// Previously retrieved receipts and locally issued receipt summaries.
     pub receipts: Vec<LegacyPaykitReceipt>,
@@ -88,8 +91,8 @@ pub fn read_legacy_paykit_backup(
         backup.contact_records,
         backup.accounting,
         backup.receipts,
-        backup.requests_sent.0,
-        backup.requests_received.0,
+        backup.outbound,
+        backup.incoming,
         &owner,
     )
 }
@@ -108,20 +111,18 @@ fn project(
     records: Vec<archive::Contact<'_>>,
     accounting: Option<archive::Accounting<'_>>,
     receipts: archive::ReceiptHistory<'_>,
-    requests_sent: Vec<archive::Request<'_>>,
-    requests_received: Vec<archive::Request<'_>>,
+    outbound: archive::Messages<'_, archive::Outbound<'_>>,
+    incoming: archive::Messages<'_, archive::Incoming<'_>>,
     owner: &str,
 ) -> Result<LegacyPaykitBackup, LegacyPaykitBackupError> {
     let blocked = blocked_peers(peers, owner)?;
     let contacts = saved_contacts(records, owner, &blocked)?;
     let mut payment_attempts = history::attempts(accounting, owner)?;
     let mut receipts = receipts::read(receipts, owner);
-    notes::add(
-        requests_sent,
-        requests_received,
-        &mut payment_attempts,
-        &mut receipts,
-    );
+    let sent = Requests::new(outbound.requests);
+    let received = Requests::new(incoming.requests);
+    proofs::add(outbound.proofs, &received, &mut payment_attempts, owner);
+    notes::add(&sent, &received, &mut payment_attempts, &mut receipts);
     Ok(LegacyPaykitBackup {
         contacts,
         blocked_public_keys: blocked.into_iter().map(str::to_owned).collect(),
