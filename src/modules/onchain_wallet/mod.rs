@@ -1,5 +1,6 @@
 //! `OnchainWallet`: the on-chain wallet on `bdk_wallet`, stored locally. See the README.
 
+mod batching;
 mod descriptors;
 mod electrum;
 mod errors;

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use bdk_chain::spk_client::{FullScanRequest, SyncRequest};
-use bdk_chain::ChainPosition;
+use bdk_chain::{ChainPosition, ConfirmationBlockTime};
 use bdk_wallet::{
     KeychainKind, LoadError, LoadMismatch, LoadWithPersistError, PersistedWallet, Update, Wallet,
 };
@@ -163,6 +163,8 @@ struct SyncPlan {
     accounts: Vec<PlannedSync>,
     /// The wallet's transactions, which the server need not send again.
     cached_txs: Vec<Arc<Transaction>>,
+    /// The blocks they are proven to be in.
+    cached_blocks: Vec<(Txid, ConfirmationBlockTime)>,
     /// `WalletState::changes` when the requests were taken.
     changes: u64,
     /// The transactions this wallet broadcast, as they were when the requests were taken.
@@ -1226,6 +1228,13 @@ impl OnchainWallet {
             Ok(SyncPlan {
                 accounts: planned,
                 cached_txs: state.aggregate.cached_txs(),
+                cached_blocks: state
+                    .aggregate
+                    .wallets()
+                    .values()
+                    .flat_map(|wallet| wallet.tx_graph().all_anchors())
+                    .flat_map(|(txid, blocks)| blocks.iter().map(|block| (*txid, *block)))
+                    .collect(),
                 changes: state.changes,
                 tracked: state.sends.tracked(&state.aggregate),
                 uncounted: state.sends.uncounted(&state.aggregate),
@@ -1368,6 +1377,7 @@ impl OnchainWallet {
         let SyncPlan {
             accounts: planned,
             cached_txs,
+            cached_blocks,
             changes: planned_changes,
             tracked,
             uncounted,
@@ -1382,7 +1392,12 @@ impl OnchainWallet {
         if server_generation != wanted.server_generation {
             return Err(OnchainWalletError::SyncSuperseded);
         }
-        source.populate_tx_cache(cached_txs);
+        let still_wanted = wanted.clone();
+        source.begin_sync(
+            cached_txs,
+            cached_blocks,
+            Arc::new(move || still_wanted.check().is_ok()),
+        );
         let mut fetched = Vec::new();
         let mut failure = None;
         for PlannedSync {

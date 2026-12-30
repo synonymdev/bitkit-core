@@ -5,12 +5,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bdk_chain::spk_client::{FullScanRequest, FullScanResponse, SyncRequest, SyncResponse};
+use bdk_chain::ConfirmationBlockTime;
 use bdk_electrum::electrum_client::{self, ConfigBuilder, ElectrumApi};
 use bdk_electrum::BdkElectrumClient;
 use bdk_wallet::KeychainKind;
 use bitcoin::blockdata::constants::genesis_block;
 use bitcoin::{Network, Script, Transaction, Txid};
 
+use super::batching::{BatchingClient, StillWanted, MAX_BATCH};
 use super::errors::OnchainWalletError;
 use super::types::OnchainBroadcastRejection;
 
@@ -19,11 +21,10 @@ pub(super) const ELECTRUM_TIMEOUT: Duration = Duration::from_secs(10);
 /// A read that fails for another reason than a server error is tried once more: electrum-client
 /// waits 2 s, opens a new connection and repeats it. So a socket that died while the app was
 /// in the background does not fail the first sync after it, and a call to a dead server
-/// fails after about two timeouts. A broadcast goes out on a connection of its own that never
+/// fails after about two timeouts, or four when it was a large batch (see [`BatchingClient`]).
+/// A broadcast goes out on a connection of its own that never
 /// repeats a request (see [`Broadcaster`]).
 const ELECTRUM_RETRIES: u8 = 1;
-/// Script hashes per Electrum batch request. ldk-node's `BDK_ELECTRUM_CLIENT_BATCH_SIZE`.
-pub(super) const BATCH_SIZE: usize = 5;
 /// Unused scripts in a row that end a full scan of a keychain. ldk-node's
 /// `BDK_CLIENT_STOP_GAP`.
 pub(super) const DEFAULT_STOP_GAP: u32 = 20;
@@ -35,8 +36,18 @@ const MAX_HISTORY_FOR_LOOKUP: usize = 1_000;
 
 /// What a sync needs from a server. A trait so tests can stand in for Electrum.
 pub(super) trait ChainSource: Send + Sync {
-    /// Hands over transactions the wallet already has, so they are not fetched again.
-    fn populate_tx_cache(&self, txs: Vec<Arc<Transaction>>);
+    /// Starts a sync that goes on while `wanted` says so. Once it does not, `full_scan` and
+    /// `sync` end between two requests.
+    ///
+    /// Hands over the transactions the wallet already has and the blocks they are proven to
+    /// be in, so neither is fetched again. A block counts only while the server still has it
+    /// at that height.
+    fn begin_sync(
+        &self,
+        txs: Vec<Arc<Transaction>>,
+        blocks: Vec<(Txid, ConfirmationBlockTime)>,
+        wanted: StillWanted,
+    );
 
     fn full_scan(
         &self,
@@ -97,7 +108,7 @@ pub(super) type Connector =
     Arc<dyn Fn(&str, Network) -> Result<Arc<dyn ChainSource>, OnchainWalletError> + Send + Sync>;
 
 struct ElectrumSource {
-    client: BdkElectrumClient<electrum_client::Client>,
+    client: BdkElectrumClient<BatchingClient<electrum_client::Client>>,
     url: String,
 }
 
@@ -135,7 +146,15 @@ impl Broadcaster for ElectrumBroadcaster {
 }
 
 impl ChainSource for ElectrumSource {
-    fn populate_tx_cache(&self, txs: Vec<Arc<Transaction>>) {
+    fn begin_sync(
+        &self,
+        txs: Vec<Arc<Transaction>>,
+        blocks: Vec<(Txid, ConfirmationBlockTime)>,
+        wanted: StillWanted,
+    ) {
+        self.client
+            .populate_anchor_cache(blocks.into_iter().map(|(txid, block)| (txid, [block])));
+        self.client.inner.begin_sync(&txs, wanted);
         self.client.populate_tx_cache(txs);
     }
 
@@ -145,18 +164,24 @@ impl ChainSource for ElectrumSource {
         stop_gap: usize,
     ) -> Result<FullScanResponse<KeychainKind>, OnchainWalletError> {
         // `true` fetches the previous outputs of the wallet's transactions, which fees need.
-        self.client
-            .full_scan(request, stop_gap, BATCH_SIZE, true)
-            .map_err(|error| map_electrum_error(&error))
+        let found = self
+            .client
+            .full_scan(request, stop_gap, MAX_BATCH, true)
+            .map_err(|error| map_electrum_error(&error));
+        self.client.inner.drop_unused();
+        found
     }
 
     fn sync(
         &self,
         request: SyncRequest<(KeychainKind, u32)>,
     ) -> Result<SyncResponse, OnchainWalletError> {
-        self.client
-            .sync(request, BATCH_SIZE, true)
-            .map_err(|error| map_electrum_error(&error))
+        let found = self
+            .client
+            .sync(request, MAX_BATCH, true)
+            .map_err(|error| map_electrum_error(&error));
+        self.client.inner.drop_unused();
+        found
     }
 
     fn open_broadcast(&self) -> Result<Box<dyn Broadcaster>, OnchainWalletError> {
@@ -379,7 +404,7 @@ pub(super) fn connect_electrum(
         return Err(OnchainWalletError::ServerNetworkMismatch);
     }
     Ok(Arc::new(ElectrumSource {
-        client: BdkElectrumClient::new(client),
+        client: BdkElectrumClient::new(BatchingClient::new(client)),
         url: url.to_string(),
     }))
 }
@@ -401,7 +426,8 @@ fn is_timeout(error: &electrum_client::Error) -> bool {
     }
 }
 
-fn is_connection_error(error: &electrum_client::Error) -> bool {
+/// Whether the connection is the reason, timeouts included.
+pub(super) fn is_connection_error(error: &electrum_client::Error) -> bool {
     match error {
         // The server answered, so the connection works.
         electrum_client::Error::Protocol(_)
