@@ -1468,6 +1468,12 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_configure_client(RustBuffer config
 uint64_t uniffi_bitkitcore_fn_func_pubky_deliver_companion_message(RustBuffer auth_url, RustBuffer query_parameter, RustBuffer claim_type, RustBuffer message
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_DISCARD_PREPARED_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_DISCARD_PREPARED_GRANT_SIGN_UP
+void uniffi_bitkitcore_fn_func_pubky_discard_prepared_grant_sign_up(RustCallStatus *_Nonnull out_status
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_GRANT_SIGN_IN
 uint64_t uniffi_bitkitcore_fn_func_pubky_grant_sign_in(RustBuffer secret_key_hex, RustBuffer client_id, RustBuffer capabilities
@@ -1481,6 +1487,11 @@ uint64_t uniffi_bitkitcore_fn_func_pubky_grant_sign_up(RustBuffer secret_key_hex
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_IMPORT_GRANT_SESSION
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_IMPORT_GRANT_SESSION
 uint64_t uniffi_bitkitcore_fn_func_pubky_import_grant_session(RustBuffer session_secret, RustBuffer client_id, RustBuffer capabilities, RustBuffer secret_key_hex
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PREPARE_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PREPARE_GRANT_SIGN_UP
+uint64_t uniffi_bitkitcore_fn_func_pubky_prepare_grant_sign_up(RustBuffer public_key
 );
 #endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_FN_FUNC_PUBKY_PUBLIC_KEY_FROM_BYTES
@@ -3129,6 +3140,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_deliver_companion_message(void
     
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_DISCARD_PREPARED_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_DISCARD_PREPARED_GRANT_SIGN_UP
+uint16_t uniffi_bitkitcore_checksum_func_pubky_discard_prepared_grant_sign_up(void
+    
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_IN
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_GRANT_SIGN_IN
 uint16_t uniffi_bitkitcore_checksum_func_pubky_grant_sign_in(void
@@ -3144,6 +3161,12 @@ uint16_t uniffi_bitkitcore_checksum_func_pubky_grant_sign_up(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_IMPORT_GRANT_SESSION
 #define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_IMPORT_GRANT_SESSION
 uint16_t uniffi_bitkitcore_checksum_func_pubky_import_grant_session(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PREPARE_GRANT_SIGN_UP
+#define UNIFFI_FFIDEF_UNIFFI_BITKITCORE_CHECKSUM_FUNC_PUBKY_PREPARE_GRANT_SIGN_UP
+uint16_t uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up(void
     
 );
 #endif

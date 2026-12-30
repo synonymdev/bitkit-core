@@ -4,11 +4,13 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
 use pubky_common::auth::grant_session_responses::{GrantSessionInfo, GrantSessionResponse};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 
 use super::client::use_test_client_with_auth_relay;
 use super::identity_tests::CLIENT_CONFIG;
@@ -64,7 +66,7 @@ const FULL_WAY: [&str; 13] = [
 ];
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     /// What the homeserver was asked, without queries and `GET /info`.
     requests: Vec<String>,
     files: BTreeMap<String, Vec<u8>>,
@@ -80,8 +82,19 @@ struct State {
     loses_release_answer: bool,
     /// The paths under a lock.
     locked: HashSet<String>,
-    records: BTreeMap<String, Vec<u8>>,
+    pub(super) records: BTreeMap<String, Vec<u8>>,
     approvals: BTreeMap<String, Vec<u8>>,
+    /// The query of each look at a record.
+    pub(super) looks: Vec<String>,
+    /// Each look waits for a permit of this.
+    pub(super) held_looks: Option<Arc<Semaphore>>,
+    /// Each look is answered with an error.
+    pub(super) failing_looks: bool,
+    /// Answers the looks in the network in place of the records, as a status
+    /// and a body.
+    pub(super) network_looks: Option<(u16, Vec<u8>)>,
+    /// How many connections the relays took.
+    pub(super) relayed: usize,
 }
 
 struct Answer {
@@ -105,7 +118,7 @@ impl Answer {
 }
 
 /// The relays, which share a server.
-fn relays(state: &mut State, method: &str, path: &str, body: Vec<u8>) -> Answer {
+fn relays(state: &mut State, method: &str, path: &str, query: &str, body: Vec<u8>) -> Answer {
     if let Some(channel) = path.strip_prefix("/inbox/") {
         return match method {
             "POST" => {
@@ -124,10 +137,19 @@ fn relays(state: &mut State, method: &str, path: &str, body: Vec<u8>) -> Answer 
             state.records.insert(path.to_string(), body);
             Answer::status(204)
         }
-        _ => match state.records.get(path) {
-            Some(record) => Answer::body(200, record.clone()),
-            None => Answer::status(404),
-        },
+        _ => {
+            state.looks.push(query.to_string());
+            if let Some((status, body)) = &state.network_looks {
+                if query == "policy=NetworkOnly" {
+                    return Answer::body(*status, body.clone());
+                }
+            }
+            match state.records.get(path) {
+                _ if state.failing_looks => Answer::status(500),
+                Some(record) => Answer::body(200, record.clone()),
+                None => Answer::status(404),
+            }
+        }
     }
 }
 
@@ -218,13 +240,18 @@ fn homeserver(
 
 async fn serve(
     mut stream: impl AsyncRead + AsyncWrite + Unpin,
-    answer: impl FnOnce(&str, &str, Vec<u8>) -> Answer,
+    held: Option<Arc<Semaphore>>,
+    answer: impl FnOnce(&str, &str, &str, Vec<u8>) -> Answer,
 ) {
     let (head, body) = read_request(&mut stream).await;
     let mut line = head.lines().next().unwrap().split(' ');
     let method = line.next().unwrap();
-    let path = line.next().unwrap().split('?').next().unwrap();
-    let answer = answer(method, path, body);
+    let target = line.next().unwrap();
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    if let Some(held) = held.filter(|_| method == "GET" && !path.starts_with("/inbox/")) {
+        held.acquire().await.unwrap().forget();
+    }
+    let answer = answer(method, path, query, body);
     let mut reply = format!(
         "HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n{}\r\n",
         answer.status,
@@ -240,18 +267,18 @@ async fn serve(
 }
 
 /// One identity's world: no record and no account yet, unless a test says so.
-struct World {
-    user: pubky::Keypair,
-    homeserver: pubky::PublicKey,
+pub(super) struct World {
+    pub(super) user: pubky::Keypair,
+    pub(super) homeserver: pubky::PublicKey,
     client: pubky::Pubky,
     auth_relay: url::Url,
-    state: Arc<Mutex<State>>,
+    pub(super) state: Arc<Mutex<State>>,
 }
 
 impl World {
     /// Start the stand-ins and point the shared client at them. Hold
     /// [`CLIENT_CONFIG`].
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let state = Arc::new(Mutex::new(State::default()));
 
         let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -260,8 +287,13 @@ impl World {
         tokio::spawn(async move {
             while let Ok((stream, _)) = relay.accept().await {
                 let state = relayed.clone();
-                tokio::spawn(serve(stream, move |method, path, body| {
-                    relays(&mut state.lock().unwrap(), method, path, body)
+                let held = {
+                    let mut state = state.lock().unwrap();
+                    state.relayed += 1;
+                    state.held_looks.clone()
+                };
+                tokio::spawn(serve(stream, held, move |method, path, query, body| {
+                    relays(&mut state.lock().unwrap(), method, path, query, body)
                 }));
             }
         });
@@ -286,7 +318,7 @@ impl World {
                 let (tls, state, key) = (tls.clone(), served.clone(), served_key.clone());
                 tokio::spawn(async move {
                     let stream = tls.accept(stream).await.unwrap();
-                    serve(stream, move |method, path, body| {
+                    serve(stream, None, move |method, path, _, body| {
                         homeserver(&mut state.lock().unwrap(), &key, method, path, body)
                     })
                     .await;
@@ -301,6 +333,8 @@ impl World {
                 .relays(&[relay_url.as_str()])
                 .unwrap()
                 .cache(cache)
+                // A held look stays held for as long as a test needs.
+                .relay_request_timeout(Duration::from_secs(60))
         });
         let user = pubky::Keypair::random();
         state.lock().unwrap().owner = user.public_key().z32();
@@ -315,11 +349,11 @@ impl World {
         world
     }
 
-    fn change_client(&self) {
+    pub(super) fn change_client(&self) {
         use_test_client_with_auth_relay(self.client.clone(), Some(self.auth_relay.clone()));
     }
 
-    async fn sign_up(&self) -> Result<PubkyGrantSession, PubkyError> {
+    pub(super) async fn sign_up(&self) -> Result<PubkyGrantSession, PubkyError> {
         pubky_grant_sign_up(
             hex::encode(self.user.secret()),
             self.homeserver.z32(),
@@ -338,11 +372,11 @@ impl World {
     }
 
     /// What the homeserver was asked since the last call of this.
-    fn requests(&self) -> Vec<String> {
+    pub(super) fn requests(&self) -> Vec<String> {
         std::mem::take(&mut self.state.lock().unwrap().requests)
     }
 
-    fn refuse(&self, line: &'static str) {
+    pub(super) fn refuse(&self, line: &'static str) {
         self.state.lock().unwrap().refuse.push(line);
     }
 

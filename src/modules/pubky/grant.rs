@@ -8,14 +8,14 @@ use std::str::FromStr;
 use pubky::deep_links::{DeepLink, GrantApprovalFormat, SignupGrantDeepLink};
 use pubky::pkarr::{errors::ResolveError, ResolvePolicy};
 use pubky::{
-    AuthFlowKind, Capabilities, Capability, ClientId, PubkyGrantAuthFlow, PubkySession,
+    AuthFlowKind, Capabilities, Capability, ClientId, Pubky, PubkyGrantAuthFlow, PubkySession,
     PubkySigner, PublicKey,
 };
 use zeroize::Zeroizing;
 
 use super::client::{
-    auth_relay_url, forget_session, get_pubky, live_session_for_import, new_accounts,
-    remember_session,
+    auth_relay_url, drop_prepared_sign_up, forget_session, get_pubky, live_session_for_import,
+    remember_session, sign_up_client,
 };
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
@@ -62,6 +62,9 @@ impl fmt::Debug for PubkyGrantSession {
 /// When this call created the account, the first [`publish_pubky_profile`] of
 /// the identity in this process checks less before it writes.
 ///
+/// After [`pubky_prepare_grant_sign_up`] found no record of the identity, the
+/// record check before the signup looks into the PKARR caches only.
+///
 /// [`publish_pubky_profile`]: super::publish_pubky_profile
 pub async fn pubky_grant_sign_up(
     secret_key_hex: String,
@@ -75,18 +78,52 @@ pub async fn pubky_grant_sign_up(
     let client_id = parse_client_id(&client_id)?;
     // Before the signup, which may spend a single-use code.
     let _ = parse_grant_capabilities(&capabilities)?;
-    let new_accounts = new_accounts()?;
+    let client = sign_up_client()?;
     // What an earlier sign-up created says nothing about the account now.
-    new_accounts.take(&keypair.public_key());
-    let pubky = get_pubky()?;
-    let signer = pubky.signer(keypair.clone());
-    ensure_sign_up_keeps_homeserver(&signer, &homeserver).await?;
+    client.new_accounts.take(&keypair.public_key());
+    let looked_ahead = client.prepared_sign_up.take(&keypair.public_key()).await;
+    let signer = client.pubky.signer(keypair.clone());
+    if !(looked_ahead && caches_hold_no_record(&client.pubky, &keypair.public_key()).await?) {
+        ensure_sign_up_keeps_homeserver(&client.pubky, &signer, &homeserver).await?;
+    }
     let created = ensure_pubky_account(&signer, &homeserver, signup_code.as_deref()).await?;
     let session = sign_in(&signer, &client_id, &capabilities).await?;
     if created {
-        new_accounts.mark(&keypair.public_key());
+        client.new_accounts.mark(&keypair.public_key());
     }
     Ok(session)
+}
+
+/// Look up the homeserver record of an identity before the user confirms its
+/// [`pubky_grant_sign_up`], so that the sign-up has less to wait for.
+///
+/// Returns `true` when neither the network nor the PKARR caches have a record:
+/// the identity then names no homeserver, so it has no files to read either.
+/// `false` means there is a record. An error means the look can't tell, never
+/// that there is no record. Nothing is published.
+///
+/// After `true`, the next sign-up of this identity on the same client, started
+/// less than a minute after this answer, looks into the caches only, and waits
+/// for this call if it still runs. The minute passes on the monotonic and on
+/// the wall clock. A homeserver record published in between that the caches
+/// don't hold is then replaced by that sign-up. Any other result leaves the
+/// sign-up as it is, and so does a sign-out, a wipe or a call of this or of the
+/// sign-up for another identity before it. None of these keeps a sign-up
+/// waiting for this call.
+pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, PubkyError> {
+    let identity = parse_public_key(&public_key)?;
+    let client = sign_up_client()?;
+    client
+        .prepared_sign_up
+        .look(&identity, has_no_record(&client.pubky, &identity))
+        .await
+}
+
+/// Forget what [`pubky_prepare_grant_sign_up`] found, when the user leaves
+/// without signing up.
+pub fn pubky_discard_prepared_grant_sign_up() -> Result<(), PubkyError> {
+    drop_prepared_sign_up();
+    Ok(())
 }
 
 /// Sign in with the identity's secret key and return a grant session with
@@ -159,6 +196,7 @@ pub async fn pubky_revoke_grant_session(
 ) -> Result<(), PubkyError> {
     let session_secret = Zeroizing::new(session_secret);
     let client_id = parse_client_id(&client_id)?;
+    drop_prepared_sign_up();
     let pubky = get_pubky()?;
     forget_session(&session_secret).await;
     let mut session = match pubky.restore_session(&session_secret).await {
@@ -539,7 +577,7 @@ pub(super) async fn check_auth_approval(
         // SECURITY: the lookup answers from this client's cache while it is
         // fresh, so a move made from another device would go unseen; the
         // newest record of the network and the caches decides, as for signup.
-        return match ensure_newest_record_names(&identity, requested).await? {
+        return match ensure_newest_record_names(&get_pubky()?, &identity, requested).await? {
             Some(_) => Ok(None),
             None => Err(PubkyError::identity(
                 "Pubky identity record names no homeserver; sign up with a trusted homeserver instead of approving a signup request",
@@ -669,6 +707,29 @@ pub(super) fn signup_decision(
     }
 }
 
+/// Whether neither the network nor the PKARR caches have a record of
+/// `identity`. Fails when the network gave no answer.
+async fn has_no_record(pubky: &Pubky, identity: &PublicKey) -> Result<bool, PubkyError> {
+    let client = pubky.client().clone();
+    let pkarr = client.pkarr();
+    // Read the caches before network resolution can refresh them.
+    let cached = pkarr.resolve(identity, ResolvePolicy::CacheOnly).await;
+    let network = pkarr.resolve(identity, ResolvePolicy::NetworkOnly).await;
+    Ok(newest_record_for_signup(network, cached)?.is_none())
+}
+
+/// Whether the PKARR caches answer that they have no record of `identity`.
+async fn caches_hold_no_record(pubky: &Pubky, identity: &PublicKey) -> Result<bool, PubkyError> {
+    Ok(matches!(
+        pubky
+            .client()
+            .pkarr()
+            .resolve(identity, ResolvePolicy::CacheOnly)
+            .await,
+        Err(ResolveError::NotFound)
+    ))
+}
+
 /// Fail unless signing up on `requested` keeps the identity's published homeserver.
 ///
 /// SECURITY: runs before the signup and its 409 republish, so on a mismatch
@@ -676,10 +737,11 @@ pub(super) fn signup_decision(
 /// record that names no homeserver counts as none: the caller chose this
 /// homeserver, and signing up is how such a record is restored.
 async fn ensure_sign_up_keeps_homeserver(
+    pubky: &Pubky,
     signer: &PubkySigner,
     requested: &PublicKey,
 ) -> Result<(), PubkyError> {
-    ensure_newest_record_names(&signer.public_key(), requested)
+    ensure_newest_record_names(pubky, &signer.public_key(), requested)
         .await
         .map(drop)
 }
@@ -692,10 +754,11 @@ async fn ensure_sign_up_keeps_homeserver(
 /// may predate a move made from another device, and a relay may still answer
 /// with a record older than one this client already saw.
 async fn ensure_newest_record_names(
+    pubky: &Pubky,
     identity: &PublicKey,
     requested: &PublicKey,
 ) -> Result<Option<pubky::pkarr::SignedPacket>, PubkyError> {
-    let client = get_pubky()?.client().clone();
+    let client = pubky.client().clone();
     let pkarr = client.pkarr();
     // Read the caches before network resolution can refresh them.
     let cached = pkarr.resolve(identity, ResolvePolicy::CacheOnly).await;
@@ -759,7 +822,9 @@ async fn ensure_pubky_account(
         Err(e) if server_status(&e) == Some(409) => {
             // Another device may have moved the identity since the check before
             // the signup; never point it back at this homeserver.
-            match ensure_newest_record_names(&signer.public_key(), homeserver).await? {
+            match ensure_newest_record_names(&get_pubky()?, &signer.public_key(), homeserver)
+                .await?
+            {
                 // Rebroadcast unchanged: a record signed now would be newer
                 // than a move another device published meanwhile.
                 Some(record) => get_pubky()?

@@ -10,6 +10,7 @@ use url::Url;
 
 use super::errors::{describe, PubkyError};
 use super::new_accounts::NewAccounts;
+use super::prepared_sign_up::PreparedSignUp;
 
 /// Request timeout used until [`pubky_configure_client`] sets another one.
 pub const DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -46,6 +47,7 @@ struct ClientState {
     auth_relay_url: Option<Url>,
     request_timeout: Duration,
     new_accounts: Arc<NewAccounts>,
+    prepared_sign_up: Arc<PreparedSignUp>,
 }
 
 static CLIENT: Lazy<RwLock<Option<Arc<ClientState>>>> = Lazy::new(|| RwLock::new(None));
@@ -104,6 +106,7 @@ pub(super) fn use_test_client_with_auth_relay(pubky: Pubky, auth_relay_url: Opti
         auth_relay_url,
         request_timeout: Duration::from_secs(DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS),
         new_accounts: Arc::default(),
+        prepared_sign_up: Arc::default(),
     };
     *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
     sessions().clear();
@@ -158,6 +161,7 @@ fn build_client(config: &PubkyClientConfig) -> Result<ClientState, PubkyError> {
         auth_relay_url,
         request_timeout: Duration::from_secs(config.request_timeout_secs),
         new_accounts: Arc::default(),
+        prepared_sign_up: Arc::default(),
     })
 }
 
@@ -193,6 +197,33 @@ pub(crate) fn auth_relay_url() -> Result<Option<Url>, PubkyError> {
 /// The accounts that sign-ups through the shared client created.
 pub(super) fn new_accounts() -> Result<Arc<NewAccounts>, PubkyError> {
     Ok(state()?.new_accounts.clone())
+}
+
+/// What a sign-up, or the look ahead of it, uses of the shared client. Taken
+/// together, so that what a look found serves the client it ran on.
+pub(super) struct SignUpClient {
+    pub(super) pubky: Pubky,
+    pub(super) new_accounts: Arc<NewAccounts>,
+    pub(super) prepared_sign_up: Arc<PreparedSignUp>,
+}
+
+pub(super) fn sign_up_client() -> Result<SignUpClient, PubkyError> {
+    let state = state()?;
+    Ok(SignUpClient {
+        pubky: state.pubky.clone(),
+        new_accounts: state.new_accounts.clone(),
+        prepared_sign_up: state.prepared_sign_up.clone(),
+    })
+}
+
+/// Drop what a look ahead of a sign-up found, as a sign-out or wipe does.
+/// Sets up no client.
+pub(crate) fn drop_prepared_sign_up() {
+    if let Ok(guard) = CLIENT.read() {
+        if let Some(state) = guard.as_ref() {
+            state.prepared_sign_up.discard();
+        }
+    }
 }
 
 /// The request timeout of the shared client.
