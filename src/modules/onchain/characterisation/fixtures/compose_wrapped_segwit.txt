@@ -1,0 +1,344 @@
+largest first, 120,000 at three rates: a change address per rate
+ fee 256 fee_rate 1 total_spent 120256
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 120000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+  output 39744 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [b8688df1/49'/1'/0'/1/2]
+ fee 642 fee_rate 2.5 total_spent 120642
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 120000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+  output 39358 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    redeem_script 00142d2d9c9e8c72cf81c58b8058af6bbadf17170c2c
+    bip32_derivation 022355bb0ca721f81e757da6c7f51fdb55c5bbec32ff8cb660b6a4314dafa8e99f [b8688df1/49'/1'/0'/1/3]
+ fee 2560 fee_rate 10 total_spent 122560
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 120000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+  output 37440 a91431f9137204e63692937240a029860ab852afb15787
+    redeem_script 001402f9b67a033317dc227ad6e43e7783580f196a6a
+    bip32_derivation 03520c52af6a3347ba2f975e0deb64042bd520e2c4a085c985a34560fa087480b3 [b8688df1/49'/1'/0'/1/4]
+
+oldest first, 110,000
+ fee 768 fee_rate 3 total_spent 110768
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244:0 sequence 0xfffffffd
+    witness_utxo 20000 a9146719188da5394737c37be8923cd4b77e3fa7303487
+    non_witness_utxo dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244 (83 bytes)
+    redeem_script 0014766b7a8bdc221ee11532dd60e5884f0791f2e179
+    bip32_derivation 0334df698cf6c783b145d795ac57b37c871122c3155595a550f237dba4c008ffcc [b8688df1/49'/1'/0'/0/2]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 110000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+  output 9232 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [b8688df1/49'/1'/0'/1/2]
+
+send max: every coin but the coinbase 99 blocks under the tip
+ fee 691 fee_rate 1 total_spent 319000
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b:0 sequence 0xfffffffd
+    witness_utxo 30000 a91448737ec86f7ae4dc1d561d308c19a0bb504cfd4487
+    non_witness_utxo 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b (83 bytes)
+    redeem_script 0014e0e5dd004773d4a8e0caf63e2c57207efe575ea6
+    bip32_derivation 030b30b5bc07509d2635d18156d43b966666e9d5b47170fbe59a9956daf8e2a1a2 [b8688df1/49'/1'/0'/0/5]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795:0 sequence 0xfffffffd
+    witness_utxo 40000 a9147df5b74acf856c0b0e92fe7249a6f98bd4ee7a2f87
+    non_witness_utxo 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795 (87 bytes)
+    redeem_script 0014754f4afa28974816c699b4226f288b58512508d1
+    bip32_derivation 026864beae6179ac8d15bd148398a4eb2604714372b72f914a8c053a31ca9a97f2 [b8688df1/49'/1'/0'/0/8]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad:0 sequence 0xfffffffd
+    witness_utxo 24000 a914bc28ad692e4eecee5dcdc7894a0d9ae125b2b4e487
+    non_witness_utxo bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad (83 bytes)
+    redeem_script 0014d96b47403c02c101fae28406aa2babd5bc785aa0
+    bip32_derivation 037138a545b9adfd0d7faf0897972be9aba802072a4e8a722419f5202f0b694a00 [b8688df1/49'/1'/0'/0/6]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0:1 sequence 0xfffffffd
+    witness_utxo 45000 a914a6a6ec5cb0e10aa642fd75795c52c7cf9a3ba54d87
+    non_witness_utxo d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0 (114 bytes)
+    redeem_script 0014386f1969aefffa2f2c05884e694f11e073bf8ce6
+    bip32_derivation 0332403a7ed4c07adebcaa2047659126cdd0d85e7c95453a6b67a8282b703de91b [b8688df1/49'/1'/0'/1/1]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244:0 sequence 0xfffffffd
+    witness_utxo 20000 a9146719188da5394737c37be8923cd4b77e3fa7303487
+    non_witness_utxo dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244 (83 bytes)
+    redeem_script 0014766b7a8bdc221ee11532dd60e5884f0791f2e179
+    bip32_derivation 0334df698cf6c783b145d795ac57b37c871122c3155595a550f237dba4c008ffcc [b8688df1/49'/1'/0'/0/2]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 318309 51201c3ca42e796c7b51a13166f39570b654e330ff72a3a8c37f3e3b34ed7912060f
+ fee 3455 fee_rate 5 total_spent 319000
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b:0 sequence 0xfffffffd
+    witness_utxo 30000 a91448737ec86f7ae4dc1d561d308c19a0bb504cfd4487
+    non_witness_utxo 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b (83 bytes)
+    redeem_script 0014e0e5dd004773d4a8e0caf63e2c57207efe575ea6
+    bip32_derivation 030b30b5bc07509d2635d18156d43b966666e9d5b47170fbe59a9956daf8e2a1a2 [b8688df1/49'/1'/0'/0/5]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795:0 sequence 0xfffffffd
+    witness_utxo 40000 a9147df5b74acf856c0b0e92fe7249a6f98bd4ee7a2f87
+    non_witness_utxo 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795 (87 bytes)
+    redeem_script 0014754f4afa28974816c699b4226f288b58512508d1
+    bip32_derivation 026864beae6179ac8d15bd148398a4eb2604714372b72f914a8c053a31ca9a97f2 [b8688df1/49'/1'/0'/0/8]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad:0 sequence 0xfffffffd
+    witness_utxo 24000 a914bc28ad692e4eecee5dcdc7894a0d9ae125b2b4e487
+    non_witness_utxo bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad (83 bytes)
+    redeem_script 0014d96b47403c02c101fae28406aa2babd5bc785aa0
+    bip32_derivation 037138a545b9adfd0d7faf0897972be9aba802072a4e8a722419f5202f0b694a00 [b8688df1/49'/1'/0'/0/6]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0:1 sequence 0xfffffffd
+    witness_utxo 45000 a914a6a6ec5cb0e10aa642fd75795c52c7cf9a3ba54d87
+    non_witness_utxo d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0 (114 bytes)
+    redeem_script 0014386f1969aefffa2f2c05884e694f11e073bf8ce6
+    bip32_derivation 0332403a7ed4c07adebcaa2047659126cdd0d85e7c95453a6b67a8282b703de91b [b8688df1/49'/1'/0'/1/1]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244:0 sequence 0xfffffffd
+    witness_utxo 20000 a9146719188da5394737c37be8923cd4b77e3fa7303487
+    non_witness_utxo dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244 (83 bytes)
+    redeem_script 0014766b7a8bdc221ee11532dd60e5884f0791f2e179
+    bip32_derivation 0334df698cf6c783b145d795ac57b37c871122c3155595a550f237dba4c008ffcc [b8688df1/49'/1'/0'/0/2]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 315545 51201c3ca42e796c7b51a13166f39570b654e330ff72a3a8c37f3e3b34ed7912060f
+
+send max beside a payment
+ fee 1450 fee_rate 2 total_spent 319000
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b:0 sequence 0xfffffffd
+    witness_utxo 30000 a91448737ec86f7ae4dc1d561d308c19a0bb504cfd4487
+    non_witness_utxo 15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b (83 bytes)
+    redeem_script 0014e0e5dd004773d4a8e0caf63e2c57207efe575ea6
+    bip32_derivation 030b30b5bc07509d2635d18156d43b966666e9d5b47170fbe59a9956daf8e2a1a2 [b8688df1/49'/1'/0'/0/5]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795:0 sequence 0xfffffffd
+    witness_utxo 40000 a9147df5b74acf856c0b0e92fe7249a6f98bd4ee7a2f87
+    non_witness_utxo 4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795 (87 bytes)
+    redeem_script 0014754f4afa28974816c699b4226f288b58512508d1
+    bip32_derivation 026864beae6179ac8d15bd148398a4eb2604714372b72f914a8c053a31ca9a97f2 [b8688df1/49'/1'/0'/0/8]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad:0 sequence 0xfffffffd
+    witness_utxo 24000 a914bc28ad692e4eecee5dcdc7894a0d9ae125b2b4e487
+    non_witness_utxo bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad (83 bytes)
+    redeem_script 0014d96b47403c02c101fae28406aa2babd5bc785aa0
+    bip32_derivation 037138a545b9adfd0d7faf0897972be9aba802072a4e8a722419f5202f0b694a00 [b8688df1/49'/1'/0'/0/6]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0:1 sequence 0xfffffffd
+    witness_utxo 45000 a914a6a6ec5cb0e10aa642fd75795c52c7cf9a3ba54d87
+    non_witness_utxo d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0 (114 bytes)
+    redeem_script 0014386f1969aefffa2f2c05884e694f11e073bf8ce6
+    bip32_derivation 0332403a7ed4c07adebcaa2047659126cdd0d85e7c95453a6b67a8282b703de91b [b8688df1/49'/1'/0'/1/1]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244:0 sequence 0xfffffffd
+    witness_utxo 20000 a9146719188da5394737c37be8923cd4b77e3fa7303487
+    non_witness_utxo dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244 (83 bytes)
+    redeem_script 0014766b7a8bdc221ee11532dd60e5884f0791f2e179
+    bip32_derivation 0334df698cf6c783b145d795ac57b37c871122c3155595a550f237dba4c008ffcc [b8688df1/49'/1'/0'/0/2]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 20000 76a9148e9ee295f7fc5ccf18a4cdfd7c48f82c0b9fc43c88ac
+  output 297550 51201c3ca42e796c7b51a13166f39570b654e330ff72a3a8c37f3e3b34ed7912060f
+
+OP_RETURN beside a payment
+ fee 370 fee_rate 2 total_spent 30370
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 0 6a066269746b6974
+  output 30000 76a9148e9ee295f7fc5ccf18a4cdfd7c48f82c0b9fc43c88ac
+  output 69630 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [b8688df1/49'/1'/0'/1/2]
+
+without a fingerprint
+ fee 330 fee_rate 2 total_spent 50330
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [d013130a/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 49670 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [d013130a/1/2]
+  output 50000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+
+more than the account holds, branch and bound
+ error: Insufficient funds: 319000 sat available of 1000001358 sat needed
+
+more than the account holds, largest first
+ error: Insufficient funds: 319000 sat available of 1000001358 sat needed
+
+a payment under the dust limit
+ error: Output below the dust limit: 0
+
+rates that are no whole numbers
+ fee 224 fee_rate 1.337 total_spent 70224
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 29776 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [b8688df1/49'/1'/0'/1/2]
+  output 70000 a9143db91af6673d296b6f28a2fa20586488bead6abb87
+ fee 84 fee_rate 0.5 total_spent 70084
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 29916 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    redeem_script 00142d2d9c9e8c72cf81c58b8058af6bbadf17170c2c
+    bip32_derivation 022355bb0ca721f81e757da6c7f51fdb55c5bbec32ff8cb660b6a4314dafa8e99f [b8688df1/49'/1'/0'/1/3]
+  output 70000 a9143db91af6673d296b6f28a2fa20586488bead6abb87
+ fee 20496 fee_rate 123.456 total_spent 90496
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 70000 a9143db91af6673d296b6f28a2fa20586488bead6abb87
+  output 9504 a91431f9137204e63692937240a029860ab852afb15787
+    redeem_script 001402f9b67a033317dc227ad6e43e7783580f196a6a
+    bip32_derivation 03520c52af6a3347ba2f975e0deb64042bd520e2c4a085c985a34560fa087480b3 [b8688df1/49'/1'/0'/1/4]
+
+a payment to an address of the account
+ fee 332 fee_rate 2 total_spent 332
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 49668 a914a6c78659702fe206841dd45710047732358206cd87
+    redeem_script 0014455a82ec60aa93b0399479a8d6b3ed3033932933
+    bip32_derivation 02b92aac578864b05e56d695c5081b47762bac5ca2255f1f4e1bb1d14fe2353e1f [b8688df1/49'/1'/0'/1/2]
+  output 50000 a914d6e4c29713c07d016f662a29b3d78344a8155e2787
+    redeem_script 001445fdf3b01f4b0b11eba5cc2dad575cde1a591e35
+    bip32_derivation 036c190f8cd57767f43dbd01df62cd9efafbc870a6fccb8e02531ea142c14db532 [b8688df1/49'/1'/0'/0/9]
+
+what is left is under the dust limit and goes to the fee
+ fee 300 fee_rate 1 total_spent 100000
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 99700 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+
+a rate the coins cannot pay, then one they can: the failed build took a change address
+ error: Insufficient funds: 319000 sat available of 2157000 sat needed
+ fee 256 fee_rate 1 total_spent 120256
+  version 1 locktime 300 xpubs 0 proprietary 0 unknown 0
+  input 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb:0 sequence 0xfffffffd
+    witness_utxo 60000 a91416830244ea8766442e0375de593810a7878bb27487
+    non_witness_utxo 2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb (114 bytes)
+    redeem_script 00141776264b0a7dc0ee8851c70ce5ace52912f2f672
+    bip32_derivation 036e5c9e271c773dca812fa6ea79b8c5790e25e9d361ebf67f00c102e320ffbb6b [b8688df1/49'/1'/0'/0/3]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  input f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732:0 sequence 0xfffffffd
+    witness_utxo 100000 a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787
+    non_witness_utxo f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732 (83 bytes)
+    redeem_script 0014a15cbd33415bf29573d328655163ce66130a2969
+    bip32_derivation 020499a70681a6bd7d290b902ffb5e0c09aa47691a687f7ffb91d143baf0a39b85 [b8688df1/49'/1'/0'/0/0]
+    partial_sigs 0 tap_key_sig false tap_script_sigs 0 tap_scripts 0 final_script_sig false final_script_witness false other 0
+  output 120000 001457fdbbb2a53f013f7d240e00133660d3fe97495d
+  output 39744 a914067bf964b8e51cac2eb7f4f3d751ebf227f3c81087
+    redeem_script 00142d2d9c9e8c72cf81c58b8058af6bbadf17170c2c
+    bip32_derivation 022355bb0ca721f81e757da6c7f51fdb55c5bbec32ff8cb660b6a4314dafa8e99f [b8688df1/49'/1'/0'/1/3]
+
+a rate that is no number, and none at all
+ error: Wallet error: Fee rate must be a positive number, got NaN
+ error: Wallet error: Fee rate must be a positive number, got NaN
+

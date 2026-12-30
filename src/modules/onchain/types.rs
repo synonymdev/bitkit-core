@@ -531,8 +531,8 @@ pub struct WalletBalance {
     pub total: u64,
 }
 
-impl From<bdk::Balance> for WalletBalance {
-    fn from(b: bdk::Balance) -> Self {
+impl From<super::synced_wallet::Balance> for WalletBalance {
+    fn from(b: super::synced_wallet::Balance) -> Self {
         Self {
             confirmed: b.confirmed,
             immature: b.immature,

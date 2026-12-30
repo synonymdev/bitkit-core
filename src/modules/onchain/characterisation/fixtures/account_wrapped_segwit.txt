@@ -1,0 +1,1126 @@
+account info, gap None
+AccountInfoResult {
+    account: ComposeAccount {
+        path: "m/49'/1'/0'",
+        addresses: AccountAddresses {
+            used: [
+                AddressInfo {
+                    address: "2N6Bpwoq3f4qjPbu55BZo7SyarQpqjfiaeV",
+                    path: "m/49'/1'/0'/0/0",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2NBPbxuP87JnMeaAG3N1PHCJrMSiDPVmHtx",
+                    path: "m/49'/1'/0'/0/1",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N2eMejhSBZPTyYWv8tU83sTVDRqjKjZTum",
+                    path: "m/49'/1'/0'/0/2",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MuJFoADQj2bsKfJz1mTPgfPAGR7zHG9j3v",
+                    path: "m/49'/1'/0'/0/3",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2Mv362etQ1MSxtDoeAQyoSXEbTNN7zrCPqr",
+                    path: "m/49'/1'/0'/0/4",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MyrJzr2a6hTMdKimGbi4U3Rpf4mFH1iDza",
+                    path: "m/49'/1'/0'/0/5",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2NAQ7kfNc9sKBF1gLupWKEbvUTTgbvuuggb",
+                    path: "m/49'/1'/0'/0/6",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MyGHLExWPFESNqMrFYZMSy5LV1erQ33bHU",
+                    path: "m/49'/1'/0'/0/7",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N4jEoufAqZJNvjpD45SbcFSuRYP4Q7Fk42",
+                    path: "m/49'/1'/0'/0/8",
+                    transfers: 1,
+                },
+            ],
+            unused: [
+                AddressInfo {
+                    address: "2NCqUdsFq3A5hhrEBUMHsnXK6W51fb5e9RZ",
+                    path: "m/49'/1'/0'/0/9",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MxJLCZGb8umUb5KyAyuZXHwg8ya4Yft2di",
+                    path: "m/49'/1'/0'/0/10",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MzpYVKJ4HtUabTCKoqiE6eGb55bdgrZaDB",
+                    path: "m/49'/1'/0'/0/11",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N2tgb8izirJyLRPasz2H44Z7q6kWe3fGVC",
+                    path: "m/49'/1'/0'/0/12",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N535adMUjWnr3HsMgSo5vYxQXniCB4M7o7",
+                    path: "m/49'/1'/0'/0/13",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NAERQAwYUzunZw9sRT2xQBFfuNTrid2bRf",
+                    path: "m/49'/1'/0'/0/14",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MuFsVNxeW5DiNaycpoRG5MqBfeQ4yTRGwP",
+                    path: "m/49'/1'/0'/0/15",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NAXbqHw1J6FD7hZmW5HMy9z9Vm4kNiXcnw",
+                    path: "m/49'/1'/0'/0/16",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NC7Mv5zifpoJw9rUDG8kKEjfQa5rMmu3jj",
+                    path: "m/49'/1'/0'/0/17",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NAP1VdaVDDUbkps8iTiaog5AsrDMMBBWQt",
+                    path: "m/49'/1'/0'/0/18",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N1ha13jfsTT8ovqeX1TtQVu5w5fkNKmNwi",
+                    path: "m/49'/1'/0'/0/19",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NDqjDU8A87NrjjaXwkVFUwDdsEvbUvHgzJ",
+                    path: "m/49'/1'/0'/0/20",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N1XJLXkN6DRTPQs8Vd5yeLbtcsxiSuW7MW",
+                    path: "m/49'/1'/0'/0/21",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NDYZGgL4LwB9VMwH3Gf4RV4xD96MiEopm6",
+                    path: "m/49'/1'/0'/0/22",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NAA4ES6LB84kUZvsaMtqiuLaZ3WSb67hGs",
+                    path: "m/49'/1'/0'/0/23",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2Msavp6Q4nsNrFq3iupkVhA2LMdxmVrc34i",
+                    path: "m/49'/1'/0'/0/24",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N1qQ39KDo97AQbi8UKBQzbsZMYpVXKrfqX",
+                    path: "m/49'/1'/0'/0/25",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N8ebZmDCotU9DCXzwcTuGMWwpRcB4YzWku",
+                    path: "m/49'/1'/0'/0/26",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N9S654fTXN7o5FJJ1gykNXg387jMgZq5gd",
+                    path: "m/49'/1'/0'/0/27",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MxajHerckkQcBWsHZgNTeP8VF78WU349HG",
+                    path: "m/49'/1'/0'/0/28",
+                    transfers: 0,
+                },
+            ],
+            change: [
+                AddressInfo {
+                    address: "2N3fpzLUqbQmh5SdQWWq4z1oknR5vvWGNYC",
+                    path: "m/49'/1'/0'/1/0",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N8SQ8AJn1izfR22nNbz7oHXsEuHv76pon4",
+                    path: "m/49'/1'/0'/1/1",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N8T5BMVSbEKwnHQ5YgBijGv9iLXyjJog8t",
+                    path: "m/49'/1'/0'/1/2",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MsqWZK6oXWpWfRFwuEVjhsyLMTw6qgK3Fg",
+                    path: "m/49'/1'/0'/1/3",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MwoTUnTn7TCF15UhEwCfAApGVqeGQ9mK56",
+                    path: "m/49'/1'/0'/1/4",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N7qxMepPThjFsKGSFJys8QXuWSkik8CYxU",
+                    path: "m/49'/1'/0'/1/5",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NBg7LNbbnt8LbF58PY5dWgtRpXyVEczrF3",
+                    path: "m/49'/1'/0'/1/6",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NDDFC5Bu6meyETE8dZvRcmKzBLG5uLR5Ks",
+                    path: "m/49'/1'/0'/1/7",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2Mw1ELFMm82ak7Rv1Daz3td4yaYyRmrCE8r",
+                    path: "m/49'/1'/0'/1/8",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N81zNWHwbufLYMoVAdzdwH4hh96QEJxvjz",
+                    path: "m/49'/1'/0'/1/9",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2ND5EdKRXL5zFWd1TiWr9VGM1AYTpqkMDh7",
+                    path: "m/49'/1'/0'/1/10",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MwfVSVD1ap39WG5je6jfi7Kt7X5H6br6Uy",
+                    path: "m/49'/1'/0'/1/11",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N2HZtEaEVBDTf2sSkHkXm9AGCcULv7AYw2",
+                    path: "m/49'/1'/0'/1/12",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MuvguHUniGUCmdHvQMypuvZaGoqTouHwob",
+                    path: "m/49'/1'/0'/1/13",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2Mx3owbbcA9GcdZnbTf8Lct1Viw6D2Sq74k",
+                    path: "m/49'/1'/0'/1/14",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NDBNVE6C5DXvMzChwyhonhjhveyxb7tqrw",
+                    path: "m/49'/1'/0'/1/15",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2N27tNhctzc5BureVtpDGBweHjV7qpSwFsW",
+                    path: "m/49'/1'/0'/1/16",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NFSWyd4z83evHv5DTvMF5NPZZGW7TsZZiE",
+                    path: "m/49'/1'/0'/1/17",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NBtkgJzPwjEMfWgAxr1tN7SJzPLX1Uj1KA",
+                    path: "m/49'/1'/0'/1/18",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2NBRBaDBsUEp7rUseG1LR2XybEdoY8hPDQE",
+                    path: "m/49'/1'/0'/1/19",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2Muvfbyr64h13bLDyWcue4PCMmV7A5QPXrA",
+                    path: "m/49'/1'/0'/1/20",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2Mv2bLVGqSfGfRk6qchgUymdUpHZWjfsiTz",
+                    path: "m/49'/1'/0'/1/21",
+                    transfers: 0,
+                },
+            ],
+        },
+        utxo: [
+            AccountUtxo {
+                txid: "15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b",
+                vout: 0,
+                amount: 30000,
+                block_height: 0,
+                address: "2MyrJzr2a6hTMdKimGbi4U3Rpf4mFH1iDza",
+                path: "m/49'/1'/0'/0/5",
+                confirmations: 0,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732",
+                vout: 0,
+                amount: 100000,
+                block_height: 101,
+                address: "2N6Bpwoq3f4qjPbu55BZo7SyarQpqjfiaeV",
+                path: "m/49'/1'/0'/0/0",
+                confirmations: 200,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244",
+                vout: 0,
+                amount: 20000,
+                block_height: 50,
+                address: "2N2eMejhSBZPTyYWv8tU83sTVDRqjKjZTum",
+                path: "m/49'/1'/0'/0/2",
+                confirmations: 251,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795",
+                vout: 0,
+                amount: 40000,
+                block_height: 200,
+                address: "2N4jEoufAqZJNvjpD45SbcFSuRYP4Q7Fk42",
+                path: "m/49'/1'/0'/0/8",
+                confirmations: 101,
+                coinbase: true,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad",
+                vout: 0,
+                amount: 24000,
+                block_height: 110,
+                address: "2NAQ7kfNc9sKBF1gLupWKEbvUTTgbvuuggb",
+                path: "m/49'/1'/0'/0/6",
+                confirmations: 191,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0",
+                vout: 1,
+                amount: 45000,
+                block_height: 105,
+                address: "2N8SQ8AJn1izfR22nNbz7oHXsEuHv76pon4",
+                path: "m/49'/1'/0'/1/1",
+                confirmations: 196,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "31f010373102db8b0da36ddfdeb2c28fad7eda1d2763e3a5ef8c9ecf58e428d7",
+                vout: 0,
+                amount: 50000,
+                block_height: 201,
+                address: "2MyGHLExWPFESNqMrFYZMSy5LV1erQ33bHU",
+                path: "m/49'/1'/0'/0/7",
+                confirmations: 100,
+                coinbase: true,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb",
+                vout: 0,
+                amount: 60000,
+                block_height: 103,
+                address: "2MuJFoADQj2bsKfJz1mTPgfPAGR7zHG9j3v",
+                path: "m/49'/1'/0'/0/3",
+                confirmations: 198,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+        ],
+    },
+    balance: 369000,
+    utxo_count: 8,
+    account_type: WrappedSegwit,
+    block_height: 300,
+}
+
+account info, gap Some(3)
+AccountInfoResult {
+    account: ComposeAccount {
+        path: "m/49'/1'/0'",
+        addresses: AccountAddresses {
+            used: [
+                AddressInfo {
+                    address: "2N6Bpwoq3f4qjPbu55BZo7SyarQpqjfiaeV",
+                    path: "m/49'/1'/0'/0/0",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2NBPbxuP87JnMeaAG3N1PHCJrMSiDPVmHtx",
+                    path: "m/49'/1'/0'/0/1",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N2eMejhSBZPTyYWv8tU83sTVDRqjKjZTum",
+                    path: "m/49'/1'/0'/0/2",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MuJFoADQj2bsKfJz1mTPgfPAGR7zHG9j3v",
+                    path: "m/49'/1'/0'/0/3",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2Mv362etQ1MSxtDoeAQyoSXEbTNN7zrCPqr",
+                    path: "m/49'/1'/0'/0/4",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MyrJzr2a6hTMdKimGbi4U3Rpf4mFH1iDza",
+                    path: "m/49'/1'/0'/0/5",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2NAQ7kfNc9sKBF1gLupWKEbvUTTgbvuuggb",
+                    path: "m/49'/1'/0'/0/6",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2MyGHLExWPFESNqMrFYZMSy5LV1erQ33bHU",
+                    path: "m/49'/1'/0'/0/7",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N4jEoufAqZJNvjpD45SbcFSuRYP4Q7Fk42",
+                    path: "m/49'/1'/0'/0/8",
+                    transfers: 1,
+                },
+            ],
+            unused: [
+                AddressInfo {
+                    address: "2NCqUdsFq3A5hhrEBUMHsnXK6W51fb5e9RZ",
+                    path: "m/49'/1'/0'/0/9",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MxJLCZGb8umUb5KyAyuZXHwg8ya4Yft2di",
+                    path: "m/49'/1'/0'/0/10",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MzpYVKJ4HtUabTCKoqiE6eGb55bdgrZaDB",
+                    path: "m/49'/1'/0'/0/11",
+                    transfers: 0,
+                },
+            ],
+            change: [
+                AddressInfo {
+                    address: "2N3fpzLUqbQmh5SdQWWq4z1oknR5vvWGNYC",
+                    path: "m/49'/1'/0'/1/0",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N8SQ8AJn1izfR22nNbz7oHXsEuHv76pon4",
+                    path: "m/49'/1'/0'/1/1",
+                    transfers: 1,
+                },
+                AddressInfo {
+                    address: "2N8T5BMVSbEKwnHQ5YgBijGv9iLXyjJog8t",
+                    path: "m/49'/1'/0'/1/2",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MsqWZK6oXWpWfRFwuEVjhsyLMTw6qgK3Fg",
+                    path: "m/49'/1'/0'/1/3",
+                    transfers: 0,
+                },
+                AddressInfo {
+                    address: "2MwoTUnTn7TCF15UhEwCfAApGVqeGQ9mK56",
+                    path: "m/49'/1'/0'/1/4",
+                    transfers: 0,
+                },
+            ],
+        },
+        utxo: [
+            AccountUtxo {
+                txid: "15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b",
+                vout: 0,
+                amount: 30000,
+                block_height: 0,
+                address: "2MyrJzr2a6hTMdKimGbi4U3Rpf4mFH1iDza",
+                path: "m/49'/1'/0'/0/5",
+                confirmations: 0,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732",
+                vout: 0,
+                amount: 100000,
+                block_height: 101,
+                address: "2N6Bpwoq3f4qjPbu55BZo7SyarQpqjfiaeV",
+                path: "m/49'/1'/0'/0/0",
+                confirmations: 200,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244",
+                vout: 0,
+                amount: 20000,
+                block_height: 50,
+                address: "2N2eMejhSBZPTyYWv8tU83sTVDRqjKjZTum",
+                path: "m/49'/1'/0'/0/2",
+                confirmations: 251,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795",
+                vout: 0,
+                amount: 40000,
+                block_height: 200,
+                address: "2N4jEoufAqZJNvjpD45SbcFSuRYP4Q7Fk42",
+                path: "m/49'/1'/0'/0/8",
+                confirmations: 101,
+                coinbase: true,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad",
+                vout: 0,
+                amount: 24000,
+                block_height: 110,
+                address: "2NAQ7kfNc9sKBF1gLupWKEbvUTTgbvuuggb",
+                path: "m/49'/1'/0'/0/6",
+                confirmations: 191,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0",
+                vout: 1,
+                amount: 45000,
+                block_height: 105,
+                address: "2N8SQ8AJn1izfR22nNbz7oHXsEuHv76pon4",
+                path: "m/49'/1'/0'/1/1",
+                confirmations: 196,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "31f010373102db8b0da36ddfdeb2c28fad7eda1d2763e3a5ef8c9ecf58e428d7",
+                vout: 0,
+                amount: 50000,
+                block_height: 201,
+                address: "2MyGHLExWPFESNqMrFYZMSy5LV1erQ33bHU",
+                path: "m/49'/1'/0'/0/7",
+                confirmations: 100,
+                coinbase: true,
+                own: true,
+                required: None,
+            },
+            AccountUtxo {
+                txid: "2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb",
+                vout: 0,
+                amount: 60000,
+                block_height: 103,
+                address: "2MuJFoADQj2bsKfJz1mTPgfPAGR7zHG9j3v",
+                path: "m/49'/1'/0'/0/3",
+                confirmations: 198,
+                coinbase: false,
+                own: true,
+                required: None,
+            },
+        ],
+    },
+    balance: 369000,
+    utxo_count: 8,
+    account_type: WrappedSegwit,
+    block_height: 300,
+}
+
+history
+TransactionHistoryResult {
+    transactions: [
+        HistoryTransaction {
+            txid: "15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b",
+            received: 30000,
+            sent: 0,
+            net: 30000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 30000,
+            direction: Received,
+            block_height: None,
+            timestamp: None,
+            confirmations: 0,
+        },
+        HistoryTransaction {
+            txid: "31f010373102db8b0da36ddfdeb2c28fad7eda1d2763e3a5ef8c9ecf58e428d7",
+            received: 50000,
+            sent: 0,
+            net: 50000,
+            fee: Some(
+                0,
+            ),
+            fee_rate: Some(
+                0.0,
+            ),
+            amount: 50000,
+            direction: Received,
+            block_height: Some(
+                201,
+            ),
+            timestamp: Some(
+                1700120600,
+            ),
+            confirmations: 100,
+        },
+        HistoryTransaction {
+            txid: "4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795",
+            received: 40000,
+            sent: 0,
+            net: 40000,
+            fee: Some(
+                0,
+            ),
+            fee_rate: Some(
+                0.0,
+            ),
+            amount: 40000,
+            direction: Received,
+            block_height: Some(
+                200,
+            ),
+            timestamp: Some(
+                1700120000,
+            ),
+            confirmations: 101,
+        },
+        HistoryTransaction {
+            txid: "bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad",
+            received: 24000,
+            sent: 25000,
+            net: -1000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 1000,
+            direction: SelfTransfer,
+            block_height: Some(
+                110,
+            ),
+            timestamp: Some(
+                1700066000,
+            ),
+            confirmations: 191,
+        },
+        HistoryTransaction {
+            txid: "d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0",
+            received: 45000,
+            sent: 80000,
+            net: -35000,
+            fee: Some(
+                5000,
+            ),
+            fee_rate: Some(
+                43.85964912280702,
+            ),
+            amount: 30000,
+            direction: Sent,
+            block_height: Some(
+                105,
+            ),
+            timestamp: Some(
+                1700063000,
+            ),
+            confirmations: 196,
+        },
+        HistoryTransaction {
+            txid: "2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb",
+            received: 60000,
+            sent: 0,
+            net: 60000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                8.771929824561404,
+            ),
+            amount: 60000,
+            direction: Received,
+            block_height: Some(
+                103,
+            ),
+            timestamp: Some(
+                1700061800,
+            ),
+            confirmations: 198,
+        },
+        HistoryTransaction {
+            txid: "f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732",
+            received: 100000,
+            sent: 0,
+            net: 100000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 100000,
+            direction: Received,
+            block_height: Some(
+                101,
+            ),
+            timestamp: Some(
+                1700060600,
+            ),
+            confirmations: 200,
+        },
+        HistoryTransaction {
+            txid: "ba44a54fc696bbd8cb44b28128f3742e51c3854a77f57d1ab7dd390599e980e1",
+            received: 25000,
+            sent: 0,
+            net: 25000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 25000,
+            direction: Received,
+            block_height: Some(
+                70,
+            ),
+            timestamp: Some(
+                1700042000,
+            ),
+            confirmations: 231,
+        },
+        HistoryTransaction {
+            txid: "0e271b28e6d665974a02cdc2829b363d18056358e4ef1032ced2dd2992f84715",
+            received: 80000,
+            sent: 0,
+            net: 80000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 80000,
+            direction: Received,
+            block_height: Some(
+                60,
+            ),
+            timestamp: Some(
+                1700036000,
+            ),
+            confirmations: 241,
+        },
+        HistoryTransaction {
+            txid: "dc529330935444d4fe1118bb7f5b0c20cbde88d4bf6ae5c51a274f1e1e1c9244",
+            received: 20000,
+            sent: 0,
+            net: 20000,
+            fee: Some(
+                1000,
+            ),
+            fee_rate: Some(
+                12.048192771084338,
+            ),
+            amount: 20000,
+            direction: Received,
+            block_height: Some(
+                50,
+            ),
+            timestamp: Some(
+                1700030000,
+            ),
+            confirmations: 251,
+        },
+    ],
+    balance: WalletBalance {
+        confirmed: 289000,
+        immature: 50000,
+        trusted_pending: 0,
+        untrusted_pending: 30000,
+        spendable: 289000,
+        total: 369000,
+    },
+    tx_count: 10,
+    block_height: 300,
+    account_type: WrappedSegwit,
+}
+
+detail of a
+TransactionDetail {
+    txid: "f7576b4bab0219e192de1c777d8cc8fbc3ee54ba4b0a941bfaaf840550fcf732",
+    received: 100000,
+    sent: 0,
+    net: 100000,
+    amount: 100000,
+    fee: Some(
+        1000,
+    ),
+    direction: Received,
+    block_height: Some(
+        101,
+    ),
+    timestamp: Some(
+        1700060600,
+    ),
+    confirmations: 200,
+    inputs: [
+        TxDetailInput {
+            txid: "2908179f84e13f4ba432621cdfb403bff57afa9ba4208f316e92e4e2c808c2db",
+            vout: 0,
+            sequence: 4294967293,
+            script_sig: "",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 100000,
+            script_pubkey: "a9148df526f91d5cb0ba27ba2c0094d39d55ff6d58a787",
+            address: Some(
+                "2N6Bpwoq3f4qjPbu55BZo7SyarQpqjfiaeV",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 83,
+    vsize: 83,
+    weight: 332,
+    fee_rate: Some(
+        12.048192771084338,
+    ),
+}
+
+detail of b
+TransactionDetail {
+    txid: "2c7b2e68cc3dc75f4c8f68b3ab6ab810560f0aabe09b92fc1c72aade08b13dfb",
+    received: 60000,
+    sent: 0,
+    net: 60000,
+    amount: 60000,
+    fee: Some(
+        1000,
+    ),
+    direction: Received,
+    block_height: Some(
+        103,
+    ),
+    timestamp: Some(
+        1700061800,
+    ),
+    confirmations: 198,
+    inputs: [
+        TxDetailInput {
+            txid: "8fa005dcaf527e5d42899eb8e0a22848bc55e5f35afb435aabb36e9d5fbf99fc",
+            vout: 0,
+            sequence: 4294967293,
+            script_sig: "",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 60000,
+            script_pubkey: "a91416830244ea8766442e0375de593810a7878bb27487",
+            address: Some(
+                "2MuJFoADQj2bsKfJz1mTPgfPAGR7zHG9j3v",
+            ),
+            is_mine: true,
+        },
+        TxDetailOutput {
+            value: 7000,
+            script_pubkey: "001444eff3293cbb246a99b549984056bf46f7cb5ed9",
+            address: Some(
+                "bcrt1qgnhlx2fuhvjx4xd4fxvyq44lgmmukhketf5c87",
+            ),
+            is_mine: false,
+        },
+    ],
+    size: 114,
+    vsize: 114,
+    weight: 456,
+    fee_rate: Some(
+        8.771929824561404,
+    ),
+}
+
+detail of d
+TransactionDetail {
+    txid: "15a0f971f9c7fa2a8b6f53b65db48ba7edd5d0b396f36d89048f2ae59969950b",
+    received: 30000,
+    sent: 0,
+    net: 30000,
+    amount: 30000,
+    fee: Some(
+        1000,
+    ),
+    direction: Received,
+    block_height: None,
+    timestamp: None,
+    confirmations: 0,
+    inputs: [
+        TxDetailInput {
+            txid: "6823a557def7cf1ffb578e8bb803dfc63df37152abda45f584ec8cea44073444",
+            vout: 0,
+            sequence: 4294967293,
+            script_sig: "",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 30000,
+            script_pubkey: "a91448737ec86f7ae4dc1d561d308c19a0bb504cfd4487",
+            address: Some(
+                "2MyrJzr2a6hTMdKimGbi4U3Rpf4mFH1iDza",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 83,
+    vsize: 83,
+    weight: 332,
+    fee_rate: Some(
+        12.048192771084338,
+    ),
+}
+
+detail of e
+TransactionDetail {
+    txid: "31f010373102db8b0da36ddfdeb2c28fad7eda1d2763e3a5ef8c9ecf58e428d7",
+    received: 50000,
+    sent: 0,
+    net: 50000,
+    amount: 50000,
+    fee: Some(
+        0,
+    ),
+    direction: Received,
+    block_height: Some(
+        201,
+    ),
+    timestamp: Some(
+        1700120600,
+    ),
+    confirmations: 100,
+    inputs: [
+        TxDetailInput {
+            txid: "0000000000000000000000000000000000000000000000000000000000000000",
+            vout: 4294967295,
+            sequence: 4294967295,
+            script_sig: "c9000000",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 50000,
+            script_pubkey: "a9144203f6510d9c54dea193e4dc073f6a5906c8a70587",
+            address: Some(
+                "2MyGHLExWPFESNqMrFYZMSy5LV1erQ33bHU",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 87,
+    vsize: 87,
+    weight: 348,
+    fee_rate: Some(
+        0.0,
+    ),
+}
+
+detail of f
+TransactionDetail {
+    txid: "4a6901baa974733470bb0acf2e33dde2931dd13a1ead74dd0958115a8decc795",
+    received: 40000,
+    sent: 0,
+    net: 40000,
+    amount: 40000,
+    fee: Some(
+        0,
+    ),
+    direction: Received,
+    block_height: Some(
+        200,
+    ),
+    timestamp: Some(
+        1700120000,
+    ),
+    confirmations: 101,
+    inputs: [
+        TxDetailInput {
+            txid: "0000000000000000000000000000000000000000000000000000000000000000",
+            vout: 4294967295,
+            sequence: 4294967295,
+            script_sig: "c8000000",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 40000,
+            script_pubkey: "a9147df5b74acf856c0b0e92fe7249a6f98bd4ee7a2f87",
+            address: Some(
+                "2N4jEoufAqZJNvjpD45SbcFSuRYP4Q7Fk42",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 87,
+    vsize: 87,
+    weight: 348,
+    fee_rate: Some(
+        0.0,
+    ),
+}
+
+detail of sent
+TransactionDetail {
+    txid: "d15165b81ba6a4b486b8b92a70237ac56718965799f7c420845281c660bafbb0",
+    received: 45000,
+    sent: 80000,
+    net: -35000,
+    amount: 30000,
+    fee: Some(
+        5000,
+    ),
+    direction: Sent,
+    block_height: Some(
+        105,
+    ),
+    timestamp: Some(
+        1700063000,
+    ),
+    confirmations: 196,
+    inputs: [
+        TxDetailInput {
+            txid: "0e271b28e6d665974a02cdc2829b363d18056358e4ef1032ced2dd2992f84715",
+            vout: 0,
+            sequence: 4294967293,
+            script_sig: "",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 30000,
+            script_pubkey: "001444eff3293cbb246a99b549984056bf46f7cb5ed9",
+            address: Some(
+                "bcrt1qgnhlx2fuhvjx4xd4fxvyq44lgmmukhketf5c87",
+            ),
+            is_mine: false,
+        },
+        TxDetailOutput {
+            value: 45000,
+            script_pubkey: "a914a6a6ec5cb0e10aa642fd75795c52c7cf9a3ba54d87",
+            address: Some(
+                "2N8SQ8AJn1izfR22nNbz7oHXsEuHv76pon4",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 114,
+    vsize: 114,
+    weight: 456,
+    fee_rate: Some(
+        43.85964912280702,
+    ),
+}
+
+detail of to_self
+TransactionDetail {
+    txid: "bdb88052208726257bd8c4ae0e9420799db7f2e328abfa976d89250c0b455dad",
+    received: 24000,
+    sent: 25000,
+    net: -1000,
+    amount: 1000,
+    fee: Some(
+        1000,
+    ),
+    direction: SelfTransfer,
+    block_height: Some(
+        110,
+    ),
+    timestamp: Some(
+        1700066000,
+    ),
+    confirmations: 191,
+    inputs: [
+        TxDetailInput {
+            txid: "ba44a54fc696bbd8cb44b28128f3742e51c3854a77f57d1ab7dd390599e980e1",
+            vout: 0,
+            sequence: 4294967293,
+            script_sig: "",
+            witness: [],
+        },
+    ],
+    outputs: [
+        TxDetailOutput {
+            value: 24000,
+            script_pubkey: "a914bc28ad692e4eecee5dcdc7894a0d9ae125b2b4e487",
+            address: Some(
+                "2NAQ7kfNc9sKBF1gLupWKEbvUTTgbvuuggb",
+            ),
+            is_mine: true,
+        },
+    ],
+    size: 83,
+    vsize: 83,
+    weight: 332,
+    fee_rate: Some(
+        12.048192771084338,
+    ),
+}
+
+detail of a transaction of somebody else
+Err(TransactionNotFound { error_details: "Transaction 6811be38c00e0c9e873ac786e4a511df4b2bd92a2d8baecfaaeb64e358ec526b not found in wallet" })

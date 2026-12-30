@@ -877,6 +877,29 @@ async fn sync_until_rows(
     }
 }
 
+/// Waits until the server lists `txid`, or no longer lists it, for every script it pays.
+/// Fulcrum asks the node for its mempool every half second, so it lists a transaction later
+/// than it accepts it. A test without the grace after a send would count that as a miss.
+async fn server_lists(txid: &str, listed: bool) {
+    use electrum_client::ElectrumApi;
+    let tx: bitcoin::Transaction =
+        bitcoin::consensus::encode::deserialize_hex(&raw_tx(txid).await).unwrap();
+    let txid: bitcoin::Txid = txid.parse().unwrap();
+    tokio::task::spawn_blocking(move || {
+        let client = electrum_client::Client::new(&electrum_url()).unwrap();
+        let started = Instant::now();
+        while !tx.output.iter().all(|output| {
+            let history = client.script_get_history(&output.script_pubkey).unwrap();
+            history.iter().any(|entry| entry.tx_hash == txid) == listed
+        }) {
+            assert!(started.elapsed() < WAIT, "{txid} listed: not {listed}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs bitcoind and electrs from bitkit-docker"]
 async fn regtest_send_to_address_and_send_all() {
@@ -1854,6 +1877,7 @@ async fn regtest_the_child_of_a_cancelled_incoming_payment_leaves_the_balance() 
             .await
             .unwrap(),
     );
+    server_lists(&child, true).await;
     sync_until_rows(&wallet, "the child at the server", |rows| {
         rows.iter()
             .any(|row| row.state == OnchainBroadcastState::Accepted)
@@ -2510,6 +2534,7 @@ async fn regtest_a_fee_bump_lost_in_a_node_restart_does_not_free_its_address() {
             .await
             .unwrap(),
     );
+    server_lists(&bump, true).await;
     sync_until_rows(&wallet, "the bump to be listed", |rows| {
         rows.len() == 1 && rows[0].txid == bump && rows[0].state == OnchainBroadcastState::Accepted
     })
@@ -3155,6 +3180,9 @@ async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_r
         sent[2].clone(),
         sent[3].clone(),
     );
+    for txid in &sent {
+        server_lists(txid, true).await;
+    }
     sync_until_rows(&wallet, "all four listed", |rows| {
         rows.len() == 4 && rows.iter().all(|row| row.state == Accepted)
     })
@@ -3313,9 +3341,12 @@ async fn regtest_entries_of_a_removed_type_settle_in_each_outcome_after_a_node_r
     assert!(!received.contains(&c) && !received.contains(&d));
     assert_eq!(received.len(), 4);
     mine(6).await;
-    sync_until_rows(&wallet, "the rows to go", |_| true).await;
-    wallet.clone().sync().await.unwrap();
     // The dismissed one is kept, unlisted, while its coin is unspent: a node may hold it.
+    sync_until_rows(&wallet, "the other rows to go", |_| {
+        all_rows(&wallet) == "dismissed:send_all"
+    })
+    .await;
+    wallet.clone().sync().await.unwrap();
     assert_eq!(all_rows(&wallet), "dismissed:send_all");
     give_back(&wallet).await;
     give_back(&recipient_wallet).await;

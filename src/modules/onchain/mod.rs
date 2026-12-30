@@ -1,9 +1,11 @@
+mod coin_selection;
 mod compose;
 mod errors;
 mod extended_pubkey;
 mod implementation;
 mod listener;
 mod psbt;
+mod synced_wallet;
 mod types;
 mod wallet_cache;
 
@@ -29,5 +31,7 @@ pub use types::{
     ValidationResult, WalletBalance, WalletParams, WatcherEvent, WordCount, DEFAULT_GAP_LIMIT,
 };
 
+#[cfg(test)]
+mod characterisation;
 #[cfg(test)]
 mod tests;
