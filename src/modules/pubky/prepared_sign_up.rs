@@ -6,10 +6,10 @@
 
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use pubky::PublicKey;
-use tokio::sync::Mutex as TokioMutex;
+use tokio::sync::watch;
 
 use crate::ffi_guard::lock_or_recover;
 
@@ -18,17 +18,57 @@ const MAX_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub(super) struct PreparedSignUp {
-    /// Held while a look runs, so that a sign-up waits for its answer.
-    looking: TokioMutex<()>,
     kept: Mutex<Kept>,
 }
 
 #[derive(Default)]
 struct Kept {
-    /// Counts the discards, so that a look they overtook keeps nothing.
-    discards: u64,
-    /// The identity without a record, and when its look answered.
-    absent: Option<(String, Instant)>,
+    /// Numbers the looks. Only the latest may keep its answer, and leaving or
+    /// a sign-up of another identity moves past it.
+    latest: u64,
+    /// The latest look, while it runs and is wanted.
+    running: Option<Look>,
+    absent: Option<Absent>,
+}
+
+struct Look {
+    owner: String,
+    /// Nothing is sent: dropping it ends the waits for this look.
+    ended: watch::Sender<()>,
+}
+
+/// An identity without a record.
+struct Absent {
+    owner: String,
+    /// When its look answered, on two clocks: the monotonic one stands still
+    /// while the device sleeps, and the wall clock can be set back.
+    at: Instant,
+    wall: SystemTime,
+}
+
+impl Absent {
+    /// Whether both clocks say it came less than [`MAX_AGE`] ago.
+    fn is_fresh(&self) -> bool {
+        self.at.elapsed() < MAX_AGE
+            && SystemTime::now()
+                .duration_since(self.wall)
+                .is_ok_and(|age| age < MAX_AGE)
+    }
+}
+
+/// A look that runs. Its end, however it comes, ends the waits for it.
+struct Running<'a> {
+    prepared: &'a PreparedSignUp,
+    number: u64,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut kept = self.prepared.kept();
+        if kept.latest == self.number {
+            kept.running = None;
+        }
+    }
 }
 
 impl PreparedSignUp {
@@ -39,48 +79,80 @@ impl PreparedSignUp {
         owner: &PublicKey,
         look: impl Future<Output = Result<bool, E>>,
     ) -> Result<bool, E> {
-        let discards = self.kept().discards;
-        let _looking = self.looking.lock().await;
-        self.kept().absent = None;
+        let running = self.begin(owner);
         let absent = look.await?;
-        if absent {
-            let mut kept = self.kept();
-            if kept.discards == discards {
-                kept.absent = Some((owner.z32(), Instant::now()));
-            }
+        let mut kept = self.kept();
+        if absent && kept.latest == running.number {
+            kept.absent = Some(Absent {
+                owner: owner.z32(),
+                at: Instant::now(),
+                wall: SystemTime::now(),
+            });
         }
+        // Freed before `running` drops, which takes it again.
+        drop(kept);
         Ok(absent)
     }
 
+    fn begin(&self, owner: &PublicKey) -> Running<'_> {
+        let mut kept = self.kept();
+        kept.latest += 1;
+        kept.absent = None;
+        kept.running = Some(Look {
+            owner: owner.z32(),
+            ended: watch::channel(()).0,
+        });
+        Running {
+            prepared: self,
+            number: kept.latest,
+        }
+    }
+
     /// Whether a fresh look found no record of `owner`. Waits for a running
-    /// look, and forgets the answer, whoever it was about.
+    /// look of `owner`, at most that one, and forgets the answer, whoever it
+    /// was about.
     pub(super) async fn take(&self, owner: &PublicKey) -> bool {
-        let _looking = self.looking.lock().await;
+        let owner = owner.z32();
+        let ended = {
+            let mut kept = self.kept();
+            match kept.running.as_ref() {
+                Some(look) if look.owner == owner => Some(look.ended.subscribe()),
+                Some(_) => {
+                    kept.latest += 1;
+                    kept.running = None;
+                    None
+                }
+                None => None,
+            }
+        };
+        if let Some(mut ended) = ended {
+            let _ = ended.changed().await;
+        }
         self.kept()
             .absent
             .take()
-            .is_some_and(|(looked_at, answered)| {
-                looked_at == owner.z32() && answered.elapsed() < MAX_AGE
-            })
+            .is_some_and(|absent| absent.owner == owner && absent.is_fresh())
     }
 
-    /// Forget the answer, that of a running look too.
+    /// Forget the answer and that of a running look, and end the waits for it.
     pub(super) fn discard(&self) {
         let mut kept = self.kept();
-        kept.discards += 1;
+        kept.latest += 1;
+        kept.running = None;
         kept.absent = None;
     }
 
-    /// Let the kept answer be `by` older.
+    /// Change when the kept answer came, on either clock.
     #[cfg(test)]
-    pub(super) fn age(&self, by: Duration) {
-        if let Some((_, answered)) = self.kept().absent.as_mut() {
-            *answered = answered.checked_sub(by).expect("the clock reaches back");
+    pub(super) fn change_answer_times(&self, change: impl FnOnce(&mut Instant, &mut SystemTime)) {
+        if let Some(absent) = self.kept().absent.as_mut() {
+            change(&mut absent.at, &mut absent.wall);
         }
     }
 
     fn kept(&self) -> MutexGuard<'_, Kept> {
-        // Every change is one assignment, so it stays valid after a panic.
+        // No change can leave a half-made answer that counts, so it stays
+        // valid after a panic.
         lock_or_recover(&self.kept, "prepared Pubky sign-up")
     }
 }

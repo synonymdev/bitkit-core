@@ -199,9 +199,21 @@ pub(super) fn new_accounts() -> Result<Arc<NewAccounts>, PubkyError> {
     Ok(state()?.new_accounts.clone())
 }
 
-/// What a look ahead of a sign-up through the shared client found.
-pub(super) fn prepared_sign_up() -> Result<Arc<PreparedSignUp>, PubkyError> {
-    Ok(state()?.prepared_sign_up.clone())
+/// What a sign-up, or the look ahead of it, uses of the shared client. Taken
+/// together, so that what a look found serves the client it ran on.
+pub(super) struct SignUpClient {
+    pub(super) pubky: Pubky,
+    pub(super) new_accounts: Arc<NewAccounts>,
+    pub(super) prepared_sign_up: Arc<PreparedSignUp>,
+}
+
+pub(super) fn sign_up_client() -> Result<SignUpClient, PubkyError> {
+    let state = state()?;
+    Ok(SignUpClient {
+        pubky: state.pubky.clone(),
+        new_accounts: state.new_accounts.clone(),
+        prepared_sign_up: state.prepared_sign_up.clone(),
+    })
 }
 
 /// Drop what a look ahead of a sign-up found, as a sign-out or wipe does.

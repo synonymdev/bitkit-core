@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use pubky::pkarr::{self, dns::rdata::SVCB, Cache, InMemoryCache, SignedPacket};
 use pubky_common::auth::grant_session_responses::{GrantSessionInfo, GrantSessionResponse};
@@ -89,6 +90,11 @@ pub(super) struct State {
     pub(super) held_looks: Option<Arc<Semaphore>>,
     /// Each look is answered with an error.
     pub(super) failing_looks: bool,
+    /// Answers the looks in the network in place of the records, as a status
+    /// and a body.
+    pub(super) network_looks: Option<(u16, Vec<u8>)>,
+    /// How many connections the relays took.
+    pub(super) relayed: usize,
 }
 
 struct Answer {
@@ -133,6 +139,11 @@ fn relays(state: &mut State, method: &str, path: &str, query: &str, body: Vec<u8
         }
         _ => {
             state.looks.push(query.to_string());
+            if let Some((status, body)) = &state.network_looks {
+                if query == "policy=NetworkOnly" {
+                    return Answer::body(*status, body.clone());
+                }
+            }
             match state.records.get(path) {
                 _ if state.failing_looks => Answer::status(500),
                 Some(record) => Answer::body(200, record.clone()),
@@ -276,7 +287,11 @@ impl World {
         tokio::spawn(async move {
             while let Ok((stream, _)) = relay.accept().await {
                 let state = relayed.clone();
-                let held = state.lock().unwrap().held_looks.clone();
+                let held = {
+                    let mut state = state.lock().unwrap();
+                    state.relayed += 1;
+                    state.held_looks.clone()
+                };
                 tokio::spawn(serve(stream, held, move |method, path, query, body| {
                     relays(&mut state.lock().unwrap(), method, path, query, body)
                 }));
@@ -318,6 +333,8 @@ impl World {
                 .relays(&[relay_url.as_str()])
                 .unwrap()
                 .cache(cache)
+                // A held look stays held for as long as a test needs.
+                .relay_request_timeout(Duration::from_secs(60))
         });
         let user = pubky::Keypair::random();
         state.lock().unwrap().owner = user.public_key().z32();
