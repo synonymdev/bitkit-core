@@ -3177,6 +3177,60 @@ mod tests {
             );
         }
 
+        /// The slow test below says that the limit holds.
+        #[test]
+        fn connections_have_a_time_limit() {
+            let config = crate::modules::onchain::implementation::electrum_config();
+            assert_eq!(config.timeout(), Some(std::time::Duration::from_secs(30)));
+        }
+
+        /// The calls that connect on their own end too when the server never answers.
+        #[tokio::test]
+        #[ignore = "takes a minute: waits for the time limit of a server that never answers"]
+        async fn a_server_that_never_answers_ends_every_call() {
+            use crate::modules::onchain::implementation::{broadcast_raw_tx, get_address_info};
+            use crate::modules::onchain::BitcoinAddressValidator;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap();
+            std::thread::spawn(move || {
+                let mut open = Vec::new();
+                for stream in listener.incoming() {
+                    open.push(stream);
+                }
+            });
+            let tx = bitcoin::consensus::encode::serialize_hex(&Transaction {
+                version: bitcoin::transaction::Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn::default()],
+                output: vec![TxOut {
+                    value: Amount::from_sat(1_000),
+                    script_pubkey: Default::default(),
+                }],
+            });
+            let words = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about";
+            for scheme in ["tcp", "ssl"] {
+                let url = format!("{scheme}://{address}");
+                let started = std::time::Instant::now();
+                let (info, sent, swept) = tokio::join!(
+                    get_address_info(REGTEST_ADDR, &url, Some(Network::Regtest)),
+                    broadcast_raw_tx(tx.clone(), &url),
+                    BitcoinAddressValidator::check_sweepable_balances(
+                        words,
+                        bitcoin::Network::Regtest,
+                        None,
+                        &url,
+                    ),
+                );
+                assert!(info.is_err() && sent.is_err() && swept.is_err(), "{scheme}");
+                let took = started.elapsed();
+                assert!(
+                    took < std::time::Duration::from_secs(40),
+                    "{scheme}: {took:?}"
+                );
+            }
+        }
+
         /// Trezor emulator `all all ... all` seed, m/84'/1'/0'.
         const TREZOR_ALL_TPUB: &str = "tpubDCZB6sR48s4T5Cr8qHUYSZEFCQMMHRg8AoVKVmvcAP5bRw7ArDKeoNwKAJujV3xCPkBvXH5ejSgbgyN6kREmF7sMd41NdbuHa8n1DZNxSMg";
         const TREZOR_ALL_FINGERPRINT: &str = "5c9e228d";

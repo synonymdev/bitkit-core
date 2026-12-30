@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+use std::time::Duration;
 
 use base64::{engine::general_purpose, Engine as _};
 use bdk_wallet::template::{Bip44, Bip49, Bip86, DescriptorTemplate, P2Wpkh};
@@ -44,6 +45,10 @@ use crate::onchain::types::{
     SweepableBalances, WordCount,
 };
 use crate::onchain::{AddressError, BroadcastError, SweepError};
+
+/// The limit for connecting and for every read and write. Long enough for a slow server that
+/// answers a large batch.
+const ELECTRUM_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct SweepWallets {
     legacy_wallet: SyncedWallet,
@@ -281,8 +286,8 @@ impl BitcoinAddressValidator {
     }
 
     fn create_electrum_client(electrum_url: &str) -> Result<electrum_client::Client, SweepError> {
-        electrum_client::Client::new(electrum_url)
-            .map_err(|e| SweepError::SweepFailed(format!("Failed to connect to Electrum: {}", e)))
+        electrum_client::Client::from_config(electrum_url, electrum_config())
+            .map_err(|e| SweepError::SweepFailed(connect_error_text(&e)))
     }
 
     fn create_electrum_backend(electrum_url: &str) -> Result<ElectrumBlockchain, SweepError> {
@@ -1092,9 +1097,10 @@ pub async fn broadcast_raw_tx(
             // `Client` sends again by itself: if the first reply is lost, a server that refuses
             // the second attempt would make a transaction that is already out look refused.
             let client =
-                ClientType::from_config(&electrum_url_owned, &electrum_client::Config::default())
-                    .map_err(|e| BroadcastError::ElectrumError {
-                    error_details: format!("Failed to connect to Electrum: {}", e),
+                ClientType::from_config(&electrum_url_owned, &electrum_config()).map_err(|e| {
+                    BroadcastError::ElectrumError {
+                        error_details: connect_error_text(&e),
+                    }
                 })?;
             let sent = match client {
                 ClientType::TCP(client) => client.transaction_broadcast_raw(&tx_bytes),
@@ -1356,12 +1362,32 @@ pub(crate) fn onchain_to_bdk_network(network: OnchainNetwork) -> BdkNetwork {
     }
 }
 
+/// How this module connects to Electrum. electrum-client's default has no time limit, so a
+/// call to a server that stops answering would never return.
+pub(crate) fn electrum_config() -> electrum_client::Config {
+    electrum_client::ConfigBuilder::new()
+        .timeout(Some(ELECTRUM_TIMEOUT))
+        .build()
+}
+
+/// Why connecting failed, in the words it had before there was a time limit. With one,
+/// electrum-client lists the error of each address it tried; without, it is the last one.
+fn connect_error_text(error: &electrum_client::Error) -> String {
+    let reason = match error {
+        electrum_client::Error::AllAttemptsErrored(errors) => errors.last().unwrap_or(error),
+        other => other,
+    };
+    format!("Failed to connect to Electrum: {reason}")
+}
+
 /// Connect to Electrum and return the raw client.
 pub(crate) fn connect_electrum(
     electrum_url: &str,
 ) -> Result<electrum_client::Client, AccountInfoError> {
-    electrum_client::Client::new(electrum_url).map_err(|e| AccountInfoError::ElectrumError {
-        error_details: format!("Failed to connect to Electrum: {}", e),
+    electrum_client::Client::from_config(electrum_url, electrum_config()).map_err(|e| {
+        AccountInfoError::ElectrumError {
+            error_details: connect_error_text(&e),
+        }
     })
 }
 
