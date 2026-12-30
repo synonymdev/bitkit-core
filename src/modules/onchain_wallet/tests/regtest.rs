@@ -48,6 +48,7 @@ async fn rpc(method: &str, params: Value) -> Value {
 async fn mine(blocks: u32) {
     let address = rpc("getnewaddress", json!([])).await;
     rpc("generatetoaddress", json!([blocks, address])).await;
+    server_has_the_tip().await;
 }
 
 /// Makes sure bitcoind's own wallet can pay, on a chain young enough for a block to pay
@@ -875,6 +876,29 @@ async fn sync_until_rows(
         );
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
+}
+
+/// Waits until the server has the node's last block. Fulcrum reads one up to half a second
+/// late, and a sync before that says nothing about it.
+async fn server_has_the_tip() {
+    use electrum_client::ElectrumApi;
+    let height = rpc("getblockcount", json!([])).await.as_u64().unwrap() as usize;
+    tokio::task::spawn_blocking(move || {
+        let started = Instant::now();
+        loop {
+            let client = electrum_client::Client::new(&electrum_url()).unwrap();
+            if client.block_headers_subscribe().unwrap().height >= height {
+                return;
+            }
+            assert!(
+                started.elapsed() < WAIT,
+                "the server does not reach {height}"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    })
+    .await
+    .unwrap();
 }
 
 /// Waits until the server lists `txid`, or no longer lists it, for every script it pays.
