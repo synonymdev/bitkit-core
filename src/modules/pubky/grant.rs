@@ -62,8 +62,9 @@ impl fmt::Debug for PubkyGrantSession {
 /// When this call created the account, the first [`publish_pubky_profile`] of
 /// the identity in this process checks less before it writes.
 ///
-/// After [`pubky_prepare_grant_sign_up`] found no record of the identity, the
-/// record check before the signup looks into the PKARR caches only.
+/// After [`pubky_prepare_grant_sign_up`] answered `true`, the record check
+/// before the signup looks into the PKARR caches only, when they have no record
+/// of the identity either.
 ///
 /// [`publish_pubky_profile`]: super::publish_pubky_profile
 pub async fn pubky_grant_sign_up(
@@ -97,10 +98,10 @@ pub async fn pubky_grant_sign_up(
 /// Look up the homeserver record of an identity before the user confirms its
 /// [`pubky_grant_sign_up`], so that the sign-up has less to wait for.
 ///
-/// Returns `true` when neither the network nor the PKARR caches have a record:
-/// the identity then names no homeserver, so it has no files to read either.
-/// `false` means there is a record. An error means the look can't tell, never
-/// that there is no record. Nothing is published.
+/// Returns `true` when the identity names no homeserver, so it has no files to
+/// read either: neither the network nor the PKARR caches have a record, or the
+/// newest one names none. `false` means that it names one. An error means the
+/// look can't tell, never that there is none. Nothing is published.
 ///
 /// After `true`, the next sign-up of this identity on the same client, started
 /// less than a minute after this answer, looks into the caches only, and waits
@@ -115,7 +116,7 @@ pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, Pub
     let client = sign_up_client()?;
     client
         .prepared_sign_up
-        .look(&identity, has_no_record(&client.pubky, &identity))
+        .look(&identity, names_no_homeserver(&client.pubky, &identity))
         .await
 }
 
@@ -707,15 +708,19 @@ pub(super) fn signup_decision(
     }
 }
 
-/// Whether neither the network nor the PKARR caches have a record of
-/// `identity`. Fails when the network gave no answer.
-async fn has_no_record(pubky: &Pubky, identity: &PublicKey) -> Result<bool, PubkyError> {
+/// Whether the newest record of `identity`, on the network or in the PKARR
+/// caches, names no homeserver, also when there is no record. Fails when the
+/// network gave no answer.
+async fn names_no_homeserver(pubky: &Pubky, identity: &PublicKey) -> Result<bool, PubkyError> {
     let client = pubky.client().clone();
     let pkarr = client.pkarr();
     // Read the caches before network resolution can refresh them.
     let cached = pkarr.resolve(identity, ResolvePolicy::CacheOnly).await;
     let network = pkarr.resolve(identity, ResolvePolicy::NetworkOnly).await;
-    Ok(newest_record_for_signup(network, cached)?.is_none())
+    Ok(newest_record_for_signup(network, cached)?
+        .as_ref()
+        .and_then(record_homeserver)
+        .is_none())
 }
 
 /// Whether the PKARR caches answer that they have no record of `identity`.

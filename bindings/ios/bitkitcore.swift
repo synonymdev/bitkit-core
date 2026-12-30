@@ -34256,9 +34256,9 @@ public func pubkyImportGrantSession(sessionSecret: String, clientId: String, cap
  * sign-up, so that `pubky_grant_sign_up` has less to wait for. Call it as the
  * screen that leads to the sign-up opens.
  *
- * Returns `true` when neither the network nor the PKARR caches have a record,
- * so the identity has no homeserver and no files to read; `false` when there
- * is a record. An error means the look can't tell, and leaves the sign-up as
+ * Returns `true` when the identity names no homeserver, so it has no files to
+ * read either: there is no record, or the newest one names none; `false` when
+ * it names one. An error means the look can't tell, and leaves the sign-up as
  * it is. A cancelled Kotlin call ends the look.
  */
 public func pubkyPrepareGrantSignUp(publicKey: String)async throws  -> Bool  {

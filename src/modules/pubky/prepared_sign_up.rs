@@ -1,8 +1,9 @@
 //! The answer of a homeserver record look made ahead of a sign-up, so that the
 //! sign-up has less to wait for.
 //!
-//! Only "no record" is kept: for one identity, in memory, by the client the
-//! look ran on, for one sign-up, and for less than [`MAX_AGE`].
+//! Only a yes, the identity names no homeserver, is kept: for one identity, in
+//! memory, by the client the look ran on, for one sign-up, and for less than
+//! [`MAX_AGE`].
 
 use std::future::Future;
 use std::sync::{Mutex, MutexGuard};
@@ -37,7 +38,7 @@ struct Look {
     ended: watch::Sender<()>,
 }
 
-/// An identity without a record.
+/// An identity that names no homeserver.
 struct Absent {
     owner: String,
     /// When its look answered, on two clocks: the monotonic one stands still
@@ -72,8 +73,8 @@ impl Drop for Running<'_> {
 }
 
 impl PreparedSignUp {
-    /// Run `look`, which says whether `owner` has no record, keep a yes in
-    /// place of any earlier answer and return what it said.
+    /// Run `look`, which says whether `owner` names no homeserver, keep a yes
+    /// in place of any earlier answer and return what it said.
     pub(super) async fn look<E>(
         &self,
         owner: &PublicKey,
@@ -108,7 +109,7 @@ impl PreparedSignUp {
         }
     }
 
-    /// Whether a fresh look found no record of `owner`. Waits for a running
+    /// Whether a fresh look found no homeserver of `owner`. Waits for a running
     /// look of `owner`, at most that one, and forgets the answer, whoever it
     /// was about.
     pub(super) async fn take(&self, owner: &PublicKey) -> bool {
