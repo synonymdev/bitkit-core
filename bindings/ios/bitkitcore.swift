@@ -34259,7 +34259,7 @@ public func pubkyImportGrantSession(sessionSecret: String, clientId: String, cap
  * Returns `true` when neither the network nor the PKARR caches have a record,
  * so the identity has no homeserver and no files to read; `false` when there
  * is a record. An error means the look can't tell, and leaves the sign-up as
- * it is.
+ * it is. A cancelled Kotlin call ends the look.
  */
 public func pubkyPrepareGrantSignUp(publicKey: String)async throws  -> Bool  {
     return
@@ -36319,7 +36319,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_import_grant_session() != 13528) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up() != 4575) {
+    if (uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up() != 60142) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_public_key_from_bytes() != 1789) {

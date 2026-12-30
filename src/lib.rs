@@ -1899,13 +1899,12 @@ pub async fn pubky_grant_sign_up(
 /// Returns `true` when neither the network nor the PKARR caches have a record,
 /// so the identity has no homeserver and no files to read; `false` when there
 /// is a record. An error means the look can't tell, and leaves the sign-up as
-/// it is.
+/// it is. A cancelled Kotlin call ends the look.
 #[uniffi::export]
 pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, PubkyError> {
-    spawn_pubky(
-        crate::modules::pubky::pubky_prepare_grant_sign_up(public_key),
-        pubky_runtime_error,
-    )
+    read_pubky(crate::modules::pubky::pubky_prepare_grant_sign_up(
+        public_key,
+    ))
     .await
 }
 
