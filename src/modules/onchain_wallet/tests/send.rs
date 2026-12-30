@@ -3129,6 +3129,31 @@ mod properties {
         }
     }
 
+    /// How much less `tx` weighs than planned: signatures shorter than the longest there
+    /// can be, and no witness at all when every input is a legacy one.
+    fn unused_wu(tx: &bitcoin::Transaction) -> u64 {
+        let legacy = |input: &bitcoin::TxIn| input.witness.is_empty();
+        let signatures: u64 = tx
+            .input
+            .iter()
+            .map(|input| {
+                if legacy(input) {
+                    // The script starts with the length of the signature.
+                    4 * (72 - u64::from(input.script_sig.as_bytes()[0]))
+                } else {
+                    let longest = if input.witness.len() == 1 { 65 } else { 72 };
+                    longest - input.witness[0].len() as u64
+                }
+            })
+            .sum();
+        let no_witness = if tx.input.iter().all(legacy) {
+            2 + tx.input.len() as u64
+        } else {
+            0
+        };
+        signatures + no_witness
+    }
+
     fn fee_for(sat_per_kwu: u64, weight: u64) -> u64 {
         (sat_per_kwu * weight).div_ceil(1000)
     }
@@ -3239,7 +3264,7 @@ mod properties {
                         .sum();
                     let planned = ENVELOPE_WU + inputs_wu + OUTPUT_WU * tx.output.len() as u64;
                     assert!(tx.weight().to_wu() <= planned);
-                    assert!(tx.weight().to_wu() + 8 * tx.input.len() as u64 + 2 >= planned);
+                    assert_eq!(tx.weight().to_wu() + unused_wu(&tx), planned);
                     if tx.output.len() == 2 {
                         assert_eq!(fee, fee_for(sat_per_kwu, planned));
                     } else {

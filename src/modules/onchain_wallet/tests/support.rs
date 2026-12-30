@@ -18,6 +18,7 @@ use bitcoin::{
     Txid,
 };
 
+use super::super::batching::StillWanted;
 use super::super::descriptors::Seed;
 use super::super::electrum::{BroadcastReply, Broadcaster, ChainSource, Connector};
 use super::super::errors::OnchainWalletError;
@@ -57,6 +58,10 @@ pub(super) struct FakeChain {
     blocks: Mutex<Vec<BlockHash>>,
     txs: Mutex<Txs>,
     pub calls: Mutex<Vec<Call>>,
+    /// The confirmed transactions the wallet had when the last sync began, with their height.
+    pub known_blocks: Mutex<Vec<(Txid, u32)>>,
+    /// What the last sync gave to ask whether it is still wanted.
+    pub sync_wanted: Mutex<Option<StillWanted>>,
     pub connects: AtomicUsize,
     /// One entry per coming scan call: `Some` fails that call.
     pub failures: Mutex<Vec<Option<OnchainWalletError>>>,
@@ -179,6 +184,8 @@ impl FakeChain {
             blocks: Mutex::new(vec![genesis_block(Network::Regtest).block_hash()]),
             txs: Mutex::new(Txs::default()),
             calls: Mutex::new(Vec::new()),
+            known_blocks: Mutex::default(),
+            sync_wanted: Mutex::default(),
             connects: AtomicUsize::new(0),
             failures: Mutex::new(Vec::new()),
             connect_failure: Mutex::new(None),
@@ -638,7 +645,18 @@ impl Broadcaster for FakeBroadcaster {
 }
 
 impl ChainSource for FakeChain {
-    fn populate_tx_cache(&self, _txs: Vec<Arc<Transaction>>) {}
+    fn begin_sync(
+        &self,
+        _txs: Vec<Arc<Transaction>>,
+        blocks: Vec<(Txid, ConfirmationBlockTime)>,
+        wanted: StillWanted,
+    ) {
+        *self.sync_wanted.lock().unwrap() = Some(wanted);
+        *self.known_blocks.lock().unwrap() = blocks
+            .into_iter()
+            .map(|(txid, block)| (txid, block.block_id.height))
+            .collect();
+    }
 
     fn full_scan(
         &self,

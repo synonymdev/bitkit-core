@@ -39,6 +39,44 @@ fn kinds(result: &OnchainSyncResult) -> Vec<OnchainSyncKind> {
 }
 
 #[tokio::test]
+async fn a_sync_after_opening_says_which_blocks_the_wallet_knows() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let address = wallet.clone().new_address().await.unwrap();
+    let confirmed = chain.receive_confirmed(&address, 70_000);
+    let height = chain.confirmed_height(confirmed).unwrap();
+    chain.receive(&address, 30_000);
+    wallet.clone().sync().await.unwrap();
+    assert!(chain.known_blocks.lock().unwrap().is_empty());
+    wallet.clone().stop().await.unwrap();
+
+    let wallet = open(dir.path(), &chain);
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(*chain.known_blocks.lock().unwrap(), [(confirmed, height)]);
+}
+
+#[tokio::test]
+async fn the_server_code_is_told_when_a_sync_is_no_longer_wanted() {
+    let dir = tempfile::tempdir().unwrap();
+    let chain = FakeChain::new();
+    let wallet = open(dir.path(), &chain);
+    let wanted = || {
+        let wanted = chain.sync_wanted.lock().unwrap().clone().unwrap();
+        wanted()
+    };
+    wallet.clone().sync().await.unwrap();
+    assert!(wanted());
+    let other = "tcp://other.example.com:50001".to_string();
+    wallet.clone().set_electrum_server(other).await.unwrap();
+    assert!(!wanted());
+    wallet.clone().sync().await.unwrap();
+    assert!(wanted());
+    wallet.clone().stop().await.unwrap();
+    assert!(!wanted());
+}
+
+#[tokio::test]
 async fn opening_makes_no_network_call_and_reads_everything_from_disk() {
     let dir = tempfile::tempdir().unwrap();
     let chain = FakeChain::new();

@@ -120,8 +120,16 @@ its funds without a new full scan.
 - Balance, address and list calls do not wait for a sync's network work.
 - `set_electrum_server` changes the server without reopening. A sync that was talking to the
   old server ends with `SyncSuperseded` and applies nothing, and `stop` ends a running sync
-  with `WalletStopped`. A full scan ends between two addresses; an incremental sync after the
-  account it is on, which is one round of requests for its revealed addresses.
+  with `WalletStopped`. Both end after the batch of requests that is out.
+- Requests go out in batches: address histories, the transactions in them, the transactions
+  those spend from, and the headers and proofs of their blocks. A batch starts at 5 requests,
+  doubles while the server answers within 2 seconds (up to 50, headers and proofs 200), and
+  halves when it takes more than 4. One the server refuses, or that the connection breaks or
+  times out on, is sent again in batches of 5, and the rest of the sync stays at half its
+  size or below. Later syncs try twice the size again, less and less often when that keeps
+  failing. A sync whose server is gone fails after about 45 seconds at most.
+- A full scan asks about addresses in groups of 50, so the server sees up to 49 addresses
+  past the ones the stop gap needs.
 - A sync whose account was removed, or removed and added again, while it ran returns
   `SyncSuperseded`; its other accounts are applied.
 - A full scan follows at most 100,000 addresses per keychain past the last revealed one. A
