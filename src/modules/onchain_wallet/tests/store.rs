@@ -6,8 +6,14 @@ use bitcoin::hashes::Hash;
 use bitcoin::{Amount, BlockHash, Network, OutPoint, ScriptBuf, TxOut, Txid};
 
 use super::super::errors::OnchainWalletError;
-use super::super::store::{delete_store, SideWrite, Store, SCHEMA_VERSION, STORE_FILE_NAME};
-use super::super::types::{OnchainAddressType, OnchainWalletAccount};
+use super::super::persister::AccountPersister;
+use super::super::store::{
+    delete_store, AccountWrite, BroadcastRow, BroadcastWrite, RetiredRow, SideWrite, Store,
+    SCHEMA_VERSION, STORE_FILE_NAME,
+};
+use super::super::types::{
+    OnchainAddressType, OnchainBroadcastKind, OnchainBroadcastState, OnchainWalletAccount,
+};
 use super::super::wallet::onchain_wallet_delete_store;
 use super::support::*;
 
@@ -117,6 +123,26 @@ fn a_store_from_a_newer_version_is_refused() {
             found: SCHEMA_VERSION + 1
         })
     );
+}
+
+#[test]
+fn a_store_from_before_the_first_release_is_corrupt_and_can_be_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    drop(open_store(dir.path()).unwrap());
+    // Builds from before the first release wrote versions 1 and 2, with other tables and
+    // columns. Nothing migrates those: the store is refused before a query can fail on a
+    // missing column.
+    for version in 1..SCHEMA_VERSION {
+        raw(dir.path())
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+        assert!(matches!(
+            open_store(dir.path()).err(),
+            Some(OnchainWalletError::StoreCorrupt { .. })
+        ));
+    }
+    delete_store(dir.path().to_str().unwrap()).unwrap();
+    open_store(dir.path()).unwrap();
 }
 
 #[test]
@@ -295,10 +321,6 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
         store.append(account.id, &changeset(1), &synced),
         Err(OnchainWalletError::Persistence { .. })
     ));
-    assert!(matches!(
-        store.write_side_writes(account.id, &synced),
-        Err(OnchainWalletError::Persistence { .. })
-    ));
     assert_eq!(store.changeset_rows(account.id), 0);
     assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
 
@@ -314,11 +336,82 @@ fn sync_times_commit_with_their_change_set_or_not_at_all() {
         full_scan: false,
         at: 222,
     }];
-    store.write_side_writes(account.id, &incremental).unwrap();
+    store
+        .write_batch(
+            &[AccountWrite {
+                account_id: account.id,
+                changeset: None,
+                side_writes: incremental.to_vec(),
+            }],
+            &[],
+        )
+        .unwrap();
     let row = store.ensure_account(ACCOUNT).unwrap();
     assert_eq!(
         (row.last_full_scan_at, row.last_sync_at),
         (Some(111), Some(222))
+    );
+}
+
+fn account_write(account_id: i64, n: u8) -> AccountWrite {
+    AccountWrite {
+        account_id,
+        changeset: Some(changeset(n)),
+        side_writes: Vec::new(),
+    }
+}
+
+#[test]
+fn a_batch_commits_side_writes_with_their_change_set_and_the_broadcasts() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let row = broadcast_row(
+        1,
+        OnchainBroadcastState::Unknown,
+        OnchainBroadcastKind::Send,
+    );
+    let put = [BroadcastWrite::Put(row.clone())];
+    let synced = |at| AccountWrite {
+        account_id: account.id,
+        changeset: Some(changeset(1)),
+        side_writes: vec![SideWrite::Synced {
+            full_scan: true,
+            at,
+        }],
+    };
+
+    // A commit that fails stores none of the three.
+    store.fail_commits(true);
+    assert!(store.write_batch(&[synced(111)], &put).is_err());
+    store.fail_commits(false);
+    assert_eq!(store.changeset_rows(account.id), 0);
+    assert_eq!(store.ensure_account(ACCOUNT).unwrap().last_sync_at, None);
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    store.write_batch(&[synced(111)], &put).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    let stored = store.ensure_account(ACCOUNT).unwrap();
+    assert_eq!(
+        (stored.last_full_scan_at, stored.last_sync_at),
+        (Some(111), Some(111))
+    );
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row]);
+
+    // Side writes with no change set to go with are written too.
+    let alone = AccountWrite {
+        account_id: account.id,
+        changeset: None,
+        side_writes: vec![SideWrite::Synced {
+            full_scan: false,
+            at: 222,
+        }],
+    };
+    store.write_batch(&[alone], &[]).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(
+        store.ensure_account(ACCOUNT).unwrap().last_sync_at,
+        Some(222)
     );
 }
 
@@ -422,4 +515,249 @@ fn a_crash_in_the_middle_of_a_write_leaves_the_last_committed_state() {
     assert_eq!(recovered.load_changeset(row.id).unwrap(), expected);
     // The original, which did not crash, has the same.
     assert_eq!(store.load_changeset(account.id).unwrap(), expected);
+}
+
+fn broadcast_row(n: u8, state: OnchainBroadcastState, kind: OnchainBroadcastKind) -> BroadcastRow {
+    let tx = bitcoin::Transaction {
+        version: bitcoin::transaction::Version::TWO,
+        lock_time: bitcoin::absolute::LockTime::ZERO,
+        input: vec![bitcoin::TxIn {
+            previous_output: OutPoint::new(Txid::from_byte_array([n; 32]), 0),
+            ..Default::default()
+        }],
+        output: vec![TxOut {
+            value: Amount::from_sat(u64::from(n) * 1000),
+            script_pubkey: ScriptBuf::from_bytes(vec![0x51, n]),
+        }],
+    };
+    BroadcastRow {
+        txid: tx.compute_txid(),
+        tx: Arc::new(tx),
+        state,
+        kind,
+        replaces: n.is_multiple_of(2).then(|| Txid::from_byte_array([n; 32])),
+        fee_sats: u64::from(n) * 10,
+        created_at: 1_000 + u64::from(n),
+        last_attempt_at: 2_000 + u64::from(n),
+        attempts: u32::from(n),
+        missed_at: (n > 2).then_some(3_000 + u64::from(n)),
+        confirmed: false,
+        conflicted: false,
+        payments: vec![
+            Txid::from_byte_array([n; 32]),
+            Txid::from_byte_array([0xaa; 32]),
+        ],
+    }
+}
+
+#[test]
+fn broadcasts_are_stored_replaced_and_deleted() {
+    use OnchainBroadcastKind::{Cpfp, FeeBump, Send, SendAll};
+    use OnchainBroadcastState::{Accepted, Unknown};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    let rows = vec![
+        broadcast_row(1, Unknown, Send),
+        broadcast_row(2, Accepted, SendAll),
+        broadcast_row(3, Unknown, FeeBump),
+        broadcast_row(4, Accepted, Cpfp),
+    ];
+    let puts: Vec<BroadcastWrite> = rows.iter().cloned().map(BroadcastWrite::Put).collect();
+    store.write_batch(&[], &puts).unwrap();
+    assert_eq!(store.load_broadcasts().unwrap(), rows);
+
+    // A second put of a txid replaces its row; a delete of an unknown txid is nothing.
+    let mut updated = rows[0].clone();
+    updated.state = Accepted;
+    updated.attempts = 9;
+    store
+        .write_batch(
+            &[],
+            &[
+                BroadcastWrite::Put(updated.clone()),
+                BroadcastWrite::Delete(rows[1].txid),
+                BroadcastWrite::Delete(Txid::from_byte_array([0xee; 32])),
+            ],
+        )
+        .unwrap();
+    let expected = vec![updated, rows[2].clone(), rows[3].clone()];
+    assert_eq!(store.load_broadcasts().unwrap(), expected);
+
+    // They are read back by a new process.
+    drop(store);
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(store.load_broadcasts().unwrap(), expected);
+
+    // A retired row is tracked no more and keeps its transaction, until it is deleted.
+    // Retiring an unknown txid is nothing.
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    store
+        .write_batch(
+            &[],
+            &[
+                BroadcastWrite::Retire(rows[2].txid),
+                BroadcastWrite::Retire(Txid::from_byte_array([0xee; 32])),
+            ],
+        )
+        .unwrap();
+    drop(store);
+    let store = open_store(dir.path()).unwrap();
+    assert_eq!(
+        store.load_broadcasts().unwrap(),
+        vec![expected[0].clone(), rows[3].clone()]
+    );
+    // What the row was is not kept: tracked again, it is one a server lists.
+    let mut retired = rows[2].clone();
+    assert!(retired.missed_at.is_some());
+    retired.state = OnchainBroadcastState::Accepted;
+    retired.missed_at = None;
+    assert_eq!(
+        store.load_retired_broadcasts().unwrap(),
+        vec![RetiredRow {
+            row: retired.clone(),
+            dismissed: false
+        }]
+    );
+    // Dismissed, it is still kept, and marked.
+    store
+        .write_batch(&[], &[BroadcastWrite::Dismiss(rows[2].txid)])
+        .unwrap();
+    assert_eq!(
+        store.load_retired_broadcasts().unwrap(),
+        vec![RetiredRow {
+            row: retired,
+            dismissed: true
+        }]
+    );
+    store
+        .write_batch(&[], &[BroadcastWrite::Delete(rows[2].txid)])
+        .unwrap();
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    // A row put again under a retired txid is tracked again.
+    store
+        .write_batch(&[], &[BroadcastWrite::Retire(rows[3].txid)])
+        .unwrap();
+    store
+        .write_batch(&[], &[BroadcastWrite::Put(rows[3].clone())])
+        .unwrap();
+    assert_eq!(store.load_retired_broadcasts(), Ok(Vec::new()));
+    assert_eq!(
+        store.load_broadcasts().unwrap(),
+        vec![expected[0].clone(), rows[3].clone()]
+    );
+}
+
+#[test]
+fn a_broadcast_commits_with_its_change_sets_or_not_at_all() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let row = broadcast_row(
+        1,
+        OnchainBroadcastState::Unknown,
+        OnchainBroadcastKind::Send,
+    );
+    let put = [BroadcastWrite::Put(row.clone())];
+
+    // The write fails at its start, at its end, and on a change set no account takes.
+    store.fail_writes(true);
+    assert!(matches!(
+        store.write_batch(&[account_write(account.id, 1)], &put),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    store.fail_writes(false);
+    store.fail_commits(true);
+    assert!(matches!(
+        store.write_batch(&[account_write(account.id, 1)], &put),
+        Err(OnchainWalletError::Persistence { .. })
+    ));
+    store.fail_commits(false);
+    assert!(store
+        .write_batch(&[account_write(account.id, 1), account_write(99, 2)], &put)
+        .is_err());
+    assert_eq!(store.changeset_rows(account.id), 0);
+    assert_eq!(store.load_broadcasts(), Ok(Vec::new()));
+
+    store
+        .write_batch(&[account_write(account.id, 1)], &put)
+        .unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row.clone()]);
+
+    // A delete that fails with its change set leaves the row.
+    store.fail_commits(true);
+    assert!(store
+        .write_batch(
+            &[account_write(account.id, 2)],
+            &[BroadcastWrite::Delete(row.txid)]
+        )
+        .is_err());
+    store.fail_commits(false);
+    assert_eq!(store.changeset_rows(account.id), 1);
+    assert_eq!(store.load_broadcasts().unwrap(), vec![row]);
+    // Nothing to write is no write.
+    store.fail_writes(true);
+    assert_eq!(store.write_batch(&[], &[]), Ok(()));
+}
+
+#[test]
+fn a_stored_broadcast_that_cannot_be_read_is_corrupt() {
+    for damage in [
+        "UPDATE broadcasts SET state = 'sent'",
+        "UPDATE broadcasts SET kind = 'gift'",
+        "UPDATE broadcasts SET raw_tx = x'00'",
+        "UPDATE broadcasts SET txid = 'zz'",
+        "UPDATE broadcasts SET replaces_txid = 'zz'",
+        // A transaction filed under another one's id.
+        "UPDATE broadcasts SET txid =
+            '1111111111111111111111111111111111111111111111111111111111111111'",
+        "UPDATE broadcasts SET attempts = -1",
+        "UPDATE broadcasts SET fee_sats = -5",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open_store(dir.path()).unwrap();
+        let row = broadcast_row(
+            1,
+            OnchainBroadcastState::Unknown,
+            OnchainBroadcastKind::Send,
+        );
+        store.write_batch(&[], &[BroadcastWrite::Put(row)]).unwrap();
+        store.execute_for_test(damage);
+        assert!(
+            matches!(
+                store.load_broadcasts(),
+                Err(OnchainWalletError::StoreCorrupt { .. })
+            ),
+            "{damage}"
+        );
+    }
+}
+
+#[test]
+fn a_persister_writes_only_the_change_set_that_creates_its_account() {
+    use bdk_wallet::WalletPersister;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).unwrap();
+    let account = store.ensure_account(ACCOUNT).unwrap();
+    let mut persister = AccountPersister::new(Arc::clone(&store), account.id);
+    // Not asked what is stored yet: nothing says the account is being created.
+    assert!(AccountPersister::persist(&mut persister, &changeset(1)).is_err());
+    assert_eq!(store.changeset_rows(account.id), 0);
+
+    assert!(AccountPersister::initialize(&mut persister)
+        .unwrap()
+        .is_empty());
+    AccountPersister::persist(&mut persister, &changeset(1)).unwrap();
+    assert_eq!(store.changeset_rows(account.id), 1);
+    // Every later change goes out with the wallet's one write, with the rows that belong
+    // to it. A lone change set here would reach the disk without them.
+    assert!(matches!(
+        AccountPersister::persist(&mut persister, &changeset(2)),
+        Err(OnchainWalletError::Internal { .. })
+    ));
+    assert_eq!(store.changeset_rows(account.id), 1);
 }

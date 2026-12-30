@@ -246,7 +246,10 @@ where
 	signing::sign_owned_inputs(unsigned_tx, wallets)
 }
 
-/// Find the primary wallet's internal output that the manual RBF builder will reduce.
+/// Find the change output that the manual RBF builder will reduce: the last output on the
+/// primary wallet's internal keychain. A transaction built before the primary changed has its
+/// change on another wallet's internal keychain, so that is looked for when the primary has
+/// none.
 pub(crate) fn find_internal_change_output<'a, K, P>(
 	wallets: &HashMap<K, PersistedWallet<P>>, primary_key: &K, transaction: &'a Transaction,
 ) -> Option<(usize, &'a TxOut)>
@@ -258,17 +261,25 @@ where
 		return None;
 	}
 
+	let is_change_of = |wallet: &PersistedWallet<P>, output: &TxOut| {
+		wallet
+			.derivation_of_spk(output.script_pubkey.clone())
+			.is_some_and(|(keychain, _)| keychain == KeychainKind::Internal)
+	};
 	let primary_wallet = wallets.get(primary_key)?;
 	transaction
 		.output
 		.iter()
 		.enumerate()
-		.filter(|(_, output)| {
-			primary_wallet
-				.derivation_of_spk(output.script_pubkey.clone())
-				.is_some_and(|(keychain, _)| keychain == KeychainKind::Internal)
-		})
+		.filter(|(_, output)| is_change_of(primary_wallet, output))
 		.last()
+		.or_else(|| {
+			transaction
+				.output
+				.iter()
+				.enumerate()
+				.rfind(|(_, output)| wallets.values().any(|wallet| is_change_of(wallet, output)))
+		})
 }
 
 /// Estimate the weight of a transaction for fee calculation purposes.

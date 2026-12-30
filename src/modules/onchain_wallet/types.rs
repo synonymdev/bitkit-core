@@ -20,6 +20,13 @@ pub enum OnchainAddressType {
 }
 
 impl OnchainAddressType {
+    pub(super) const ALL: [Self; 4] = [
+        Self::Legacy,
+        Self::NestedSegwit,
+        Self::NativeSegwit,
+        Self::Taproot,
+    ];
+
     pub(super) fn bip_purpose(self) -> u32 {
         match self {
             OnchainAddressType::Legacy => 44,
@@ -118,7 +125,8 @@ pub struct OnchainAddressInfo {
 pub struct OnchainAddressTypeBalance {
     /// Confirmed, pending and immature outputs.
     pub total_sats: u64,
-    /// Confirmed outputs and the wallet's own unconfirmed change.
+    /// Confirmed outputs and unconfirmed ones of transactions only this wallet could have
+    /// made. A send spends exactly the outputs counted here.
     pub spendable_sats: u64,
 }
 
@@ -127,9 +135,12 @@ pub struct OnchainWalletBalance {
     pub total_sats: u64,
     pub spendable_sats: u64,
     pub confirmed_sats: u64,
-    /// Unconfirmed outputs of transactions the wallet made itself.
+    /// Unconfirmed outputs of transactions only this wallet could have made: every input
+    /// is the wallet's, back to confirmed coins. Change of a payment is the usual case.
     pub trusted_pending_sats: u64,
-    /// Unconfirmed outputs received from others.
+    /// Every other unconfirmed output, whichever address it pays to: its sender can still
+    /// replace it. The output of a child that speeds up an incoming payment counts here
+    /// too, since it falls with that payment.
     pub untrusted_pending_sats: u64,
     /// Coinbase outputs that are not yet mature.
     pub immature_sats: u64,
@@ -151,7 +162,8 @@ pub struct OnchainWalletUtxo {
 #[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
 pub struct OnchainWalletTransaction {
     pub txid: String,
-    /// Received minus sent, over all loaded accounts. Negative for a payment, fee included.
+    /// Received minus sent, over the accounts the app has: an account that is only kept
+    /// loaded for a stored broadcast is left out. Negative for a payment, fee included.
     pub amount_sats: i64,
     /// Known when the wallet knows every input's previous output.
     pub fee_sats: Option<u64>,
@@ -198,4 +210,154 @@ pub struct OnchainWalletStatus {
     /// every loaded account has synced once.
     pub latest_sync_timestamp: Option<u64>,
     pub electrum_url: String,
+}
+
+/// A fee rate in satoshis per 1000 weight units. 1 sat/vB is 250.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct OnchainFeeRate {
+    pub sat_per_kwu: u64,
+}
+
+/// One output of a transaction.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct OnchainOutPoint {
+    pub txid: String,
+    pub vout: u32,
+}
+
+/// How coins are chosen. Named after ldk-node's `CoinSelectionAlgorithm`.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnchainCoinSelectionAlgorithm {
+    /// Looks for a set that needs no change, and falls back to a random draw.
+    BranchAndBound,
+    LargestFirst,
+    OldestFirst,
+    SingleRandomDraw,
+}
+
+/// Why a server refused a transaction. The server's own words are not passed on.
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnchainBroadcastRejection {
+    /// Below the server's minimum fee, or too little to replace the transaction it conflicts
+    /// with.
+    FeeTooLow,
+    /// It spends a coin that a transaction in the mempool spends, and may not replace it.
+    Conflict,
+    /// A coin it spends does not exist or is already spent in a block.
+    MissingInputs,
+    /// Too many unconfirmed transactions in a row. Wait for a confirmation.
+    TooLongMempoolChain,
+    /// Valid, but against the server's relay rules.
+    Policy,
+    /// Not a valid transaction.
+    Invalid,
+}
+
+/// What a broadcast came to. Named after ldk-node's `OnchainSendResult`.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum OnchainSendResult {
+    /// The server took the transaction, or already had it. `fee_sats` is the fee it pays.
+    Accepted { txid: String, fee_sats: u64 },
+    /// The server refused it. It is in no mempool through this wallet, its coins are
+    /// spendable again, and it is no longer listed. Never returned for a send whose fee
+    /// bump went out meanwhile: that one is `Unknown`.
+    Rejected {
+        txid: String,
+        reason: OnchainBroadcastRejection,
+    },
+    /// The connection failed after the transaction was handed to it, or the answer made no
+    /// sense, so the transaction may or may not be in the network. It stays listed and its
+    /// coins stay spent. A later sync settles it; `rebroadcast_transaction` sends the same
+    /// transaction again. Do not send the payment again while it is listed: a send to the
+    /// same address fails with `UnsettledBroadcastPaysAddress` until a sync settled it.
+    ///
+    /// Also the result of a send that `bump_fee_by_rbf` replaced while its own answer was
+    /// awaited, whatever the server said to it. The replacement then carries the payment
+    /// and spends the coins; it is the entry of `list_pending_broadcasts` whose
+    /// `replaces_txid` is this `txid`.
+    Unknown { txid: String, fee_sats: u64 },
+}
+
+/// What `rebroadcast_transaction` came to. Unlike a first broadcast, none of these changes
+/// what the wallet holds true about the transaction's coins: an earlier copy may have
+/// arrived, so only a sync settles it.
+#[derive(uniffi::Enum, Debug, Clone, PartialEq, Eq)]
+pub enum OnchainRebroadcastResult {
+    /// The server took the transaction, or already had it.
+    Accepted { txid: String },
+    /// The server refused this copy. That does not say the transaction is not in the
+    /// network: `MissingInputs` is also the answer for one that confirmed and was spent.
+    /// The transaction stays as it was before the call, pending with its coins spent.
+    Refused {
+        txid: String,
+        reason: OnchainBroadcastRejection,
+    },
+    /// No usable answer.
+    Unknown { txid: String },
+}
+
+/// What a send of everything comes to. Nothing is held for it.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnchainSendAllQuote {
+    pub fee_sats: u64,
+    /// What arrives at the address.
+    pub recipient_amount_sats: u64,
+    /// Coins that stay in the wallet: each costs more in fee at the quoted rate than it
+    /// holds, so sending it would lower what arrives.
+    pub left_out_inputs: u32,
+    /// The value of those coins. It stays in the balance.
+    pub left_out_sats: u64,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnchainBroadcastState {
+    /// Handed to a server whose answer never came.
+    Unknown,
+    /// A server took it. It is not confirmed yet.
+    Accepted,
+    /// A sync found that the server does not have it, in its history or by its id, so the
+    /// wallet stopped counting it: it is not in `list_transactions` and its coins are
+    /// spendable again. The signed transaction is kept, because another node may still
+    /// have it. To retry the payment call `rebroadcast_transaction` or `bump_fee_by_rbf`
+    /// with its txid, which cannot pay twice; a new send to the same address is made to
+    /// spend one of its coins, or fails. The entry ends when a sync sees the transaction
+    /// again (`Accepted`), when a fee bump of it or such a new send is accepted, when it or
+    /// a transaction spending one of its coins confirms, or with
+    /// `dismiss_dropped_broadcast`.
+    Dropped,
+}
+
+#[derive(uniffi::Enum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OnchainBroadcastKind {
+    Send,
+    SendAll,
+    /// A replacement that pays a higher fee.
+    FeeBump,
+    /// A child that pays for its parent.
+    Cpfp,
+}
+
+/// A transaction this wallet broadcast that is not confirmed yet, or that a server lost
+/// (`Dropped`).
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct OnchainPendingBroadcast {
+    pub txid: String,
+    pub state: OnchainBroadcastState,
+    pub kind: OnchainBroadcastKind,
+    pub fee_sats: u64,
+    /// The transaction a fee bump replaces.
+    pub replaces_txid: Option<String>,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// When it was last handed to a server, in Unix seconds.
+    pub last_attempt_at: u64,
+    pub attempts: u32,
+}
+
+/// A server's fee estimate for confirmation within `target_blocks`.
+#[derive(uniffi::Record, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnchainFeeEstimate {
+    pub target_blocks: u32,
+    /// `None` when the server has no estimate for the target.
+    pub fee_rate: Option<OnchainFeeRate>,
 }

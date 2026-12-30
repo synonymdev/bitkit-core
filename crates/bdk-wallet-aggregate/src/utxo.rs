@@ -270,6 +270,11 @@ where
 		})
 		.collect();
 
+	// A coin worth no more than the fee to spend it lowers what a selection can pay. BDK's
+	// Branch and Bound drops such coins, but the random draw it falls back to does not, and
+	// then fails on a wallet whose other coins would have paid.
+	let weighted_utxos = economical_utxos(weighted_utxos, fee_rate)?;
+
 	let total_available: u64 = weighted_utxos
 		.iter()
 		.fold(0u64, |acc, u| acc.saturating_add(u.utxo.txout().value.to_sat()));
@@ -290,11 +295,11 @@ where
 	};
 	let mut rng = OsRng;
 
-	let result = match algorithm {
+	let chosen = match algorithm {
 		CoinSelectionAlgorithm::BranchAndBound => {
 			BranchAndBoundCoinSelection::<SingleRandomDraw>::default().coin_select(
 				vec![],
-				weighted_utxos,
+				weighted_utxos.clone(),
 				fee_rate,
 				target,
 				drain_script,
@@ -303,7 +308,7 @@ where
 		},
 		CoinSelectionAlgorithm::LargestFirst => LargestFirstCoinSelection.coin_select(
 			vec![],
-			weighted_utxos,
+			weighted_utxos.clone(),
 			fee_rate,
 			target,
 			drain_script,
@@ -311,7 +316,7 @@ where
 		),
 		CoinSelectionAlgorithm::OldestFirst => OldestFirstCoinSelection.coin_select(
 			vec![],
-			weighted_utxos,
+			weighted_utxos.clone(),
 			fee_rate,
 			target,
 			drain_script,
@@ -319,17 +324,28 @@ where
 		),
 		CoinSelectionAlgorithm::SingleRandomDraw => SingleRandomDraw.coin_select(
 			vec![],
-			weighted_utxos,
+			weighted_utxos.clone(),
 			fee_rate,
 			target,
 			drain_script,
 			&mut rng,
 		),
-	}
-	.map_err(|e| {
-		log::error!("Coin selection failed: {}", e);
-		Error::CoinSelectionFailed
-	})?;
+	};
+	// Largest first pays the target whenever any set of these coins can: it spends the fewest
+	// inputs for a value. So it decides between "this algorithm found nothing" and "the
+	// coins cannot pay", and a wallet of many small coins is never refused while it has funds.
+	let result = match chosen {
+		Ok(result) => result,
+		Err(e) => {
+			log::debug!("{:?} selection found nothing ({}), trying largest first", algorithm, e);
+			LargestFirstCoinSelection
+				.coin_select(vec![], weighted_utxos, fee_rate, target, drain_script, &mut rng)
+				.map_err(|e| {
+					log::debug!("Coin selection failed: {}", e);
+					Error::InsufficientFunds
+				})?
+		},
+	};
 
 	let selected_outputs: Vec<LocalOutput> = result
 		.selected
@@ -347,6 +363,26 @@ where
 		target_amount,
 	);
 	Ok(selected_outputs.into_iter().map(|u| u.outpoint).collect())
+}
+
+/// Drops the coins that cost at least their value to spend at `fee_rate`.
+fn economical_utxos(
+	weighted_utxos: Vec<WeightedUtxo>, fee_rate: FeeRate,
+) -> Result<Vec<WeightedUtxo>, Error> {
+	let base_weight = bitcoin::TxIn::default().segwit_weight();
+	let mut economical = Vec::with_capacity(weighted_utxos.len());
+	for utxo in weighted_utxos {
+		let weight =
+			base_weight.checked_add(utxo.satisfaction_weight).ok_or(Error::InvalidFeeRate)?;
+		let spend_fee = fee_rate.fee_wu(weight).ok_or(Error::InvalidFeeRate)?;
+		if utxo.utxo.txout().value > spend_fee {
+			economical.push(utxo);
+		}
+	}
+	if economical.is_empty() {
+		return Err(Error::InsufficientFunds);
+	}
+	Ok(economical)
 }
 
 fn recipient_output_weight(recipient_script: &Script) -> Weight {
