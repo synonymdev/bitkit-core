@@ -3518,3 +3518,332 @@ async fn regtest_a_live_bump_without_change_of_a_removed_type_stays_accepted() {
     recipient_wallet.stop().await.unwrap();
     wallet.stop().await.unwrap();
 }
+
+// ── Events ──────────────────────────────────────────────────────────────
+
+/// Syncs, taking the events of every sync into `told`, until `done` holds for them.
+async fn sync_until_told(
+    wallet: &Arc<OnchainWallet>,
+    told: &mut Vec<String>,
+    what: &str,
+    done: impl Fn(&[String]) -> bool,
+) {
+    let started = Instant::now();
+    loop {
+        wallet.clone().sync().await.unwrap();
+        let events = super::events::take_events(wallet).await;
+        told.extend(events.iter().map(super::events::told));
+        if done(told) {
+            return;
+        }
+        assert!(
+            started.elapsed() < WAIT,
+            "timed out waiting for {what}: {told:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+}
+
+fn start(txid: &str) -> &str {
+    &txid[..6]
+}
+
+/// The node spends the inputs of its unconfirmed `payment` back to itself.
+async fn cancel(payment: &str) {
+    let mut total = 0u64;
+    let mut spends = Vec::new();
+    for (txid, vout) in inputs_of(payment).await {
+        let previous = rpc("getrawtransaction", json!([txid, true])).await;
+        total += sats(&previous["vout"][vout as usize]["value"]);
+        spends.push(json!({ "txid": txid, "vout": vout, "sequence": 0xffff_fffdu32 }));
+    }
+    let back = node_address().await;
+    let amount = total - 60_000;
+    let btc = format!("{}.{:08}", amount / 100_000_000, amount % 100_000_000);
+    let raw = rpc("createrawtransaction", json!([spends, [{ back: btc }]])).await;
+    let signed = rpc("signrawtransactionwithwallet", json!([raw])).await;
+    rpc("sendrawtransaction", json!([signed["hex"], 0])).await;
+    assert!(mempool_entry(payment).await.is_none());
+}
+
+async fn replaceable_payment(address: &str) -> String {
+    rpc(
+        "sendtoaddress",
+        json!([address, "0.00100000", "", "", false, true]),
+    )
+    .await
+    .as_str()
+    .unwrap()
+    .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_events_tell_a_payment_received_replaced_confirmed_and_survive_a_restart() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mnemonic = new_mnemonic();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet.clone().sync().await.unwrap();
+    let address = wallet.clone().new_address().await.unwrap();
+    let mut told = Vec::new();
+
+    let original = replaceable_payment(&address).await;
+    sync_until_told(&wallet, &mut told, "the payment", |told| !told.is_empty()).await;
+    assert_eq!(told, [format!("{} received", start(&original))]);
+
+    let replacement = rpc("bumpfee", json!([original])).await["txid"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    told.clear();
+    sync_until_told(&wallet, &mut told, "the replacement", |told| {
+        told.iter().any(|line| line.contains("replaced"))
+    })
+    .await;
+    assert_eq!(
+        told,
+        [
+            format!("{} received", start(&replacement)),
+            format!("{} replaced by {}", start(&original), start(&replacement)),
+        ]
+    );
+
+    // The app stops between the sync that stored the event and its acknowledgement.
+    mine(1).await;
+    sync_until(&wallet, "the confirmation", |balance| {
+        balance.confirmed_sats == 100_000
+    })
+    .await;
+    let stored = wallet.clone().list_pending_events(100).await.unwrap();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(super::events::told(&stored[0])
+        .starts_with(&format!("{} confirmed at ", start(&replacement))));
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    assert_eq!(
+        wallet.clone().list_pending_events(100).await.unwrap(),
+        stored
+    );
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(
+        wallet.clone().list_pending_events(100).await.unwrap(),
+        stored
+    );
+    wallet
+        .clone()
+        .acknowledge_events(stored[0].id)
+        .await
+        .unwrap();
+    wallet.clone().stop().await.unwrap();
+    let wallet = open(&mnemonic, config(Vec::new()), electrum_url(), dir.path()).await;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(wallet.clone().list_pending_events(100).await.unwrap(), []);
+    give_back(&wallet).await;
+    wallet.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_events_tell_a_cancelled_payment_as_evicted() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    wallet.clone().sync().await.unwrap();
+    wallet.set_eviction_grace_for_test(0);
+    let address = wallet.clone().new_address().await.unwrap();
+    let mut told = Vec::new();
+    let payment = replaceable_payment(&address).await;
+    sync_until_told(&wallet, &mut told, "the payment", |told| !told.is_empty()).await;
+
+    // The sender's new transaction pays the wallet nothing, so the wallet lists nothing
+    // that spends the payment's inputs.
+    cancel(&payment).await;
+    told.clear();
+    sync_until_told(&wallet, &mut told, "the eviction", |told| !told.is_empty()).await;
+    assert_eq!(told, [format!("{} evicted", start(&payment))]);
+    assert_eq!(wallet.clone().list_transactions().await.unwrap(), []);
+    mine(1).await;
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(wallet.clone().list_pending_events(100).await.unwrap(), []);
+    wallet.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_events_tell_a_transaction_over_two_accounts_once() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(vec![Taproot]),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    wallet.clone().sync().await.unwrap();
+    let segwit = wallet.clone().new_address().await.unwrap();
+    let taproot = wallet.clone().new_address_for_type(Taproot).await.unwrap();
+    let txid = rpc(
+        "sendmany",
+        json!(["", { segwit: "0.00030000", taproot: "0.00020000" }]),
+    )
+    .await
+    .as_str()
+    .unwrap()
+    .to_string();
+
+    // One account can see it a sync before the other: still one event.
+    let started = Instant::now();
+    let mut events = Vec::new();
+    while wallet.clone().balance().await.unwrap().total_sats != 50_000 {
+        assert!(started.elapsed() < WAIT, "timed out: {events:?}");
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        wallet.clone().sync().await.unwrap();
+        events.extend(super::events::take_events(&wallet).await);
+    }
+    events.extend(super::events::take_events(&wallet).await);
+    assert_eq!(
+        events.iter().map(super::events::told).collect::<Vec<_>>(),
+        [format!("{} received", start(&txid))]
+    );
+
+    mine(1).await;
+    let mut told = Vec::new();
+    sync_until_told(&wallet, &mut told, "the confirmation", |told| {
+        !told.is_empty()
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with(&format!("{} confirmed at ", start(&txid))));
+    wallet.clone().sync().await.unwrap();
+    assert_eq!(wallet.clone().list_pending_events(100).await.unwrap(), []);
+    give_back(&wallet).await;
+    wallet.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_events_tell_a_reorg_and_the_new_confirmation() {
+    fund_bitcoind().await;
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    wallet.clone().sync().await.unwrap();
+    let address = wallet.clone().new_address().await.unwrap();
+    let txid = send(&address, 200_000).await;
+    mine(1).await;
+    let mut told = Vec::new();
+    sync_until_told(&wallet, &mut told, "the confirmation", |told| {
+        told.iter().any(|line| line.contains("confirmed"))
+    })
+    .await;
+    let old_block = rpc("getbestblockhash", json!([])).await;
+    let old_height = rpc("getblockcount", json!([])).await.as_u64().unwrap();
+    assert_eq!(
+        told.last().unwrap(),
+        &format!("{} confirmed at {old_height}", start(&txid))
+    );
+
+    // As in the reorg test above: one request, so electrs never sees a shorter chain.
+    let miner = rpc("getnewaddress", json!([])).await;
+    rpc_batch(vec![
+        ("invalidateblock", json!([old_block])),
+        ("generateblock", json!([miner, []])),
+        ("generateblock", json!([miner, []])),
+    ])
+    .await;
+    told.clear();
+    sync_until_told(&wallet, &mut told, "the reorg", |told| !told.is_empty()).await;
+    assert_eq!(told, [format!("{} reorged", start(&txid))]);
+
+    mine(1).await;
+    told.clear();
+    sync_until_told(&wallet, &mut told, "the new confirmation", |told| {
+        !told.is_empty()
+    })
+    .await;
+    assert_eq!(
+        told,
+        [format!("{} confirmed at {}", start(&txid), old_height + 2)]
+    );
+    give_back(&wallet).await;
+    wallet.stop().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs bitcoind and electrs from bitkit-docker"]
+async fn regtest_events_tell_a_send_and_its_fee_bump_as_the_apps_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let wallet = open(
+        &new_mnemonic(),
+        config(Vec::new()),
+        electrum_url(),
+        dir.path(),
+    )
+    .await;
+    wallet.clone().sync().await.unwrap();
+    fund_confirmed(&wallet, &[(NativeSegwit, 200_000)]).await;
+    super::events::take_events(&wallet).await;
+
+    let recipient = node_address().await;
+    let original = sent_txid(
+        &wallet
+            .clone()
+            .send_to_address(recipient.clone(), 80_000, rate(2), None)
+            .await
+            .unwrap(),
+    );
+    let events = super::events::take_events(&wallet).await;
+    assert_eq!(
+        events.iter().map(super::events::told).collect::<Vec<_>>(),
+        [format!("{} received own", start(&original))]
+    );
+    let sent = super::events::transaction(&events[0]);
+    let fee = sent.fee_sats.unwrap();
+    assert_eq!(sent.amount_sats, -(80_000 + fee as i64));
+    assert_eq!(sent.address.as_deref(), Some(recipient.as_str()));
+
+    let bump = sent_txid(
+        &at_the_rate_named(rate(10), |rate| {
+            wallet.clone().bump_fee_by_rbf(original.clone(), rate)
+        })
+        .await
+        .unwrap(),
+    );
+    let mut told: Vec<String> = super::events::take_events(&wallet)
+        .await
+        .iter()
+        .map(super::events::told)
+        .collect();
+    assert_eq!(
+        told,
+        [
+            format!("{} received own", start(&bump)),
+            format!("{} replaced by {} own", start(&original), start(&bump)),
+        ]
+    );
+
+    // The server telling what the wallet already lists is no news.
+    mine(1).await;
+    told.clear();
+    sync_until_told(&wallet, &mut told, "the confirmation", |told| {
+        !told.is_empty()
+    })
+    .await;
+    assert_eq!(told.len(), 1, "{told:?}");
+    assert!(told[0].starts_with(&format!("{} confirmed at ", start(&bump))));
+    give_back(&wallet).await;
+    wallet.stop().await.unwrap();
+}

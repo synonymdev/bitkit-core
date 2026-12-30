@@ -87,6 +87,7 @@ impl WalletPersister for AccountPersister {
                 side_writes: Vec::new(),
             }],
             &[],
+            &[],
         )?;
         persister.creating = false;
         Ok(())

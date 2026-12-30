@@ -4,8 +4,8 @@
 with an Electrum server. It derives the same accounts and addresses as the wallet inside
 ldk-node, which it replaces.
 
-It sends, bumps fees by RBF and CPFP, and reads fee estimates from the server. Stored events
-are not part of it yet.
+It sends, bumps fees by RBF and CPFP, and reads fee estimates from the server. It stores an
+event for every change to its list of transactions until the app acknowledges it.
 
 ## Usage Examples
 
@@ -138,6 +138,64 @@ its funds without a new full scan.
   after 10 seconds. A request on an open connection times out after 10 seconds and is tried
   once more on a new connection after a 2 second wait, so it fails after about 22 seconds at
   most (`Timeout` or `Connection`).
+
+## Events
+
+Every change to the list `list_transactions` returns is stored as an `OnchainWalletEvent`,
+in the same write as the change, and stays until the app acknowledges it. There is no
+callback: read the events after `sync` and `full_scan`, after every call that sends, bumps,
+rebroadcasts or dismisses, and at start.
+
+```swift
+let events = try await wallet.listPendingEvents(limit: 500)
+let created = try applyOnchainWalletEvents(walletId: walletId, events: events)
+// Announce what is new: events with `own` and `history` false.
+if let last = events.last { try await wallet.acknowledgeEvents(upToId: last.id) }
+```
+
+| Kind | The transaction |
+|---|---|
+| `Received` | is new in the list, unconfirmed. Carries its details. |
+| `Confirmed` | is in a block: for the first time, or in another block than the last event said. One first found in a block gives only this. Carries its details and the block's hash, height and time. |
+| `Reorged` | was confirmed and is unconfirmed again. |
+| `Replaced` | left the list, and `conflicts` are the listed transactions that spend its inputs. Also told for the transaction a fee bump of this wallet replaces when that one had left the list before (a dropped one, already told as `Evicted`): `conflicts` is the bump. |
+| `Evicted` | left the list, and nothing listed spends its inputs. |
+
+- The details (`OnchainEventTransaction`) are the amount (received minus sent, over the
+  accounts the app sees), the fee and fee rate when every input's previous output is known,
+  the wallet's own address an incoming payment pays or, for a payment, the address of the
+  first other output that has one, the time it was first seen, and its inputs and outputs in the shape of the
+  activity module's `TransactionDetails`.
+- A transaction over two accounts is one event. Only the accounts the app sees count.
+  Adding or removing an account or address type and changing the primary type change the
+  list and give no events: read `list_transactions` again after those calls. A payment
+  that arrived at an address type while it was switched off is told as new, without
+  `history`, by the first sync after the type is switched on again.
+- `own` marks the app's own doing: a transaction this wallet made (also when a sync finds
+  it again after it was dropped), a transaction replaced only by ones this wallet made,
+  and a dropped one the app dismissed. `history` marks a transaction new to the list that
+  a full scan found, the first scan of an account or `full_scan`, so it can be old. The
+  app applies both kinds and announces neither.
+- A send tells nothing until its first broadcast has an answer. `Accepted` and `Unknown`
+  give `Received` (and `Replaced` for what a fee bump replaced). A refused transaction is
+  taken back and leaves no event.
+- `list_pending_events(limit)` returns the oldest events first, at most 1,000 per call,
+  from the store alone: no network call, and it does not wait for a sync.
+  `acknowledge_events(up_to_id)` deletes the events up to that id; an id that is unknown or
+  was acknowledged before is not an error. Ids rise and are never used twice in a store.
+- An app that stops between reading and acknowledging reads the same events again. A
+  write that fails stores neither the change nor its events, and the next write that
+  succeeds stores both. One event can repeat: when the app ends while a send's first
+  broadcast waits for its answer, the next start tells that transaction (`Received`, and
+  `Replaced` for what it replaced, down a chain of such bumps) at every start until a sync or an answer settles its
+  row. So does a transaction of another device after a refused fee bump, when a sync missed it
+  and its one rebroadcast from here got no answer. Events are never lost, so apply them in a way that holds when repeated:
+  `apply_onchain_wallet_events` of the activity module does.
+- Apply events with one reader at a time, in the order they are read. A single old event
+  applied after a later one can undo it: an old `Received` after a `Confirmed` leaves the
+  activity unconfirmed until the `Confirmed` is applied again.
+- `onchain_wallet_delete_store` deletes the events with the store. The scan that follows
+  tells every transaction again, with `history`.
 
 ## Addresses
 
@@ -758,12 +816,14 @@ JSON: descriptors with public keys, revealed indexes, transactions and block anc
 | `wallet_meta` | one row: `network`, `seed_id`, `created_at` |
 | `accounts` | `address_type`, `account_index`, `last_full_scan_at`, `last_sync_at` |
 | `changesets` | `account_id`, `data` (JSON), appended in order and merged on load |
+| `events` | `id` (rising, never used twice), `data` (the event as JSON), deleted when acknowledged |
 | `broadcasts` | `txid`, `raw_tx` (the signed transaction), `state` (`unknown`, `accepted`, `dropped`, `confirmed`, `conflicted` for one that lost to a confirmed transaction not yet six deep, `retired` for one that is listed no more but can still confirm, counts for its payment and keeps its change address taken, `dismissed` for one the app dismissed, which only keeps its change address), `kind` (`send`, `send_all`, `rbf`, `cpfp`), `replaces_txid`, `fee_sats`, `created_at`, `last_attempt_at`, `attempts`, `payments` (the txids of the first transaction of each payment it belongs to), `missed_at` (when a sync first found the server without the transaction, empty once a server has it, it is sent again or it is dropped) |
 
-`PRAGMA user_version` is the schema version (3). Versions 1 and 2 were written only by builds
+`PRAGMA user_version` is the schema version (4). Versions 1 to 3 were written only by builds
 from before the first release and are refused as `StoreCorrupt`: delete the store and scan again.
 The wallet has one write: the staged change
-sets of every account, the sync times queued with them and the `broadcasts` rows go out in
+sets of every account, the sync times queued with them, the `broadcasts` rows and the
+events that tell the change go out in
 one transaction, whichever call makes it (a send, a sync, a new address, `stop`). So a sync
 result commits with its sync time and with the rows it settled, a sent transaction with its
 row, and a change set never reaches the disk without the row changes that belong to it. A
@@ -848,7 +908,8 @@ minute after the one before, is not settled whatever the wallet lists, with no m
 that number. No sync may bring a transaction into the wallet that the server does not
 have. After quiet syncs the list must say what the server has and a settled
 payment must leave a new send alone, and an app that does what each error says must get
-its payment out. A failure prints its seed, its history, the stored rows and the model.
+its payment out. After every step the stored events, applied to the list the app had,
+must give the wallet's list. A failure prints its seed, its history, the stored rows and the model.
 A seed repeats its history, txids included: the tests fix where change goes, which is
 random otherwise, and pick from lists in an order that does not depend on the clock.
 `PAYMENTS_TRACE=1` prints a history that held. The model goes by what the wallet could

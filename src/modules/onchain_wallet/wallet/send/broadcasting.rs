@@ -10,13 +10,12 @@ impl OnchainWallet {
     /// one store transaction. The rows in memory change first: memory is what the wallet
     /// acts on, and a write that fails is repeated with the next one.
     ///
-    /// `effects` say what the caller did to the wallets' view. They are kept until the
-    /// write that stores their change sets succeeds, which is where events for them will be
-    /// written, in the same transaction.
+    /// The same transaction stores the events: what the list of transactions is now
+    /// against what it was at the last write that succeeded. A write that fails leaves
+    /// that list as it was, so the next one finds the same events, once.
     pub(in super::super) fn commit(
         state: &mut WalletState,
         writes: Vec<BroadcastWrite>,
-        effects: Vec<SendEffect>,
     ) -> Result<(), OnchainWalletError> {
         for write in &writes {
             match write {
@@ -47,7 +46,22 @@ impl OnchainWallet {
             }
         }
         state.sends.unwritten.extend(writes);
-        state.sends.unreported.extend(effects);
+        // The list changes with a transaction, a block or a row, and a send without an
+        // answer has events waiting. A write with none of them, as the one of a new
+        // address, is not compared: with thousands of transactions the comparison costs
+        // more than the write.
+        use bdk_chain::Merge;
+        let compare = !state.sends.unwritten.is_empty()
+            || !state.sends.unanswered(false).is_empty()
+            || state.aggregate.wallets().values().any(|wallet| {
+                wallet.staged().is_some_and(|staged| {
+                    !staged.tx_graph.is_empty() || !staged.local_chain.is_empty()
+                })
+            });
+        let (events, reported) = match compare {
+            true => events::changes(state, &events::listed(state)),
+            false => (Vec::new(), events::Reported::new()),
+        };
 
         let mut accounts = Vec::new();
         let mut written = Vec::new();
@@ -70,11 +84,18 @@ impl OnchainWallet {
                 side_writes,
             });
         }
-        if accounts.is_empty() && state.sends.unwritten.is_empty() {
-            Self::reported(state);
+        if accounts.is_empty() && state.sends.unwritten.is_empty() && events.is_empty() {
             return Ok(());
         }
-        state.store.write_batch(&accounts, &state.sends.unwritten)?;
+        state
+            .store
+            .write_batch(&accounts, &state.sends.unwritten, &events)?;
+        if !events.is_empty() {
+            log::debug!("onchain wallet: {} events stored", events.len());
+        }
+        if compare {
+            state.reported = reported;
+        }
         // Only now are the change sets stored, so only now may the wallets forget them.
         for wallet in state.aggregate.wallets_mut().values_mut() {
             wallet.take_staged();
@@ -89,7 +110,6 @@ impl OnchainWallet {
             }
         }
         state.sends.unwritten.clear();
-        Self::reported(state);
         Ok(())
     }
 
@@ -101,17 +121,7 @@ impl OnchainWallet {
         writes: Vec<BroadcastWrite>,
     ) -> Result<(), OnchainWalletError> {
         let mark = state.sends.mark();
-        Self::commit(state, writes, Vec::new()).inspect_err(|_| state.sends.rewind(mark))
-    }
-
-    /// The effects whose change sets are stored now. Nothing listens yet.
-    fn reported(state: &mut WalletState) {
-        let effects = std::mem::take(&mut state.sends.unreported);
-        if !effects.is_empty() {
-            log::debug!("onchain wallet: {} send effects stored", effects.len());
-        }
-        #[cfg(test)]
-        state.sends.reported_for_test.extend(effects);
+        Self::commit(state, writes).inspect_err(|_| state.sends.rewind(mark))
     }
 
     /// A "last seen" time that puts `tx` ahead of everything it conflicts with and past its
@@ -217,11 +227,13 @@ impl OnchainWallet {
                 .prepared
                 .remove(&id)
                 .ok_or(OnchainWalletError::PreparedSendExpired)?;
+            // The attempt runs from before the write that stores the transaction, so the
+            // events of the send wait for its answer: a refused send leaves none.
+            state.sends.begin_attempt(prepared.txid);
             let recorded = Self::record(state, id, &prepared);
             // Recorded, its coins are spent in the wallets; refused, they are free again.
             state.sends.release(id);
-            let last_seen = recorded?;
-            state.sends.begin_attempt(prepared.txid);
+            let last_seen = recorded.inspect_err(|_| state.sends.end_attempt(prepared.txid))?;
             Ok(Recorded {
                 tx: Arc::clone(&prepared.tx),
                 last_seen,
@@ -316,9 +328,6 @@ impl OnchainWallet {
             ));
         }
 
-        let displaced = prepared
-            .replaces
-            .filter(|replaces| state.aggregate.find_tx(*replaces).is_some());
         // The change address is the wallet's from here on, whatever the server says.
         Self::derive_change(state, prepared.change);
         let last_seen = Self::last_seen_for(&state.aggregate, &prepared.tx, now);
@@ -348,18 +357,9 @@ impl OnchainWallet {
             conflicted: false,
             payments,
         };
-        let effect = match displaced {
-            Some(replaced) => SendEffect::Replaced {
-                replaced,
-                by: prepared.txid,
-            },
-            None => SendEffect::Added {
-                txid: prepared.txid,
-            },
-        };
         writes.push(BroadcastWrite::Put(row));
         let stored = if state_of(&state.aggregate, &prepared.tx) == TxState::Pending {
-            Self::commit(state, writes, vec![effect])
+            Self::commit(state, writes)
         } else {
             // A confirmed transaction spends one of the inputs.
             Err(OnchainWalletError::InputsAlreadySpent)
@@ -472,13 +472,8 @@ impl OnchainWallet {
         let before = pending(state);
         let counted = before.contains(&txid);
         let mark = state.sends.mark();
-        let mut effects = Vec::new();
         if counted {
             Self::evict(state, txid, last_seen);
-            let restored = row
-                .replaces
-                .filter(|replaced| state.aggregate.find_tx(*replaced).is_some());
-            effects.push(SendEffect::Evicted { txid, restored });
         } else if matches!(
             state_of(&state.aggregate, &row.tx),
             TxState::Conflicted { .. }
@@ -512,7 +507,7 @@ impl OnchainWallet {
                 other.confirmed = false;
                 writes.push(BroadcastWrite::Put(other));
             }
-            Self::commit(state, writes, effects)
+            Self::commit(state, writes)
         };
         if let Err(error) = stored {
             state.sends.rewind(mark);
@@ -597,7 +592,7 @@ impl OnchainWallet {
                                     .filter(|(_, tracked)| *tracked)
                                     .map(|(other, _)| BroadcastWrite::Retire(other)),
                             );
-                            Self::commit(state, writes, Vec::new())
+                            Self::commit(state, writes)
                         }
                         // The refusal of the only copy ever sent: nothing of it is in the
                         // network through this wallet.
@@ -627,7 +622,7 @@ impl OnchainWallet {
                             } else {
                                 unknown()
                             });
-                            Self::commit(state, vec![BroadcastWrite::Put(row)], Vec::new())
+                            Self::commit(state, vec![BroadcastWrite::Put(row)])
                         }
                     }
                 })
@@ -835,22 +830,14 @@ impl OnchainWallet {
             let Some(before) = row else {
                 return Ok(tx);
             };
-            let mut effects = Vec::new();
             let mut seen = now_secs();
             if !counted {
                 // Back into the wallets, in front of what it replaces: its coins are spent
                 // again before the server sees it.
-                let displaced = before
-                    .replaces
-                    .filter(|replaces| state.aggregate.find_tx(*replaces).is_some());
                 seen = Self::last_seen_for(&state.aggregate, &tx, seen);
                 for wallet in state.aggregate.wallets_mut().values_mut() {
                     wallet.apply_unconfirmed_txs([(Arc::clone(&tx), seen)]);
                 }
-                effects.push(match displaced {
-                    Some(replaced) => SendEffect::Replaced { replaced, by: txid },
-                    None => SendEffect::Added { txid },
-                });
             }
             let mut row = before.clone();
             row.attempts = row.attempts.saturating_add(1);
@@ -863,9 +850,8 @@ impl OnchainWallet {
                 row.state = OnchainBroadcastState::Unknown;
             }
             let unwritten = state.sends.unwritten.len();
-            let unreported = state.sends.unreported.len();
             let stored = if state_of(&state.aggregate, &tx) == TxState::Pending {
-                Self::commit(state, vec![BroadcastWrite::Put(row)], effects)
+                Self::commit(state, vec![BroadcastWrite::Put(row)])
             } else {
                 // An input is gone for good: a transaction it came from is.
                 Err(OnchainWalletError::InputsAlreadySpent)
@@ -873,7 +859,6 @@ impl OnchainWallet {
             if let Err(error) = stored {
                 // Nothing was sent: as it was before the call.
                 state.sends.unwritten.truncate(unwritten);
-                state.sends.unreported.truncate(unreported);
                 if !counted {
                     Self::evict(state, txid, seen);
                 }
@@ -911,7 +896,7 @@ impl OnchainWallet {
                         );
                     }
                     writes.insert(0, BroadcastWrite::Put(row));
-                    Self::commit(state, writes, Vec::new())
+                    Self::commit(state, writes)
                 })
             },
             OnchainWalletError::internal,

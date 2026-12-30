@@ -5,6 +5,9 @@ mod implementation;
 mod rbf_tests;
 mod tests;
 mod types;
+mod wallet_events;
+#[cfg(test)]
+mod wallet_events_tests;
 
 pub use backup_migration::*;
 pub use errors::*;

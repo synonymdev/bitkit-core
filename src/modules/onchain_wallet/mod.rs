@@ -12,11 +12,12 @@ pub use errors::OnchainWalletError;
 pub use types::{
     OnchainAccountSyncResult, OnchainAddressInfo, OnchainAddressType, OnchainAddressTypeBalance,
     OnchainBroadcastKind, OnchainBroadcastRejection, OnchainBroadcastState,
-    OnchainCoinSelectionAlgorithm, OnchainFeeEstimate, OnchainFeeRate, OnchainKeychainKind,
-    OnchainOutPoint, OnchainPendingBroadcast, OnchainRebroadcastResult, OnchainSendAllQuote,
-    OnchainSendResult, OnchainSyncKind, OnchainSyncResult, OnchainWalletAccount,
-    OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig, OnchainWalletStatus,
-    OnchainWalletTransaction, OnchainWalletUtxo,
+    OnchainCoinSelectionAlgorithm, OnchainEventTransaction, OnchainFeeEstimate, OnchainFeeRate,
+    OnchainKeychainKind, OnchainOutPoint, OnchainPendingBroadcast, OnchainRebroadcastResult,
+    OnchainSendAllQuote, OnchainSendResult, OnchainSyncKind, OnchainSyncResult,
+    OnchainWalletAccount, OnchainWalletAccountConfig, OnchainWalletBalance, OnchainWalletConfig,
+    OnchainWalletEvent, OnchainWalletEventKind, OnchainWalletStatus, OnchainWalletTransaction,
+    OnchainWalletUtxo,
 };
 pub use wallet::{onchain_wallet_delete_store, OnchainWallet, PreparedOnchainSend};
 

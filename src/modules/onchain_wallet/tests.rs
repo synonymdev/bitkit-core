@@ -1,6 +1,7 @@
 mod addresses;
 mod broadcasts;
 mod building;
+mod events;
 mod fee_rule;
 mod guard;
 mod hidden;
