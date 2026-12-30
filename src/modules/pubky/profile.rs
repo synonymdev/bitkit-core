@@ -148,9 +148,9 @@ pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, Pub
 // (`paykit-sdk/src/runtime/{pubky_app_profile,profiles}.rs`).
 // ---------------------------------------------------------------------------
 
-use pubky::{PubkySession, PublicKey};
+use pubky::{PubkySession, PublicKey, StorageLock};
 
-use super::client::with_session;
+use super::client::{new_accounts, with_session};
 use super::errors::{describe, is_not_found as is_missing};
 use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
@@ -225,6 +225,15 @@ pub async fn fetch_pubky_profile_with_revision(
 /// social v1 profile, else to pubky.app (v0); a first profile for an identity
 /// with nothing under `/pub/pubky.app/` goes to social v1. The session must
 /// hold [`pubky_app_profile_session_capabilities`].
+///
+/// The first publish of an identity whose account [`pubky_grant_sign_up`] just
+/// created in this process, without an expected revision, takes fewer steps:
+/// under the social v1 lock it reads the social v1 profile and lists pubky.app
+/// (v0). With nothing under pubky.app it writes to social v1, or fails with
+/// [`PubkyError::ConcurrentUpdate`] when a profile is there; otherwise it goes
+/// on as every other publish does.
+///
+/// [`pubky_grant_sign_up`]: super::pubky_grant_sign_up
 pub async fn publish_pubky_profile(
     session_secret: String,
     update: PubkyProfileUpdate,
@@ -242,6 +251,12 @@ async fn publish_profile_with(
     expected_revision: Option<&str>,
 ) -> Result<PubkyProfileSnapshot, PubkyError> {
     let owner = session.info().public_key().clone();
+    // Taken by every publish, so only the first one after the sign-up can use it.
+    if new_accounts()?.take(&owner) && expected_revision.is_none() {
+        if let Some(published) = publish_first_profile(&session, update).await? {
+            return Ok(published);
+        }
+    }
     let layout = own_social_version(&session).await?;
     let version = match layout {
         SocialVersion::V0
@@ -257,16 +272,7 @@ async fn publish_profile_with(
         None if expected_revision.is_none() => None,
         _ => return Err(profile_changed()),
     };
-    let bytes = merge_pubky_profile_json(current.as_deref(), update, version)?;
-    if bytes.len() > version.max_profile_bytes() {
-        return Err(PubkyError::invalid(format!(
-            "Pubky profile would be {} bytes, over the {} its layout reads",
-            bytes.len(),
-            version.max_profile_bytes()
-        )));
-    }
-    let revision = content_revision(&bytes);
-    let profile = parse_pubky_profile_json(&bytes)?;
+    let (bytes, revision, profile) = merged_profile(current.as_deref(), update, version)?;
     // Both profile paths stay locked, pubky.app (v0) first as delete takes
     // them, so neither the layout nor the stored revision moves under the
     // write. The revision is re-checked, so the merge used exactly the stored
@@ -298,22 +304,93 @@ async fn publish_profile_with(
                 SocialVersion::V1 => &v1_lock,
                 SocialVersion::V0 => v0_lock,
             };
-            session_ref
-                .storage()
-                .put_locked(lock, bytes)
-                .await
-                .map_err(|e| lock_error("write Pubky profile", e))?;
-            Ok(())
+            write_locked_profile(session_ref, lock, bytes).await
         })
         .await
     })
     .await?;
-    Ok(PubkyProfileSnapshot {
+    Ok(published_snapshot(&owner, profile, revision))
+}
+
+/// Write the first profile of an account that a sign-up just created, or
+/// return `None` when the account holds pubky.app (v0) data, for the full way
+/// to decide.
+///
+/// Nothing can have been there before the account was, so the layout is social
+/// v1 without asking. That the sign-up created it is only a hint, though:
+/// something can have been written since. So the social v1 profile is read and
+/// the pubky.app folder listed under the social v1 lock. A pubky.app profile
+/// written between that look and the write is still hidden behind this one.
+async fn publish_first_profile(
+    session: &PubkySession,
+    update: &PubkyProfileUpdate,
+) -> Result<Option<PubkyProfileSnapshot>, PubkyError> {
+    require_profile_scope(session)?;
+    let written = with_write_lock(session, SOCIAL_V1_PROFILE_PATH, |lock| async move {
+        let (social, has_pubky_app_data) = tokio::join!(
+            read_own(session, SOCIAL_V1_PROFILE_PATH, MAX_PUBKY_PROFILE_BYTES),
+            has_pubky_app_data(session),
+        );
+        let social = social?;
+        if has_pubky_app_data? {
+            return Ok(None);
+        }
+        if social.is_some() {
+            return Err(profile_changed());
+        }
+        let (bytes, revision, profile) = merged_profile(None, update, SocialVersion::V1)?;
+        write_locked_profile(session, &lock, bytes).await?;
+        Ok(Some((profile, revision)))
+    })
+    .await?;
+    Ok(written.map(|(profile, revision)| {
+        published_snapshot(session.info().public_key(), profile, revision)
+    }))
+}
+
+/// The bytes `update` makes of `current`, their revision and what they read as.
+fn merged_profile(
+    current: Option<&[u8]>,
+    update: &PubkyProfileUpdate,
+    version: SocialVersion,
+) -> Result<(Vec<u8>, String, PubkyProfile), PubkyError> {
+    let bytes = merge_pubky_profile_json(current, update, version)?;
+    if bytes.len() > version.max_profile_bytes() {
+        return Err(PubkyError::invalid(format!(
+            "Pubky profile would be {} bytes, over the {} its layout reads",
+            bytes.len(),
+            version.max_profile_bytes()
+        )));
+    }
+    let revision = content_revision(&bytes);
+    let profile = parse_pubky_profile_json(&bytes)?;
+    Ok((bytes, revision, profile))
+}
+
+async fn write_locked_profile(
+    session: &PubkySession,
+    lock: &StorageLock,
+    bytes: Vec<u8>,
+) -> Result<(), PubkyError> {
+    session
+        .storage()
+        .put_locked(lock, bytes)
+        .await
+        .map_err(|e| lock_error("write Pubky profile", e))?;
+    Ok(())
+}
+
+fn published_snapshot(
+    owner: &PublicKey,
+    profile: PubkyProfile,
+    revision: String,
+) -> PubkyProfileSnapshot {
+    PubkyProfileSnapshot {
         public_key: owner.z32(),
         profile,
         revision,
         fetched_at: now_rfc3339(),
-    })
+    }
 }
 
 /// Delete the signed-in identity's Pubky app profile at the revision it was read at.
@@ -339,6 +416,7 @@ async fn delete_profile_with(
     session: PubkySession,
     expected_revision: &str,
 ) -> Result<(), PubkyError> {
+    new_accounts()?.take(session.info().public_key());
     let version = own_social_version(&session).await?;
     let session = &session;
     with_write_lock(session, PUBKY_PROFILE_PATH, |v0_lock| async move {
@@ -425,6 +503,7 @@ async fn upload_avatar_with(
     content_type: &'static str,
 ) -> Result<String, PubkyError> {
     let owner = session.info().public_key().clone();
+    new_accounts()?.take(&owner);
     let storage = session.storage();
     let version = own_social_version(&session).await?;
     let has_profile = storage
@@ -573,11 +652,16 @@ async fn readable_social_version_with(
 /// hold the profile capabilities, so a session that cannot read the flag signs
 /// in again rather than writing a layout pubky.app no longer reads.
 async fn own_social_version(session: &PubkySession) -> Result<SocialVersion, PubkyError> {
+    require_profile_scope(session)?;
+    read_social_version(session).await
+}
+
+fn require_profile_scope(session: &PubkySession) -> Result<(), PubkyError> {
     let required = parse_capabilities(PUBKY_APP_PROFILE_SESSION_CAPABILITIES)?;
     if !covers(&session_capabilities(session), &required) {
         return Err(missing_scope());
     }
-    read_social_version(session).await
+    Ok(())
 }
 
 /// Social v1 once pubky.app's migration flag says so, or once the identity has

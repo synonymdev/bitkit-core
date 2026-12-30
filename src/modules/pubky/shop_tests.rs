@@ -24,7 +24,7 @@ const CAPS: &str = "/pub/pubky-dispatch/v1/apps/example.json:rw";
 const SECRET: [u8; 32] = [7; 32];
 
 /// One HTTP request: its head and its body.
-async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
+pub(super) async fn read_request(stream: &mut (impl AsyncRead + Unpin)) -> (String, Vec<u8>) {
     let mut request = Vec::new();
     let end = loop {
         assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);

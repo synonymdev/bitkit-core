@@ -14,7 +14,8 @@ use pubky::{
 use zeroize::Zeroizing;
 
 use super::client::{
-    auth_relay_url, forget_session, get_pubky, live_session_for_import, remember_session,
+    auth_relay_url, forget_session, get_pubky, live_session_for_import, new_accounts,
+    remember_session,
 };
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
@@ -57,6 +58,11 @@ impl fmt::Debug for PubkyGrantSession {
 /// account, its homeserver record is published again, so retrying after any
 /// failure with the same inputs is safe. A refused code is
 /// [`PubkyError::SignupCodeRejected`]; [`PubkyError::Transport`] means retry later.
+///
+/// When this call created the account, the first [`publish_pubky_profile`] of
+/// the identity in this process checks less before it writes.
+///
+/// [`publish_pubky_profile`]: super::publish_pubky_profile
 pub async fn pubky_grant_sign_up(
     secret_key_hex: String,
     homeserver_public_key: String,
@@ -69,11 +75,18 @@ pub async fn pubky_grant_sign_up(
     let client_id = parse_client_id(&client_id)?;
     // Before the signup, which may spend a single-use code.
     let _ = parse_grant_capabilities(&capabilities)?;
+    let new_accounts = new_accounts()?;
+    // What an earlier sign-up created says nothing about the account now.
+    new_accounts.take(&keypair.public_key());
     let pubky = get_pubky()?;
     let signer = pubky.signer(keypair.clone());
     ensure_sign_up_keeps_homeserver(&signer, &homeserver).await?;
-    ensure_pubky_account(&signer, &homeserver, signup_code.as_deref()).await?;
-    sign_in(&signer, &client_id, &capabilities).await
+    let created = ensure_pubky_account(&signer, &homeserver, signup_code.as_deref()).await?;
+    let session = sign_in(&signer, &client_id, &capabilities).await?;
+    if created {
+        new_accounts.mark(&keypair.public_key());
+    }
+    Ok(session)
 }
 
 /// Sign in with the identity's secret key and return a grant session with
@@ -735,14 +748,14 @@ pub(super) fn record_homeserver(packet: &pubky::pkarr::SignedPacket) -> Option<S
 }
 
 /// Create the account on `homeserver`, or republish the homeserver record when
-/// the homeserver already has it.
+/// the homeserver already has it. `true` when this call created the account.
 async fn ensure_pubky_account(
     signer: &PubkySigner,
     homeserver: &PublicKey,
     signup_code: Option<&str>,
-) -> Result<(), PubkyError> {
+) -> Result<bool, PubkyError> {
     match signer.signup(homeserver, signup_code).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(e) if server_status(&e) == Some(409) => {
             // Another device may have moved the identity since the check before
             // the signup; never point it back at this homeserver.
@@ -754,7 +767,7 @@ async fn ensure_pubky_account(
                     .pkarr()
                     .publish(&record)
                     .await
-                    .map(drop)
+                    .map(|_| false)
                     .map_err(|e| signup_error("restore Pubky homeserver record", e.into())),
                 // No record names a homeserver to keep. The check above runs
                 // right before this publish; PKARR offers no compare-and-swap
@@ -763,6 +776,7 @@ async fn ensure_pubky_account(
                     .pkdns()
                     .publish_homeserver_force(Some(homeserver))
                     .await
+                    .map(|()| false)
                     .map_err(|e| signup_error("restore Pubky homeserver record", e)),
             }
         }
