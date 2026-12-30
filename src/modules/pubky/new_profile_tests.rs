@@ -74,8 +74,12 @@ struct State {
     grant: String,
     revoked: HashSet<String>,
     has_account: bool,
-    /// The next request of this line gets this status instead.
-    refuse: Option<(&'static str, u16)>,
+    /// Each makes one request of this line fail with nothing done.
+    refuse: Vec<&'static str>,
+    /// The next release happens, and its answer is an error.
+    loses_release_answer: bool,
+    /// The paths under a lock.
+    locked: HashSet<String>,
     records: BTreeMap<String, Vec<u8>>,
     approvals: BTreeMap<String, Vec<u8>>,
 }
@@ -145,11 +149,9 @@ fn homeserver(
     }
     let line = format!("{method} {path}");
     state.requests.push(line.clone());
-    if let Some((refused, status)) = state.refuse {
-        if refused == line {
-            state.refuse = None;
-            return Answer::status(status);
-        }
+    if let Some(refused) = state.refuse.iter().position(|refused| *refused == line) {
+        state.refuse.remove(refused);
+        return Answer::status(500);
     }
     match (method, path) {
         ("POST", "/auth/grant/signup") => match std::mem::replace(&mut state.has_account, true) {
@@ -181,12 +183,19 @@ fn homeserver(
             state.revoked.insert(state.grant.clone());
             Answer::status(204)
         }
-        ("LOCK", _) => Answer {
-            status: 200,
-            headers: "lock-token: <opaquelocktoken:1>\r\ntimeout: Second-60\r\n",
-            body: Vec::new(),
+        ("LOCK", _) => match state.locked.insert(path.to_string()) {
+            true => Answer {
+                status: 200,
+                headers: "lock-token: <opaquelocktoken:1>\r\ntimeout: Second-60\r\n",
+                body: Vec::new(),
+            },
+            false => Answer::status(423),
         },
-        ("UNLOCK", _) => Answer::status(204),
+        ("UNLOCK", _) => match state.locked.remove(path) {
+            true if std::mem::take(&mut state.loses_release_answer) => Answer::status(500),
+            true => Answer::status(204),
+            false => Answer::status(409),
+        },
         ("PUT", _) => {
             state.files.insert(path.to_string(), body);
             Answer::status(201)
@@ -334,7 +343,7 @@ impl World {
     }
 
     fn refuse(&self, line: &'static str) {
-        self.state.lock().unwrap().refuse = Some((line, 500));
+        self.state.lock().unwrap().refuse.push(line);
     }
 
     /// Store a file as another holder of the identity's keys would.
@@ -503,6 +512,78 @@ async fn pubky_app_data_written_after_the_sign_up_leads_to_the_full_way() {
         assert!(world.file(OLD_LAYOUT_PROFILE).is_some(), "{signs_out}");
         assert_eq!(world.file(PROFILE), None, "{signs_out}");
     }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_found_profile_is_reported_with_pubky_app_data_there_too() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let world = World::start().await;
+    let secret = world.signed_up().await;
+    world.written_elsewhere(PROFILE, br#"{"name":"Theirs"}"#);
+    world.written_elsewhere(FOLLOW, b"{}");
+
+    let result = save(&secret, "Alice", None).await;
+
+    assert!(
+        matches!(result, Err(PubkyError::ConcurrentUpdate { .. })),
+        "{result:?}"
+    );
+    // No full way, which a delete of that profile could let through.
+    assert_eq!(
+        sorted_reads(world.requests()),
+        [LOCK, OLD_LAYOUT_LIST, READ, UNLOCK]
+    );
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_failed_release_is_sent_again_before_the_full_way() {
+    let _client = CLIENT_CONFIG.lock().await;
+    // The release is lost on the way there, or its answer on the way back.
+    for answer_lost in [false, true] {
+        let world = World::start().await;
+        let secret = world.signed_up().await;
+        world.written_elsewhere(FOLLOW, b"{}");
+        if answer_lost {
+            world.state.lock().unwrap().loses_release_answer = true;
+        } else {
+            world.refuse(UNLOCK);
+        }
+
+        save(&secret, "Alice", None).await.unwrap();
+
+        let requests = sorted_reads(world.requests());
+        assert_eq!(
+            requests[..5],
+            [LOCK, OLD_LAYOUT_LIST, READ, UNLOCK, UNLOCK],
+            "{answer_lost}"
+        );
+        assert!(world.file(OLD_LAYOUT_PROFILE).is_some(), "{answer_lost}");
+    }
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_lock_that_cannot_be_released_ends_the_save() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let world = World::start().await;
+    let secret = world.signed_up().await;
+    world.written_elsewhere(FOLLOW, b"{}");
+    world.refuse(UNLOCK);
+    world.refuse(UNLOCK);
+
+    let result = save(&secret, "Alice", None).await;
+
+    assert!(
+        matches!(result, Err(PubkyError::Transport { .. })),
+        "{result:?}"
+    );
+    assert_eq!(
+        sorted_reads(world.requests()),
+        [LOCK, OLD_LAYOUT_LIST, READ, UNLOCK, UNLOCK]
+    );
+    assert_eq!(world.file(OLD_LAYOUT_PROFILE), None);
     default_client().await;
 }
 

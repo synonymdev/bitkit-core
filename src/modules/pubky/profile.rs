@@ -154,7 +154,7 @@ use super::client::{new_accounts, with_session};
 use super::errors::{describe, is_not_found as is_missing};
 use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
-use super::lock::{lock_error, missing_scope, with_write_lock};
+use super::lock::{lock_error, missing_scope, with_write_lock, with_write_lock_to_retake};
 use super::profile_json::*;
 use super::resolve::{decode_pubky_uri, list_page, read_response};
 
@@ -229,9 +229,9 @@ pub async fn fetch_pubky_profile_with_revision(
 /// The first publish of an identity whose account [`pubky_grant_sign_up`] just
 /// created in this process, without an expected revision, takes fewer steps:
 /// under the social v1 lock it reads the social v1 profile and lists pubky.app
-/// (v0). With nothing under pubky.app it writes to social v1, or fails with
-/// [`PubkyError::ConcurrentUpdate`] when a profile is there; otherwise it goes
-/// on as every other publish does.
+/// (v0). It fails with [`PubkyError::ConcurrentUpdate`] when a profile is there.
+/// Otherwise it writes to social v1 with nothing under pubky.app, and goes on as
+/// every other publish does with something there.
 ///
 /// [`pubky_grant_sign_up`]: super::pubky_grant_sign_up
 pub async fn publish_pubky_profile(
@@ -313,8 +313,8 @@ async fn publish_profile_with(
 }
 
 /// Write the first profile of an account that a sign-up just created, or
-/// return `None` when the account holds pubky.app (v0) data, for the full way
-/// to decide.
+/// return `None` when the account holds pubky.app (v0) data and no social v1
+/// profile, for the full way to decide.
 ///
 /// Nothing can have been there before the account was, so the layout is social
 /// v1 without asking. That the sign-up created it is only a hint, though:
@@ -326,17 +326,18 @@ async fn publish_first_profile(
     update: &PubkyProfileUpdate,
 ) -> Result<Option<PubkyProfileSnapshot>, PubkyError> {
     require_profile_scope(session)?;
-    let written = with_write_lock(session, SOCIAL_V1_PROFILE_PATH, |lock| async move {
+    let written = with_write_lock_to_retake(session, SOCIAL_V1_PROFILE_PATH, |lock| async move {
         let (social, has_pubky_app_data) = tokio::join!(
             read_own(session, SOCIAL_V1_PROFILE_PATH, MAX_PUBKY_PROFILE_BYTES),
             has_pubky_app_data(session),
         );
-        let social = social?;
-        if has_pubky_app_data? {
-            return Ok(None);
-        }
+        let (social, has_pubky_app_data) = (social?, has_pubky_app_data?);
+        // Before the full way, which a delete of that profile could let through.
         if social.is_some() {
             return Err(profile_changed());
+        }
+        if has_pubky_app_data {
+            return Ok(None);
         }
         let (bytes, revision, profile) = merged_profile(None, update, SocialVersion::V1)?;
         write_locked_profile(session, &lock, bytes).await?;
