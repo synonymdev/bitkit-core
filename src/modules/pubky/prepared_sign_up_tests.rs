@@ -85,6 +85,23 @@ fn record_of(user: &pubky::Keypair, homeserver: &str) -> Vec<u8> {
     record.to_relay_payload().to_vec()
 }
 
+/// The identity has a record, but none of its entries names a homeserver.
+fn names_no_homeserver(world: &World) {
+    let keypair = pkarr::Keypair::from_secret_key(&world.user.secret());
+    let record = SignedPacket::builder()
+        .address(
+            "note".try_into().unwrap(),
+            std::net::Ipv4Addr::LOCALHOST.into(),
+            3600,
+        )
+        .sign(&keypair)
+        .unwrap()
+        .to_relay_payload()
+        .to_vec();
+    let mut state = world.state.lock().unwrap();
+    state.records.insert(format!("/{}", key(world)), record);
+}
+
 /// Hold the looks that the relays take from here on, until `held` has permits.
 fn hold_looks(world: &World, held: &Arc<Semaphore>) {
     world.state.lock().unwrap().held_looks = Some(held.clone());
@@ -256,6 +273,33 @@ async fn a_look_ahead_says_when_there_is_a_record() {
     record_names(&world, &world.homeserver.z32());
 
     assert!(!pubky_prepare_grant_sign_up(key(&world)).await.unwrap());
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_record_that_names_no_homeserver_counts_as_none_and_the_sign_up_still_checks() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let world = World::start().await;
+    names_no_homeserver(&world);
+    assert!(pubky_prepare_grant_sign_up(key(&world)).await.unwrap());
+    assert_eq!(looks(&world), [CACHE, NETWORK]);
+    signed_up(&world).await;
+
+    let world = World::start().await;
+    names_no_homeserver(&world);
+    assert!(pubky_prepare_grant_sign_up(key(&world)).await.unwrap());
+    // A move that only the network has by now. The caches hold the record, so
+    // the sign-up looks in the network again and sees it.
+    let moved = record_of(&world.user, &pubky::Keypair::random().public_key().z32());
+    world.state.lock().unwrap().network_looks = Some((200, moved));
+
+    let refused = world.sign_up().await;
+
+    assert!(
+        matches!(refused, Err(PubkyError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert_eq!(world.requests(), Vec::<String>::new());
     default_client().await;
 }
 
