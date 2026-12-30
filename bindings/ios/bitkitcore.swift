@@ -36319,7 +36319,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_import_grant_session() != 13528) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up() != 60142) {
+    if (uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up() != 33488) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_public_key_from_bytes() != 1789) {
