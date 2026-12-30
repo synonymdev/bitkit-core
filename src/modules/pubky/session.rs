@@ -3,7 +3,7 @@
 
 use pubky::{PubkyResource, PubkySession, PublicKey, ResourcePath};
 
-use super::client::{get_pubky, with_session};
+use super::client::{get_pubky, new_accounts, with_session};
 use super::errors::{is_not_found, PubkyError};
 use super::grant::read_grant;
 use super::keys::keypair_from_hex;
@@ -83,6 +83,7 @@ pub async fn pubky_session_put(
     let content = bytes::Bytes::from(content);
     let (path, content) = (&path, &content);
     with_session(&session_secret, |session| async move {
+        new_accounts()?.forget_before_write(session.info().public_key(), path);
         session
             .storage()
             .put(path.as_str(), content.clone())
@@ -153,6 +154,7 @@ pub(super) fn grant_refresh_error(err: pubky::Error) -> PubkyError {
 pub async fn pubky_session_delete(session_secret: String, path: String) -> Result<(), PubkyError> {
     let path = &path;
     with_session(&session_secret, |session| async move {
+        new_accounts()?.forget_before_write(session.info().public_key(), path);
         session
             .storage()
             .delete(path.as_str())
@@ -174,6 +176,7 @@ pub async fn pubky_put_with_secret_key(
     content: Vec<u8>,
 ) -> Result<(), PubkyError> {
     let kp = keypair_from_hex(&secret_key_hex)?;
+    new_accounts()?.forget_before_write(&kp.public_key(), &path);
 
     let signer = get_pubky()?.signer(kp);
 

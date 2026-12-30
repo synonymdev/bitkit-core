@@ -9,6 +9,9 @@ mod grant_request;
 mod identity_tests;
 mod keys;
 mod lock;
+mod new_accounts;
+#[cfg(test)]
+mod new_profile_tests;
 mod profile;
 mod profile_json;
 #[cfg(test)]

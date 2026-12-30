@@ -9,6 +9,7 @@ use tokio::sync::Mutex as TokioMutex;
 use url::Url;
 
 use super::errors::{describe, PubkyError};
+use super::new_accounts::NewAccounts;
 
 /// Request timeout used until [`pubky_configure_client`] sets another one.
 pub const DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS: u64 = 30;
@@ -44,6 +45,7 @@ struct ClientState {
     pubky: Pubky,
     auth_relay_url: Option<Url>,
     request_timeout: Duration,
+    new_accounts: Arc<NewAccounts>,
 }
 
 static CLIENT: Lazy<RwLock<Option<Arc<ClientState>>>> = Lazy::new(|| RwLock::new(None));
@@ -91,10 +93,17 @@ pub async fn pubky_configure_client(config: PubkyClientConfig) -> Result<(), Pub
 /// Use `pubky` as the shared client until the next configure call.
 #[cfg(test)]
 pub(super) fn use_test_client(pubky: Pubky) {
+    use_test_client_with_auth_relay(pubky, None);
+}
+
+/// [`use_test_client`] with grant auth going through `auth_relay_url`.
+#[cfg(test)]
+pub(super) fn use_test_client_with_auth_relay(pubky: Pubky, auth_relay_url: Option<Url>) {
     let state = ClientState {
         pubky,
-        auth_relay_url: None,
+        auth_relay_url,
         request_timeout: Duration::from_secs(DEFAULT_PUBKY_REQUEST_TIMEOUT_SECS),
+        new_accounts: Arc::default(),
     };
     *CLIENT.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(state));
     sessions().clear();
@@ -148,6 +157,7 @@ fn build_client(config: &PubkyClientConfig) -> Result<ClientState, PubkyError> {
         pubky: Pubky::with_client(client),
         auth_relay_url,
         request_timeout: Duration::from_secs(config.request_timeout_secs),
+        new_accounts: Arc::default(),
     })
 }
 
@@ -178,6 +188,11 @@ pub(crate) fn get_pubky() -> Result<Pubky, PubkyError> {
 /// The grant-auth relay set by the client config, or `None` for Pubky's default.
 pub(crate) fn auth_relay_url() -> Result<Option<Url>, PubkyError> {
     Ok(state()?.auth_relay_url.clone())
+}
+
+/// The accounts that sign-ups through the shared client created.
+pub(super) fn new_accounts() -> Result<Arc<NewAccounts>, PubkyError> {
+    Ok(state()?.new_accounts.clone())
 }
 
 /// The request timeout of the shared client.

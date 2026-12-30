@@ -28,6 +28,50 @@ where
     F: FnOnce(StorageLock) -> Fut,
     Fut: Future<Output = Result<T, PubkyError>>,
 {
+    let (result, _unreleased) = run_locked(session, path, operation).await?;
+    result
+}
+
+/// [`with_write_lock`] for a caller that locks `path` again when `operation`
+/// returns `None`. The lock has to be gone for that, so a failed release is then
+/// sent once more, and is [`PubkyError::Transport`] when the lock may still be
+/// held.
+pub(super) async fn with_write_lock_to_retake<T, F, Fut>(
+    session: &PubkySession,
+    path: &str,
+    operation: F,
+) -> Result<Option<T>, PubkyError>
+where
+    F: FnOnce(StorageLock) -> Fut,
+    Fut: Future<Output = Result<Option<T>, PubkyError>>,
+{
+    let (result, unreleased) = run_locked(session, path, operation).await?;
+    if let (Ok(None), Some(lock)) = (&result, unreleased) {
+        match session.storage().unlock(&lock).await {
+            Ok(()) => {}
+            // The lock is gone: the first release did arrive.
+            Err(e) if server_status(&e) == Some(StatusCode::CONFLICT.as_u16()) => {}
+            Err(e) => {
+                return Err(PubkyError::transport(describe(
+                    "Failed to release Pubky write lock",
+                    &e,
+                )))
+            }
+        }
+    }
+    result
+}
+
+/// What `operation` returned, and the lock if its release failed.
+async fn run_locked<T, F, Fut>(
+    session: &PubkySession,
+    path: &str,
+    operation: F,
+) -> Result<(Result<T, PubkyError>, Option<StorageLock>), PubkyError>
+where
+    F: FnOnce(StorageLock) -> Fut,
+    Fut: Future<Output = Result<T, PubkyError>>,
+{
     let storage = session.storage();
     let mut attempt = 1;
     let lock = loop {
@@ -49,13 +93,14 @@ where
             "Pubky write lock operation timed out; its outcome is uncertain",
         )),
     };
-    if let Err(e) = storage.unlock(&lock).await {
+    let released = storage.unlock(&lock).await;
+    if let Err(e) = &released {
         log::warn!(
             "{}",
-            describe("Failed to release Pubky write lock; waiting for expiry", &e)
+            describe("Failed to release Pubky write lock; waiting for expiry", e)
         );
     }
-    result
+    Ok((result, released.is_err().then_some(lock)))
 }
 
 /// A refused lock or locked write: the resource or its lock moved on (409,
