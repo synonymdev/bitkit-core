@@ -34190,6 +34190,15 @@ public func pubkyDeliverCompanionMessage(authUrl: String, queryParameter: String
         )
 }
 /**
+ * Forget what `pubky_prepare_grant_sign_up` found, when the user leaves that
+ * screen without signing up.
+ */
+public func pubkyDiscardPreparedGrantSignUp()throws   {try rustCallWithError(FfiConverterTypePubkyError_lift) {
+    uniffi_bitkitcore_fn_func_pubky_discard_prepared_grant_sign_up($0
+    )
+}
+}
+/**
  * Sign in with the identity's secret key and return a grant session with
  * exactly `capabilities`.
  */
@@ -34239,6 +34248,30 @@ public func pubkyImportGrantSession(sessionSecret: String, clientId: String, cap
             completeFunc: ffi_bitkitcore_rust_future_complete_rust_buffer,
             freeFunc: ffi_bitkitcore_rust_future_free_rust_buffer,
             liftFunc: FfiConverterTypePubkyGrantSession_lift,
+            errorHandler: FfiConverterTypePubkyError_lift
+        )
+}
+/**
+ * Look up the homeserver record of an identity before the user confirms its
+ * sign-up, so that `pubky_grant_sign_up` has less to wait for. Call it as the
+ * screen that leads to the sign-up opens.
+ *
+ * Returns `true` when neither the network nor the PKARR caches have a record,
+ * so the identity has no homeserver and no files to read; `false` when there
+ * is a record. An error means the look can't tell, and leaves the sign-up as
+ * it is.
+ */
+public func pubkyPrepareGrantSignUp(publicKey: String)async throws  -> Bool  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_bitkitcore_fn_func_pubky_prepare_grant_sign_up(FfiConverterString.lower(publicKey)
+                )
+            },
+            pollFunc: ffi_bitkitcore_rust_future_poll_i8,
+            completeFunc: ffi_bitkitcore_rust_future_complete_i8,
+            freeFunc: ffi_bitkitcore_rust_future_free_i8,
+            liftFunc: FfiConverterBool.lift,
             errorHandler: FfiConverterTypePubkyError_lift
         )
 }
@@ -36274,6 +36307,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_bitkitcore_checksum_func_pubky_deliver_companion_message() != 523) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_bitkitcore_checksum_func_pubky_discard_prepared_grant_sign_up() != 46105) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_bitkitcore_checksum_func_pubky_grant_sign_in() != 44133) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -36281,6 +36317,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_import_grant_session() != 13528) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_bitkitcore_checksum_func_pubky_prepare_grant_sign_up() != 4575) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_bitkitcore_checksum_func_pubky_public_key_from_bytes() != 1789) {

@@ -1433,6 +1433,7 @@ pub async fn upsert_cjit_entries(entries: Vec<ICJitEntry>) -> Result<(), Blockta
 
 #[uniffi::export]
 pub async fn wipe_all_databases() -> Result<String, DbError> {
+    crate::modules::pubky::drop_prepared_sign_up();
     // Wipe activity database - require it to be initialized
     {
         let cell = DB.get().ok_or(DbError::InitializationError {
@@ -1889,6 +1890,30 @@ pub async fn pubky_grant_sign_up(
         pubky_runtime_error,
     )
     .await
+}
+
+/// Look up the homeserver record of an identity before the user confirms its
+/// sign-up, so that `pubky_grant_sign_up` has less to wait for. Call it as the
+/// screen that leads to the sign-up opens.
+///
+/// Returns `true` when neither the network nor the PKARR caches have a record,
+/// so the identity has no homeserver and no files to read; `false` when there
+/// is a record. An error means the look can't tell, and leaves the sign-up as
+/// it is.
+#[uniffi::export]
+pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, PubkyError> {
+    spawn_pubky(
+        crate::modules::pubky::pubky_prepare_grant_sign_up(public_key),
+        pubky_runtime_error,
+    )
+    .await
+}
+
+/// Forget what `pubky_prepare_grant_sign_up` found, when the user leaves that
+/// screen without signing up.
+#[uniffi::export]
+pub fn pubky_discard_prepared_grant_sign_up() -> Result<(), PubkyError> {
+    crate::modules::pubky::pubky_discard_prepared_grant_sign_up()
 }
 
 /// Sign in with the identity's secret key and return a grant session with
