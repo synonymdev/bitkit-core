@@ -171,11 +171,16 @@ pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), Pubk
 
 /// Fails unless the swap an operation saved is still on file.
 pub(crate) fn check_kept(swap_id: &str, started: WipeCount) -> Result<(), PubkySwapError> {
+    check_file(&dir()?.join(format!("{swap_id}.json")), started)
+}
+
+/// Fails unless the file an operation wrote is still there.
+pub(super) fn check_file(path: &Path, started: WipeCount) -> Result<(), PubkySwapError> {
     let _guard = started.lock()?;
     if path.try_exists()? {
         Ok(())
     } else {
-        Err(PubkySwapError::storage("the swap's record was deleted"))
+        Err(PubkySwapError::storage("the swap's file was deleted"))
     }
 }
 
