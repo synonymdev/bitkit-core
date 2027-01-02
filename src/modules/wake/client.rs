@@ -30,8 +30,9 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// The most read of an answer. The longest one lists the device's grants, each at most about 2 KB
-/// with its 16 topics.
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+/// with its 16 topics. The gateway lists ended ones too, by default for 90 days, and sets no limit
+/// on how many: this holds 4,000 of the largest.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most topics one grant can list.
 const MAX_GRANT_TOPICS: usize = 16;

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- The wake calls stop reading the gateway's answer at 1 MiB. A longer answer is `WakeError::InvalidResponse`, or `GatewayRejected` with its status and code `unknown` when the gateway refused the call.
+- The wake calls stop reading the gateway's answer at 8 MiB. A longer answer is `WakeError::InvalidResponse`, or `GatewayRejected` with its status and code `unknown` when the gateway refused the call.
 - `get_info` stops reading the fee service's answer at 4 MiB. A longer answer fails as an unreadable one, and an error still names its HTTP status.
 - `fetch_pubky_file`, `fetch_pubky_file_string`, `fetch_pubky_profile` and `fetch_pubky_contacts` stop reading a homeserver's answer at a size limit and fail with `PubkyError::FetchFailed`: 100 MiB for a file, the largest pubky.app allows, 256 KiB for a profile, as `fetch_pubky_profile_with_revision`, and 4,096 bytes per entry for contacts. `fetch_pubky_contacts` reads every page of the follows instead of the homeserver's first one, and fails past 10,000 follows or 100 pages instead of returning a part of them.
 - `decode`, `get_lnurl_invoice`, `get_lnurl_invoice_for_pay_data` and `lnurl_auth` stop reading an LNURL server's answer at a size limit: 6 MiB for what the LNURL stands for, 512 KiB for the answer to a callback. A longer answer fails as an invalid one did before.
