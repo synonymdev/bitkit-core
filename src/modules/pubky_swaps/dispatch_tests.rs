@@ -17,7 +17,7 @@ const TIP: u32 = 1_000;
 const TIMEOUT: u32 = TIP + 144;
 const NOW_S: u64 = 1_700_000_100;
 
-fn address(byte: u8) -> String {
+pub(crate) fn address(byte: u8) -> String {
     let key = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
     let key = bitcoin::CompressedPublicKey(key.public_key(&Secp256k1::new()));
     Address::p2wpkh(&key, Network::Regtest).to_string()
@@ -933,7 +933,8 @@ impl std::task::Wake for Done {
 }
 
 /// The app may get to a call's result only long after the runtime was done with it. The claim it is
-/// asked to record used to be gone by then, also after a wipe that failed on another file.
+/// asked to record used to be gone by then, also after a wipe that failed on another file, or a
+/// later call had signed another in its place.
 #[test]
 #[serial_test::serial(pubky_swaps_store)]
 fn a_claim_deleted_before_the_app_gets_its_id_is_not_handed_out() {
@@ -944,6 +945,7 @@ fn a_claim_deleted_before_the_app_gets_its_id_is_not_handed_out() {
         ("none", ""),
         ("wipe", "the wallet was wiped"),
         ("failed wipe", "the swap's file was deleted"),
+        ("failed wipe and retry", "the swap's claim was replaced"),
     ] {
         let swap = Swap::new();
         let wallet = Wallet::new(&swap);
@@ -967,6 +969,10 @@ fn a_claim_deleted_before_the_app_gets_its_id_is_not_handed_out() {
         match end {
             "wipe" => crate::modules::pubky_swaps::wipe().unwrap(),
             "failed wipe" => std::fs::remove_file(&claim).unwrap(),
+            "failed wipe and retry" => {
+                std::fs::remove_file(&claim).unwrap();
+                wallet.commits(&swap, 5);
+            }
             _ => {}
         }
 

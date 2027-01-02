@@ -171,17 +171,16 @@ pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), Pubk
 
 /// Fails unless the swap an operation saved is still on file.
 pub(crate) fn check_kept(swap_id: &str, started: WipeCount) -> Result<(), PubkySwapError> {
-    check_file(&dir()?.join(format!("{swap_id}.json")), started)
+    read_kept(&dir()?.join(format!("{swap_id}.json")), started).map(drop)
 }
 
-/// Fails unless the file an operation wrote is still there.
-pub(super) fn check_file(path: &Path, started: WipeCount) -> Result<(), PubkySwapError> {
+/// The file an operation wrote. Fails unless it is still there.
+pub(super) fn read_kept(path: &Path, started: WipeCount) -> Result<Vec<u8>, PubkySwapError> {
     let _guard = started.lock()?;
-    if path.try_exists()? {
-        Ok(())
-    } else {
-        Err(PubkySwapError::storage("the swap's file was deleted"))
-    }
+    fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => PubkySwapError::storage("the swap's file was deleted"),
+        _ => e.into(),
+    })
 }
 
 /// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
