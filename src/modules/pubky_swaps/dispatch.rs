@@ -1163,6 +1163,21 @@ pub async fn advance(
     .await
 }
 
+/// Fails when a wipe deleted the claim that `state` asks the app to record. The runtime may be done
+/// with an advance of `record` long before the app's call gets its result.
+pub(crate) fn check_kept(
+    record: &str,
+    state: &PubkySwapDispatchState,
+    started: WipeCount,
+) -> Result<(), PubkySwapError> {
+    if !matches!(state, PubkySwapDispatchState::CommitClaim { .. }) {
+        return Ok(());
+    }
+    // The advance checked that it is the wallet's own, in the form its file is named by.
+    let name = format!("{}.json", Record::parse(record)?.commit()?.payment_hash);
+    store::check_file(&store::dir()?.join("dispatch").join(name), started)
+}
+
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
 pub(crate) mod tests;

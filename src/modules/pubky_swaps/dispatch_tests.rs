@@ -923,6 +923,67 @@ async fn a_call_made_before_a_wipe_and_run_after_it_saves_nothing() {
     assert_eq!(left, 0);
 }
 
+/// Tells when the runtime is done with a call.
+struct Done(std::sync::mpsc::Sender<()>);
+
+impl std::task::Wake for Done {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+/// The app may get to a call's result only long after the runtime was done with it. The claim it is
+/// asked to record used to be gone by then, also after a wipe that failed on another file.
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_claim_deleted_before_the_app_gets_its_id_is_not_handed_out() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    for (end, why) in [
+        ("none", ""),
+        ("wipe", "the wallet was wiped"),
+        ("failed wipe", "the swap's file was deleted"),
+    ] {
+        let swap = Swap::new();
+        let wallet = Wallet::new(&swap);
+        let mut call = Box::pin(crate::pubky_swaps_dispatch_advance(
+            swap.record(),
+            Default::default(),
+            Some(pay_to()),
+            address(2),
+            wallet.electrum_url.clone(),
+            SEED.into(),
+            None,
+        ));
+        let (done, runtime_done) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(Done(done)));
+        let mut context = Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        runtime_done.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let claim = SavedClaim::path(&swap.keys.payment_hash).unwrap();
+        assert!(claim.exists());
+        match end {
+            "wipe" => crate::modules::pubky_swaps::wipe().unwrap(),
+            "failed wipe" => std::fs::remove_file(&claim).unwrap(),
+            _ => {}
+        }
+
+        let Poll::Ready(state) = call.as_mut().poll(&mut context) else {
+            panic!("still running");
+        };
+        if end == "none" {
+            assert!(matches!(
+                state,
+                Ok(PubkySwapDispatchState::CommitClaim { .. })
+            ));
+        } else {
+            refused(state, why);
+        }
+    }
+}
+
 #[test]
 #[serial_test::serial(pubky_swaps_store)]
 fn another_devices_claim_counts_as_sent_after_this_one_replaces_it() {

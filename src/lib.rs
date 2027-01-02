@@ -3309,14 +3309,17 @@ pub async fn pubky_swaps_commit_route(
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
     let started = pubky_swaps::wipe_count();
-    run_on_runtime(
+    let payment = run_on_runtime(
         async move {
             pubky_swaps::commit_route(quote_id, electrum_url, mnemonic, bip39_passphrase, started)
                 .await
         },
         pubky_swaps_runtime_err,
     )
-    .await
+    .await?;
+    // Again, as the app may get to this long after the runtime was done.
+    pubky_swaps::check_kept(&payment.swap_id, started)?;
+    Ok(payment)
 }
 
 /// Advance a committed route: once the provider's lockup has its confirmations, claim it to the
@@ -3329,9 +3332,7 @@ pub async fn pubky_swaps_advance(
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
     let started = pubky_swaps::wipe_count();
     run_on_runtime(
-        async move {
-            pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase, started).await
-        },
+        pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase, started),
         pubky_swaps_runtime_err,
     )
     .await
@@ -3498,7 +3499,7 @@ pub async fn pubky_swaps_dispatch_advance(
 ) -> Result<PubkySwapDispatchState, PubkySwapError> {
     let started = pubky_swaps::wipe_count();
     let request = pubky_swaps::AdvanceRequest {
-        record,
+        record: record.clone(),
         facts,
         pay_to,
         payout_address,
@@ -3506,11 +3507,14 @@ pub async fn pubky_swaps_dispatch_advance(
         mnemonic,
         bip39_passphrase,
     };
-    run_on_runtime(
+    let state = run_on_runtime(
         async move { pubky_swaps::dispatch_advance(request, started).await },
         pubky_swaps_runtime_err,
     )
-    .await
+    .await?;
+    // Again, as the app may get to this long after the runtime was done.
+    pubky_swaps::dispatch_check_kept(&record, &state, started)?;
+    Ok(state)
 }
 
 /// Split a contact's endpoints into those the Paykit router can pay on `network` and those it
