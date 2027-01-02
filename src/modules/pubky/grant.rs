@@ -3,6 +3,7 @@
 //! existing grants and their client IDs keep working.
 
 use std::fmt;
+use std::future::Future;
 use std::str::FromStr;
 
 use pubky::deep_links::{DeepLink, GrantApprovalFormat, SignupGrantDeepLink};
@@ -15,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::client::{
     auth_relay_url, drop_prepared_sign_up, forget_session, get_pubky, live_session_for_import,
-    remember_session, sign_up_client,
+    remember_session, sign_up_client, SignUpClient,
 };
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
@@ -66,23 +67,48 @@ impl fmt::Debug for PubkyGrantSession {
 /// before the signup looks into the PKARR caches only, when they have no record
 /// of the identity either.
 ///
+/// What was looked up ahead is taken at the call of this function and not at
+/// the returned future's first poll, which may come after the next look ahead.
+/// The exported function calls this one at its own first poll, before it hands
+/// the future to the runtime, so there that first poll is what counts.
+///
 /// [`publish_pubky_profile`]: super::publish_pubky_profile
-pub async fn pubky_grant_sign_up(
+pub fn pubky_grant_sign_up(
     secret_key_hex: String,
     homeserver_public_key: String,
     signup_code: Option<String>,
     client_id: String,
     capabilities: String,
+) -> impl Future<Output = Result<PubkyGrantSession, PubkyError>> {
+    let prepared = sign_up_inputs(
+        &secret_key_hex,
+        &homeserver_public_key,
+        &client_id,
+        &capabilities,
+    )
+    // A look ahead serves one sign-up, also one that fails here.
+    .inspect_err(|_| drop_prepared_sign_up())
+    .and_then(|inputs| {
+        let client = sign_up_client()?;
+        let looked_ahead = client.prepared_sign_up.take(&inputs.0.public_key());
+        Ok((inputs, client, looked_ahead))
+    });
+    async move {
+        let (inputs, client, looked_ahead) = prepared?;
+        sign_up(inputs, client, looked_ahead, signup_code, capabilities).await
+    }
+}
+
+async fn sign_up(
+    (keypair, homeserver, client_id): (pubky::Keypair, PublicKey, ClientId),
+    client: SignUpClient,
+    looked_ahead: impl Future<Output = bool>,
+    signup_code: Option<String>,
+    capabilities: String,
 ) -> Result<PubkyGrantSession, PubkyError> {
-    let keypair = keypair_from_hex(&secret_key_hex)?;
-    let homeserver = parse_public_key(&homeserver_public_key)?;
-    let client_id = parse_client_id(&client_id)?;
-    // Before the signup, which may spend a single-use code.
-    let _ = parse_grant_capabilities(&capabilities)?;
-    let client = sign_up_client()?;
     // What an earlier sign-up created says nothing about the account now.
     client.new_accounts.take(&keypair.public_key());
-    let looked_ahead = client.prepared_sign_up.take(&keypair.public_key()).await;
+    let looked_ahead = looked_ahead.await;
     let signer = client.pubky.signer(keypair.clone());
     if !(looked_ahead && caches_hold_no_record(&client.pubky, &keypair.public_key()).await?) {
         ensure_sign_up_keeps_homeserver(&client.pubky, &signer, &homeserver).await?;
@@ -93,6 +119,20 @@ pub async fn pubky_grant_sign_up(
         client.new_accounts.mark(&keypair.public_key());
     }
     Ok(session)
+}
+
+fn sign_up_inputs(
+    secret_key_hex: &str,
+    homeserver_public_key: &str,
+    client_id: &str,
+    capabilities: &str,
+) -> Result<(pubky::Keypair, PublicKey, ClientId), PubkyError> {
+    let keypair = keypair_from_hex(secret_key_hex)?;
+    let homeserver = parse_public_key(homeserver_public_key)?;
+    let client_id = parse_client_id(client_id)?;
+    // Before the signup, which may spend a single-use code.
+    let _ = parse_grant_capabilities(capabilities)?;
+    Ok((keypair, homeserver, client_id))
 }
 
 /// Look up the homeserver record of an identity before the user confirms its
@@ -111,13 +151,27 @@ pub async fn pubky_grant_sign_up(
 /// sign-up as it is, and so does a sign-out, a wipe or a call of this or of the
 /// sign-up for another identity before it. None of these keeps a sign-up
 /// waiting for this call.
-pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, PubkyError> {
-    let identity = parse_public_key(&public_key)?;
+///
+/// The look belongs to the client. Whether it comes before or after those goes
+/// by the call of this function and not by the returned future's first poll: a
+/// runtime may get to that only after the user left. The exported function calls
+/// this one at its own first poll. A sign-out and a wipe count from their first
+/// poll too, a discard from its call.
+pub fn pubky_prepare_grant_sign_up(
+    public_key: String,
+) -> impl Future<Output = Result<bool, PubkyError>> {
+    let look = look_ahead(&public_key).inspect_err(|_| drop_prepared_sign_up());
+    async move { look?.await }
+}
+
+fn look_ahead(
+    public_key: &str,
+) -> Result<impl Future<Output = Result<bool, PubkyError>>, PubkyError> {
+    let identity = parse_public_key(public_key)?;
     let client = sign_up_client()?;
-    client
-        .prepared_sign_up
-        .look(&identity, names_no_homeserver(&client.pubky, &identity))
-        .await
+    let (pubky, owner) = (client.pubky, identity.clone());
+    let look = async move { names_no_homeserver(&pubky, &owner).await };
+    Ok(client.prepared_sign_up.look(&identity, look))
 }
 
 /// Forget what [`pubky_prepare_grant_sign_up`] found, when the user leaves
@@ -196,8 +250,8 @@ pub async fn pubky_revoke_grant_session(
     client_id: String,
 ) -> Result<(), PubkyError> {
     let session_secret = Zeroizing::new(session_secret);
-    let client_id = parse_client_id(&client_id)?;
     drop_prepared_sign_up();
+    let client_id = parse_client_id(&client_id)?;
     let pubky = get_pubky()?;
     forget_session(&session_secret).await;
     let mut session = match pubky.restore_session(&session_secret).await {
