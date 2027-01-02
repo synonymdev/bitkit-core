@@ -2307,6 +2307,30 @@ async fn executor_maps_statuses_and_network_failures() {
 }
 
 #[tokio::test]
+async fn executor_stops_reading_an_endless_answer() {
+    use crate::http_body::tests::{endless_server, ends_early};
+
+    let url = endless_server(200).await;
+    let result = ends_early(wake_server_info(url)).await;
+    assert!(
+        matches!(result, Err(WakeError::InvalidResponse { .. })),
+        "{result:?}"
+    );
+
+    // A refusal keeps its status.
+    let url = endless_server(401).await;
+    let result = ends_early(wake_server_info(url)).await;
+    assert_eq!(
+        result,
+        Err(rejected(
+            401,
+            "unknown",
+            "the response carries no wake error body"
+        ))
+    );
+}
+
+#[tokio::test]
 async fn executor_sends_grants_and_peer_wakes() {
     let recipient = pk_identity(7);
     let (url, server) = serve_once(
