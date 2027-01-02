@@ -1110,7 +1110,8 @@ pub(super) fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
 }
 
 /// Deletes the swaps on file and forgets the quotes and swap ids kept in memory, for a wallet wipe.
-/// Unfinished swaps go too: their keys come from the seed, so only a restore of it claims them.
+/// Unfinished swaps go too: only a restore from the seed claims them, while their provider still
+/// lists the index of their keys.
 pub(crate) fn wipe() -> Result<(), PubkySwapError> {
     // Held until the store has counted the wipe, so no quote of the old wallet is added after it.
     let mut quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
