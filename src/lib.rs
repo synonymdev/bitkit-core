@@ -1476,6 +1476,10 @@ pub async fn wipe_all_databases() -> Result<String, DbError> {
     )
     .await?;
 
+    modules::pubky_swaps::wipe().map_err(|e| DbError::InitializationError {
+        error_details: format!("Failed to wipe Pubky Swaps: {}", e),
+    })?;
+
     Ok("All databases wiped successfully".to_string())
 }
 

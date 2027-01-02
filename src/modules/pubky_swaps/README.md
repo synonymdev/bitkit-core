@@ -77,6 +77,9 @@ payloads over this carrier.
 - `<base>/pubky_swaps/<swap_id>.json` holds the contract, the index and the signed claim, whose
   witness carries the preimage before the claim is broadcast; it is synced before the invoice
   reaches the app, and the claim before it is broadcast.
+- `wipe_all_databases` deletes these files, `dispatch/` included, whether or not a swap is finished.
+  An unfinished swap is then only reachable through a restore of the seed (see Restore), so the app
+  should check for one before it wipes.
 
 ## Restore
 

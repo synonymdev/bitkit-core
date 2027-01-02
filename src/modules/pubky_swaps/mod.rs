@@ -14,6 +14,7 @@ mod store;
 mod transport;
 mod types;
 
+pub(crate) use client::wipe;
 pub use client::{
     advance_swap, commit_route, provider_edges, restore_swaps, route_paykit_payment,
     send_wake_capability,

@@ -1060,6 +1060,16 @@ pub(super) fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
         .clone()
 }
 
+/// Deletes the swaps on file and forgets the quotes and swap ids kept in memory, for a wallet wipe.
+/// Unfinished swaps go too: their keys come from the seed, so only a restore of it claims them.
+pub(crate) fn wipe() -> Result<(), PubkySwapError> {
+    lock_or_recover(&QUOTES, QUOTES_LOCK).clear();
+    // A lock an advance still holds stays, so a later advance of that swap waits for it.
+    lock_or_recover(&ADVANCING, "pubky swaps advance list")
+        .retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    store::wipe()
+}
+
 /// The next task of `tasks` that finished with a value, or `None` once all are done. A task that
 /// panicked or was cancelled is logged and skipped, so it never fails the caller.
 async fn next_joined<T: 'static>(tasks: &mut tokio::task::JoinSet<T>, what: &str) -> Option<T> {
@@ -1679,6 +1689,48 @@ mod tests {
             store::load(&first.swap_id).unwrap().key_index,
             first.key_index
         );
+    }
+
+    /// A wallet wipe used to leave the swaps on disk, with their payees and preimages. The apps do
+    /// not call `init_db` again after it, so the next wallet saves into the same store.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn a_wallet_wipe_deletes_the_swaps_and_keeps_the_store_usable() {
+        let base = tempfile::tempdir().unwrap();
+        crate::init_db(base.path().to_str().unwrap().to_string()).unwrap();
+        let swap = || {
+            restore(&listed_swap(
+                SEED,
+                Some(keys::owner_ref(&keys::new_index())),
+            ))
+            .expect("restored")
+        };
+        let old = swap();
+        store::create(&old).unwrap();
+        let dispatch = store::dir().unwrap().join("dispatch");
+        std::fs::create_dir_all(&dispatch).unwrap();
+        std::fs::write(dispatch.join("claim.json"), b"{}").unwrap();
+        // The app's own file beside Core's.
+        let apps_file = base.path().join("app.json");
+        std::fs::write(&apps_file, b"{}").unwrap();
+        // One swap nobody works on, and one in the middle of an advance.
+        let busy = Uuid::new_v4().to_string();
+        drop(advancing_lock(&old.swap_id));
+        let held = advancing_lock(&busy);
+
+        crate::ffi_guard::runtime()
+            .unwrap()
+            .block_on(crate::wipe_all_databases())
+            .unwrap();
+
+        assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
+        assert!(apps_file.exists());
+        assert!(!lock_or_recover(&ADVANCING, "test").contains_key(&old.swap_id));
+        assert!(std::sync::Arc::ptr_eq(&held, &advancing_lock(&busy)));
+        let new = swap();
+        store::create(&new).unwrap();
+        assert_eq!(store::list().unwrap().len(), 1);
+        assert_eq!(store::load(&new.swap_id).unwrap().key_index, new.key_index);
     }
 
     #[test]

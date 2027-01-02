@@ -117,6 +117,19 @@ pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
 }
 
+/// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
+/// stays, since the apps wipe without opening the databases again. Links are deleted, not followed.
+pub(super) fn wipe() -> Result<(), PubkySwapError> {
+    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+    let dir = dir()?;
+    match fs::remove_dir_all(&dir) {
+        // A wipe that stopped before it put the directory back can be run again.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => fs::create_dir_all(&dir)?,
+    }
+    Ok(())
+}
+
 /// Every record on file. A file that cannot be read is skipped with a warning.
 pub(crate) fn list() -> Result<Vec<SwapRecord>, PubkySwapError> {
     let mut records = vec![];
@@ -183,6 +196,32 @@ mod tests {
         assert_eq!(dir().unwrap(), moved.join("pubky_swaps"));
         BASE.clear_poison();
         LOCK.clear_poison();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn a_wipe_deletes_links_and_keeps_what_they_point_to() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept.json");
+        fs::write(&kept, b"{}").unwrap();
+        init(base.path().to_str().unwrap()).unwrap();
+        let swaps = dir().unwrap();
+
+        symlink(outside.path(), swaps.join("dispatch")).unwrap();
+        wipe().unwrap();
+        assert!(kept.exists());
+        assert_eq!(fs::read_dir(&swaps).unwrap().count(), 0);
+
+        // The store's own directory as a link.
+        fs::remove_dir(&swaps).unwrap();
+        symlink(outside.path(), &swaps).unwrap();
+        wipe().unwrap();
+        assert!(kept.exists());
+        assert!(fs::symlink_metadata(&swaps).unwrap().is_dir());
     }
 }
 
