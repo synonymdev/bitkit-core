@@ -168,16 +168,17 @@ pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), Pubk
 
 /// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
 /// stays, since the apps wipe without opening the databases again. Links are deleted, not followed.
-/// What an operation started before this still writes is refused.
+/// What an operation started before this still writes is refused, unless the wipe fails: what it
+/// left on file is then written as before.
 pub(super) fn wipe() -> Result<(), PubkySwapError> {
     let mut wipes = lock_or_recover(&LOCK, LOCK_NAME);
-    *wipes += 1;
     let dir = dir()?;
     match fs::remove_dir_all(&dir) {
         // A wipe that stopped before it put the directory back can be run again.
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
-        _ => fs::create_dir_all(&dir)?,
+        _ => *wipes += 1,
     }
+    fs::create_dir_all(&dir)?;
     Ok(())
 }
 

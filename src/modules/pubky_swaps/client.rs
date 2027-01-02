@@ -1798,63 +1798,80 @@ mod tests {
         assert!(quotes_to_add_to(store::wipe_count()).is_ok());
     }
 
+    /// A store with one swap, whose lockup is on a loopback chain and ready to be claimed.
+    fn claimable_swap() -> (
+        tempfile::TempDir,
+        std::sync::Arc<Mutex<super::super::dispatch::tests::Chain>>,
+        SwapRecord,
+    ) {
+        use super::super::dispatch::tests::{electrum_server, Chain};
+        use bitcoin::{absolute::LockTime, transaction::Version, Amount, TxIn, TxOut};
+
+        let base = tempfile::tempdir().unwrap();
+        store::init(base.path().to_str().unwrap()).unwrap();
+        let mut record = restore(&listed_swap(
+            SEED,
+            Some(keys::owner_ref(&keys::new_index())),
+        ))
+        .expect("restored");
+        let keys = record_keys(&record, SEED, None).unwrap();
+        let script = build_htlc_script(
+            &keys.payment_hash,
+            &keys.claim_pubkey,
+            &record.accept.provider_pubkey_hex.parse().unwrap(),
+            record.accept.timeout_block_height,
+        );
+        let lockup = bitcoin::Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::ZERO,
+            input: vec![TxIn::default()],
+            output: vec![TxOut {
+                value: Amount::from_sat(record.accept.onchain_amount_sat),
+                script_pubkey: ScriptBuf::new_p2wsh(&script.wscript_hash()),
+            }],
+        };
+        let chain = std::sync::Arc::new(Mutex::new(Chain {
+            tip: 1_000,
+            history: vec![(990, lockup)],
+            ..Default::default()
+        }));
+        record.electrum_url = electrum_server(chain.clone());
+        store::create(&record, store::wipe_count()).unwrap();
+        (base, chain, record)
+    }
+
+    /// Signs and saves the claim of a [`claimable_swap`], which the server refuses, so its preimage
+    /// is still private.
+    async fn save_a_private_claim(
+        chain: &Mutex<super::super::dispatch::tests::Chain>,
+        record: &SwapRecord,
+    ) {
+        chain.lock().unwrap().refuse = true;
+        let started = store::wipe_count();
+        advance_swap(record.swap_id.clone(), SEED.into(), None, started)
+            .await
+            .unwrap();
+        let saved = store::load(&record.swap_id).unwrap();
+        assert!(saved.claim_tx_hex.is_some() && !saved.claim_published);
+        chain.lock().unwrap().refuse = false;
+    }
+
     /// The lockup is paid for, so the contact still gets the payment: a claim signed now and one
     /// that was on file both go out when the wallet is wiped in the middle of the advance.
     #[tokio::test]
     #[serial_test::serial(pubky_swaps_store)]
     async fn a_wipe_during_an_advance_does_not_stop_its_claim() {
-        use super::super::dispatch::tests::{electrum_server, Chain};
-        use bitcoin::{absolute::LockTime, transaction::Version, Amount, TxIn, TxOut};
-
         for on_file in [false, true] {
-            let base = tempfile::tempdir().unwrap();
-            store::init(base.path().to_str().unwrap()).unwrap();
-            let mut record = restore(&listed_swap(
-                SEED,
-                Some(keys::owner_ref(&keys::new_index())),
-            ))
-            .expect("restored");
-            let keys = record_keys(&record, SEED, None).unwrap();
-            let script = build_htlc_script(
-                &keys.payment_hash,
-                &keys.claim_pubkey,
-                &record.accept.provider_pubkey_hex.parse().unwrap(),
-                record.accept.timeout_block_height,
-            );
-            let lockup = bitcoin::Transaction {
-                version: Version::TWO,
-                lock_time: LockTime::ZERO,
-                input: vec![TxIn::default()],
-                output: vec![TxOut {
-                    value: Amount::from_sat(record.accept.onchain_amount_sat),
-                    script_pubkey: ScriptBuf::new_p2wsh(&script.wscript_hash()),
-                }],
-            };
-            let chain = std::sync::Arc::new(Mutex::new(Chain {
-                tip: 1_000,
-                history: vec![(990, lockup)],
-                ..Default::default()
-            }));
-            record.electrum_url = electrum_server(chain.clone());
-            store::create(&record, store::wipe_count()).unwrap();
-            let advance = || {
-                advance_swap(
-                    record.swap_id.clone(),
-                    SEED.into(),
-                    None,
-                    store::wipe_count(),
-                )
-            };
+            let (_base, chain, record) = claimable_swap();
             if on_file {
-                chain.lock().unwrap().refuse = true;
-                advance().await.unwrap();
-                let saved = store::load(&record.swap_id).unwrap();
-                assert!(saved.claim_tx_hex.is_some() && !saved.claim_published);
-                chain.lock().unwrap().refuse = false;
+                save_a_private_claim(&chain, &record).await;
             }
 
             chain.lock().unwrap().wipe = true;
-            let status = advance().await.unwrap();
+            let started = store::wipe_count();
+            let status = advance_swap(record.swap_id.clone(), SEED.into(), None, started)
+                .await
+                .unwrap();
 
             assert!(matches!(
                 status.state,
@@ -1863,6 +1880,38 @@ mod tests {
             assert_eq!(chain.lock().unwrap().sent.len(), 1);
             assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
         }
+    }
+
+    /// A wipe that can't delete the files leaves the swap's record. A claim sent after it has to be
+    /// on record as sent: near the timeout the next advance would give it up otherwise, with its
+    /// preimage public.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn a_claim_sent_after_a_failed_wipe_is_on_record() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_base, chain, record) = claimable_swap();
+        save_a_private_claim(&chain, &record).await;
+        let started = store::wipe_count();
+        let advance = || advance_swap(record.swap_id.clone(), SEED.into(), None, started);
+        let set_mode = |mode| {
+            std::fs::set_permissions(store::dir().unwrap(), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        };
+
+        set_mode(0o500);
+        let wiped = wipe();
+        let unsaved = advance().await;
+        set_mode(0o700);
+        assert!(wiped.is_err());
+        // Nothing goes out while the record can't be written.
+        assert!(unsaved.is_err());
+        assert!(chain.lock().unwrap().sent.is_empty());
+
+        advance().await.unwrap();
+        assert_eq!(chain.lock().unwrap().sent.len(), 1);
+        assert!(store::load(&record.swap_id).unwrap().claim_published);
     }
 
     #[test]
