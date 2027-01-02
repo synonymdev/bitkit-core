@@ -1,6 +1,11 @@
+use crate::http_body::read_body;
 use crate::modules::blocktank::{BlocktankDB, BlocktankError};
 use rust_blocktank_client::IBtInfoOnchain;
 use serde::Deserialize;
+
+/// The most read of an `/info` answer. The fee rates take about 100 bytes, but Blocktank's own
+/// answer also lists its nodes, as many as it has.
+const MAX_INFO_BYTES: usize = 4 * 1024 * 1024;
 
 /// The part of the fee service's `/info` body Bitkit reads.
 #[derive(Deserialize)]
@@ -41,13 +46,19 @@ impl BlocktankDB {
         if !status.is_success() {
             // The apps match this prefix to fall back to saved fee rates on a 502 or 503,
             // so the status is reported even when the body can't be read.
-            let body = response.text().await.unwrap_or_default();
-            return Err(format!("Request failed with status {}: {}", status, body));
+            let body = read_body(response, MAX_INFO_BYTES)
+                .await
+                .unwrap_or_default();
+            return Err(format!(
+                "Request failed with status {}: {}",
+                status,
+                String::from_utf8_lossy(&body)
+            ));
         }
-        let body = response
-            .text()
+        let body = read_body(response, MAX_INFO_BYTES)
             .await
             .map_err(|e| format!("Failed to read response: {}", e))?;
+        let body = String::from_utf8_lossy(&body);
         serde_json::from_str::<InfoResponse>(&body)
             .map(|info| info.onchain)
             .map_err(|e| format!("Failed to decode response: {}. Response: {}", e, body))

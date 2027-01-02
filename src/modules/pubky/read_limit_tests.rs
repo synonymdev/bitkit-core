@@ -61,6 +61,10 @@ pub(super) enum Answer {
     /// As [`Answer::Trickle`], without announcing a length.
     Endless,
     Status(u16),
+    /// Found, with this body.
+    Body(&'static str),
+    /// Found, with a body announced as this long and sent a byte at a time.
+    Long(usize),
 }
 
 #[derive(Default)]
@@ -72,6 +76,8 @@ pub(super) struct Script {
     /// The request lines, without the query.
     requests: Vec<String>,
     pub(super) folder: Folder,
+    /// What [`FOLLOWS`] lists.
+    follows: Folder,
     /// Whether the homeserver takes the owner of a folder in the path, as newer
     /// ones do, and not in the `pubky-host` header.
     pub(super) path_addressed: bool,
@@ -91,7 +97,7 @@ impl Script {
     }
 }
 
-/// What [`FOLDER`] lists.
+/// What a folder of the homeserver lists.
 #[derive(Default)]
 pub(super) struct Folder {
     /// The entries in the homeserver's order, folders with their `/`. The
@@ -103,14 +109,14 @@ pub(super) struct Folder {
 }
 
 impl Folder {
-    /// The answer for a request with this query.
-    fn list(&self, user: &pubky::PublicKey, query: &str) -> (u16, Vec<u8>) {
+    /// The answer for a request to list the folder at `path` with this query.
+    fn list(&self, user: &pubky::PublicKey, path: &str, query: &str) -> (u16, Vec<u8>) {
         if self.entries.is_empty() {
             return (404, vec![]);
         }
         let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         assert!(query.contains_key("shallow"));
-        let folder = format!("pubky://{}/priv/folder/", user.z32());
+        let folder = format!("pubky://{}{path}", user.z32());
         let after = query.get("cursor").filter(|_| !self.ignores_cursor);
         let after = after.map_or("", |cursor| cursor.strip_prefix(&folder).unwrap());
         let limit = query["limit"].parse().unwrap();
@@ -275,10 +281,16 @@ async fn serve(
             if !names_owner {
                 (400, vec![])
             } else if script.is_signed_in(&head) {
-                script.folder.list(&user, &query)
+                script.folder.list(&user, "/priv/folder/", &query)
             } else {
                 (401, vec![])
             }
+        }
+        FOLLOWS => {
+            let script = script.lock().unwrap();
+            script
+                .follows
+                .list(&user, "/pub/pubky.app/follows/", &query)
         }
         _ => (404, vec![]),
     };
@@ -293,6 +305,14 @@ async fn serve(
         Some(Answer::HalfABody) => length / 2,
         Some(Answer::Trickle) => {
             (length, drip) = (1_000_000, b"a");
+            0
+        }
+        Some(Answer::Body(scripted)) => {
+            (status, length, body) = (200, scripted.len(), scripted.into());
+            length
+        }
+        Some(Answer::Long(announced)) => {
+            (status, length, drip) = (200, announced, b"a");
             0
         }
         Some(Answer::Endless) => {
@@ -727,6 +747,109 @@ async fn a_public_record_over_its_size_limit_is_not_read_to_its_end() {
             matches!(refused, Err(PubkyError::InvalidInput { .. })),
             "{unending:?}: {refused:?}"
         );
+    }
+    default_client().await;
+}
+
+const PROFILE: &str = "GET /pub/pubky.app/profile.json";
+const FOLLOWS: &str = "GET /pub/pubky.app/follows/";
+
+/// The calls that read a whole answer whatever its size. They refuse a body
+/// that is a byte too long instead of waiting for all of it.
+#[tokio::test]
+async fn the_calls_without_a_size_argument_refuse_a_body_that_is_too_long() {
+    let _client = CLIENT_CONFIG.lock().await;
+    for (line, most) in [
+        (PUBLIC_FILE, 100 * 1024 * 1024),
+        (PROFILE, 256 * 1024),
+        (FOLLOWS, 1_000 * 4_096),
+    ] {
+        let homeserver = Homeserver::start(&[(line, Answer::Long(most + 1))]).await;
+        let user = homeserver.user.clone();
+        let read = async {
+            match line {
+                PUBLIC_FILE => super::fetch_pubky_file(homeserver.uri()).await.map(drop),
+                PROFILE => super::fetch_pubky_profile(user).await.map(drop),
+                _ => super::fetch_pubky_contacts(user).await.map(drop),
+            }
+        };
+        let result = tokio::time::timeout(Duration::from_secs(5), read)
+            .await
+            .expect("still reading");
+        assert!(
+            matches!(&result, Err(PubkyError::FetchFailed { reason })
+                if reason.ends_with(&format!("response exceeds {most} bytes"))),
+            "{line}: {result:?}"
+        );
+    }
+    default_client().await;
+}
+
+/// A blob larger than the bounded read takes, which pubky.app allows.
+#[tokio::test]
+async fn a_large_public_file_is_read_whole() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let blob: &str = "a".repeat(6 * 1024 * 1024).leak();
+    let answers = [(PUBLIC_FILE, Answer::Body(blob)); 2];
+    let homeserver = Homeserver::start(&answers).await;
+    let bytes = super::fetch_pubky_file(homeserver.uri()).await.unwrap();
+    assert!(bytes == blob.as_bytes());
+    let text = super::fetch_pubky_file_string(homeserver.uri()).await;
+    assert!(text.unwrap() == blob);
+    default_client().await;
+}
+
+#[tokio::test]
+async fn contacts_are_the_keys_in_the_follows_folder() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = Homeserver::start(&[]).await;
+    assert!(super::fetch_pubky_contacts(homeserver.user.clone())
+        .await
+        .unwrap()
+        .is_empty());
+
+    let folder = format!("pubky://{}/pub/pubky.app/follows/", homeserver.user);
+    let keys = [(); 2].map(|()| pubky::Keypair::random().public_key().z32());
+    let listing = format!("{folder}{}\n{folder}{}\n{folder}old/\n", keys[0], keys[1]);
+    homeserver.script.lock().unwrap().next = vec![(FOLLOWS, Answer::Body(listing.leak()))];
+    assert_eq!(
+        super::fetch_pubky_contacts(homeserver.user.clone())
+            .await
+            .unwrap(),
+        keys
+    );
+    default_client().await;
+}
+
+/// A longer list takes several pages, and a homeserver may give fewer entries
+/// than asked before the list ends. Past the limits it is an error, not a list
+/// that is cut short.
+#[tokio::test]
+async fn contacts_are_read_from_every_page_or_refused() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = Homeserver::start(&[]).await;
+    for (follows, page, refusal) in [
+        (1_001, None, None),
+        (7, Some(3), None),
+        (10_000, None, None),
+        (10_001, None, Some("more than 10000 entries")),
+        (101, Some(1), Some("listing exceeded 100 pages")),
+    ] {
+        let keys: Vec<_> = (0..follows).map(|key| format!("{key:05}")).collect();
+        homeserver.script.lock().unwrap().follows = Folder {
+            entries: keys.clone(),
+            page,
+            ..Folder::default()
+        };
+        let read = super::fetch_pubky_contacts(homeserver.user.clone()).await;
+        match refusal {
+            None => assert!(read.unwrap() == keys, "{follows} follows"),
+            Some(refusal) => assert!(
+                matches!(&read, Err(PubkyError::FetchFailed { reason }) if reason.contains(refusal)),
+                "{follows} follows: {:?}",
+                read.map(|keys| keys.len())
+            ),
+        }
     }
     default_client().await;
 }

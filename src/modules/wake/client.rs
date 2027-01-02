@@ -24,9 +24,15 @@ use super::types::{
     WakePlatform, WakeRegistration, WakeRegistrationRequest, WakeServerInfo, WakeSubscription,
     WakeTopic,
 };
+use crate::http_body::{read_body, BodyError};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The most read of an answer. The longest one lists the device's grants, each at most about 2 KB
+/// with its 16 topics. The gateway lists ended ones too, by default for 90 days, and sets no limit
+/// on how many: this holds 4,000 of the largest.
+const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// The most topics one grant can list.
 const MAX_GRANT_TOPICS: usize = 16;
@@ -773,7 +779,14 @@ async fn send(request: HttpRequest) -> Result<HttpResponse, WakeError> {
         .get(RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.trim().parse().ok());
-    let body = response.text().await.map_err(failed)?;
+    let is_success = response.status().is_success();
+    let body = match read_body(response, MAX_RESPONSE_BYTES).await {
+        Ok(body) => String::from_utf8_lossy(&body).into_owned(),
+        Err(BodyError::Read(e)) => return Err(failed(e)),
+        Err(e) if is_success => return Err(WakeError::invalid_response(e.to_string())),
+        // Not the gateway's error body, but the status still counts.
+        Err(_) => String::new(),
+    };
     Ok(HttpResponse {
         status,
         body,

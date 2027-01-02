@@ -1,14 +1,18 @@
 #[cfg(test)]
 mod tests {
+    use crate::http_body::tests::{endless_server, ends_early, server};
     use crate::lnurl::implementation::{
-        build_lnurl_pay_callback_url, create_channel_request_url, create_withdraw_callback_url,
-        get_lnurl_invoice_for_pay_data, lnurl_auth, validate_lnurl_pay_invoice,
+        build_lnurl_pay_callback_url, create_async_client, create_channel_request_url,
+        create_withdraw_callback_url, generate_invoice, get_lnurl_invoice_for_pay_data, lnurl_auth,
+        validate_lnurl_pay_invoice,
     };
     use crate::lnurl::{ChannelRequestParams, LnurlAuthParams, LnurlError, WithdrawCallbackParams};
     use crate::{DecodingError, LnurlPayData, Scanner};
     use bitcoin::hashes::{sha256, Hash as _};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+    use lightning_invoice::{
+        Currency, InvoiceBuilder, PaymentSecret, RouteHint, RouteHintHop, RoutingFees,
+    };
     use lnurl::get_derivation_path;
     use lnurl::lnurl::LnUrl;
     use std::time::Duration;
@@ -18,6 +22,15 @@ mod tests {
     const TEST_AMOUNT_MSATS: u64 = 12_345_000;
 
     fn create_test_invoice(amount_msats: Option<u64>, metadata: &str, hashed: bool) -> String {
+        create_test_invoice_with_hints(amount_msats, metadata, hashed, 0)
+    }
+
+    fn create_test_invoice_with_hints(
+        amount_msats: Option<u64>,
+        metadata: &str,
+        hashed: bool,
+        hints: usize,
+    ) -> String {
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[0xab; 32]).unwrap();
 
@@ -29,6 +42,19 @@ mod tests {
 
         if let Some(amount_msats) = amount_msats {
             builder = builder.amount_milli_satoshis(amount_msats);
+        }
+        for _ in 0..hints {
+            builder = builder.private_route(RouteHint(vec![RouteHintHop {
+                src_node_id: secret_key.public_key(&secp),
+                short_channel_id: 1,
+                fees: RoutingFees {
+                    base_msat: 0,
+                    proportional_millionths: 0,
+                },
+                cltv_expiry_delta: 0,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]));
         }
 
         let builder = if hashed {
@@ -571,5 +597,137 @@ mod tests {
         .await;
 
         assert!(matches!(result, Ok(Err(LnurlError::RequestFailed))));
+    }
+
+    fn pay_params(callback: &str, metadata: &str) -> String {
+        serde_json::json!({
+            "tag": "payRequest",
+            "callback": callback,
+            "minSendable": 1_000,
+            "maxSendable": 20_000_000,
+            "metadata": metadata,
+        })
+        .to_string()
+    }
+
+    /// `text` with every character as a JSON escape.
+    fn escaped(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect()
+    }
+
+    /// LUD-06 allows an image of 136,536 characters in the metadata. A server may escape them, in
+    /// the metadata and again in the answer around it.
+    #[tokio::test]
+    async fn test_decode_takes_a_payee_with_the_largest_image() {
+        let image = "A".repeat(136_536);
+        for image in [image.clone(), escaped(&image)] {
+            let metadata =
+                format!(r#"[["text/plain","test payment"],["image/png;base64","{image}"]]"#);
+            let plain = pay_params("https://example.com/pay", &metadata);
+            let all_escaped = pay_params("https://example.com/pay", "M")
+                .replace("\"M\"", &format!("\"{}\"", escaped(&metadata)));
+            for answer in [plain, all_escaped] {
+                let url = server(&answer).await;
+
+                let decoded = Scanner::decode(LnUrl { url }.encode()).await;
+
+                assert!(
+                    matches!(&decoded, Ok(Scanner::LnurlPay { data }) if data.metadata_str == metadata),
+                    "an answer of {} bytes",
+                    answer.len()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn test_invoice_and_sign_in_answers_are_read() {
+        let client = create_async_client().unwrap();
+        let invoice = create_test_invoice(Some(TEST_AMOUNT_MSATS), TEST_METADATA, true);
+        let callback =
+            server(&serde_json::json!({ "pr": &invoice, "routes": [] }).to_string()).await;
+        let pay = lnurl::decode_ln_url_response(&pay_params(&callback, TEST_METADATA)).unwrap();
+        assert_eq!(
+            generate_invoice(&client, &pay, TEST_AMOUNT_MSATS / 1_000)
+                .await
+                .unwrap(),
+            invoice
+        );
+        // An invoice close to the longest that is read, 7,089 characters, with an encrypted message
+        // of the largest size (LUD-10), all of it escaped.
+        let invoice =
+            create_test_invoice_with_hints(Some(TEST_AMOUNT_MSATS), TEST_METADATA, true, 78);
+        let callback = server(&format!(
+            r#"{{"pr":"{}","routes":[],"successAction":{{"tag":"aes","description":"{}","ciphertext":"{}","iv":"{}"}}}}"#,
+            escaped(&invoice),
+            escaped(&"d".repeat(144)),
+            escaped(&"c".repeat(4_096)),
+            escaped(&"i".repeat(24)),
+        ))
+        .await;
+        let data = LnurlPayData {
+            callback,
+            ..test_pay_data()
+        };
+        assert_eq!(
+            get_lnurl_invoice_for_pay_data(data, TEST_AMOUNT_MSATS, None)
+                .await
+                .unwrap(),
+            invoice
+        );
+
+        for (answer, accepted) in [
+            (r#"{"status":"OK"}"#, true),
+            (r#"{"status":"ERROR","reason":"no"}"#, false),
+        ] {
+            let result = lnurl_auth(auth_params(server(answer).await)).await;
+            match result {
+                Ok(_) => assert!(accepted),
+                Err(e) => assert!(!accepted && matches!(e, LnurlError::AuthenticationFailed)),
+            }
+        }
+    }
+
+    fn auth_params(server: String) -> LnurlAuthParams {
+        LnurlAuthParams {
+            domain: "example.com".to_string(),
+            k1: "ab".repeat(32),
+            callback: format!("{server}/auth?tag=login"),
+            hashing_key: [7; 32],
+        }
+    }
+
+    /// Each request stops reading an answer that never ends, with the error of a bad answer.
+    #[tokio::test]
+    async fn test_endless_lnurl_answers_are_refused() {
+        let url = endless_server(200).await;
+
+        let decoded = ends_early(Scanner::decode(LnUrl { url: url.clone() }.encode())).await;
+        assert!(matches!(decoded, Err(DecodingError::InvalidFormat)));
+
+        let data = LnurlPayData {
+            callback: url.clone(),
+            ..test_pay_data()
+        };
+        let invoice = ends_early(get_lnurl_invoice_for_pay_data(
+            data,
+            TEST_AMOUNT_MSATS,
+            None,
+        ))
+        .await;
+        assert!(matches!(invoice, Err(LnurlError::InvalidResponse)));
+
+        let client = create_async_client().unwrap();
+        let pay = lnurl::decode_ln_url_response(&pay_params(&url, TEST_METADATA)).unwrap();
+        let invoice = ends_early(generate_invoice(&client, &pay, TEST_AMOUNT_MSATS / 1_000)).await;
+        assert!(matches!(
+            invoice,
+            Err(LnurlError::InvoiceCreationFailed { .. })
+        ));
+
+        let signed_in = ends_early(lnurl_auth(auth_params(url))).await;
+        assert!(matches!(signed_in, Err(LnurlError::RequestFailed)));
     }
 }

@@ -5,6 +5,10 @@ use super::errors::PubkyError;
 
 const PROFILE_PATH: &str = "/pub/pubky.app/profile.json";
 const FOLLOWS_PATH: &str = "/pub/pubky.app/follows/";
+/// Entries [`fetch_pubky_contacts`] asks for at once, the most a homeserver gives in one page.
+const CONTACTS_PAGE_LIMIT: u16 = 1_000;
+/// The most follows [`fetch_pubky_contacts`] reads.
+const MAX_CONTACTS: usize = 10_000;
 
 #[derive(uniffi::Record, Debug, Clone)]
 pub struct PubkyProfileLink {
@@ -85,12 +89,7 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
         }
     })?;
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| PubkyError::FetchFailed {
-            reason: e.to_string(),
-        })?;
+    let bytes = read_found(response, MAX_PUBKY_PROFILE_BYTES, "fetch Pubky profile").await?;
 
     let user: PubkyAppUser =
         serde_json::from_slice(&bytes).map_err(|e| PubkyError::ProfileParseFailed {
@@ -100,27 +99,28 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
     Ok(PubkyProfile::from(user))
 }
 
-/// Fetch the followed public keys for a user. Returns an empty list if the user has no follows.
+/// Fetch the followed public keys for a user, from every page of the listing. Returns an empty
+/// list if the user has no follows. More than 10,000 of them, or a listing of more than 100 pages,
+/// fail with [`PubkyError::FetchFailed`], so a list is never cut short.
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
     let addr = public_resource(&public_key, FOLLOWS_PATH).map_err(|e| PubkyError::FetchFailed {
         reason: e.to_string(),
     })?;
-    let pubky = get_pubky()?;
-    let storage = pubky.public_storage();
-
-    let list_builder = storage.list(&addr).map_err(|e| PubkyError::FetchFailed {
+    let directory: pubky::PubkyResource =
+        addr.parse()
+            .map_err(|e: pubky::Error| PubkyError::FetchFailed {
+                reason: e.to_string(),
+            })?;
+    let entries = list_all(
+        &directory,
+        CONTACTS_PAGE_LIMIT,
+        MAX_CONTACTS,
+        "fetch Pubky contacts",
+    )
+    .await
+    .map_err(|e| PubkyError::FetchFailed {
         reason: e.to_string(),
     })?;
-
-    let entries = match list_builder.send().await {
-        Ok(entries) => entries,
-        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(PubkyError::FetchFailed {
-                reason: e.to_string(),
-            })
-        }
-    };
 
     let mut contacts = Vec::new();
     for entry in entries {
@@ -149,7 +149,7 @@ use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
 use super::lock::{lock_error, missing_scope, with_write_lock, with_write_lock_to_retake};
 use super::profile_json::*;
-use super::resolve::{decode_pubky_uri, list_page, read_response};
+use super::resolve::{decode_pubky_uri, list_page, read_found, read_response};
 
 const MAX_PUBKY_PROFILE_BYTES: usize = 256 * 1024;
 // The flag lists every migrated object path; pubky.app reads it up to 64 MiB.
@@ -578,11 +578,24 @@ pub async fn fetch_pubky_follows(
     let directory: pubky::PubkyResource = resource_uri(&owner, version.follows_path_prefix())
         .parse()
         .map_err(|e| PubkyError::invalid(format!("{CONTEXT}: {e}")))?;
+    let entries = list_all(&directory, LIST_PAGE_LIMIT, max_entries, CONTEXT).await?;
+    Ok(follow_keys(entries))
+}
+
+/// Every entry of a public directory, read in pages of `page_limit`. More than
+/// `max_entries` entries or [`LIST_MAX_PAGES`] pages fail with
+/// [`PubkyError::InvalidInput`].
+async fn list_all(
+    directory: &pubky::PubkyResource,
+    page_limit: u16,
+    max_entries: usize,
+    context: &str,
+) -> Result<Vec<pubky::PubkyResource>, PubkyError> {
     let mut entries: Vec<pubky::PubkyResource> = Vec::new();
     let mut cursor: Option<String> = None;
     let mut pages = 0;
     loop {
-        let page = list_page(&directory, cursor.as_deref(), LIST_PAGE_LIMIT, CONTEXT).await?;
+        let page = list_page(directory, cursor.as_deref(), page_limit, context).await?;
         // Homeservers may return short pages, so only an empty one ends the list.
         let Some(last) = page.last() else {
             break;
@@ -590,28 +603,28 @@ pub async fn fetch_pubky_follows(
         pages += 1;
         if pages > LIST_MAX_PAGES {
             return Err(PubkyError::invalid(format!(
-                "{CONTEXT}: listing exceeded {LIST_MAX_PAGES} pages"
+                "{context}: listing exceeded {LIST_MAX_PAGES} pages"
             )));
         }
         if entries.len() + page.len() > max_entries {
             return Err(PubkyError::invalid(format!(
-                "{CONTEXT}: more than {max_entries} entries"
+                "{context}: more than {max_entries} entries"
             )));
         }
         // The homeserver expects a decoded storage cursor, as for directory pages.
-        let next = decode_pubky_uri(&last.to_pubky_url(), CONTEXT)?.into_owned();
+        let next = decode_pubky_uri(&last.to_pubky_url(), context)?.into_owned();
         if cursor
             .as_deref()
             .is_some_and(|previous| next.as_str() <= previous)
         {
             return Err(PubkyError::invalid(format!(
-                "{CONTEXT}: directory cursor did not advance"
+                "{context}: directory cursor did not advance"
             )));
         }
         cursor = Some(next);
         entries.extend(page);
     }
-    Ok(follow_keys(entries))
+    Ok(entries)
 }
 
 /// The profile layout of `owner` when it is the identity behind

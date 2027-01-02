@@ -8,6 +8,8 @@ use super::errors::{describe, is_not_found, PubkyError};
 
 /// Hard cap for [`fetch_pubky_file_bounded`].
 pub const MAX_PUBKY_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// The most [`fetch_pubky_file`] reads: 100 MiB, the largest file pubky.app allows.
+const MAX_PUBKY_APP_FILE_BYTES: usize = pubky_app_specs::VALIDATION_LIMITS.max_blob_size_bytes;
 
 /// Convert a `pubky://` URI to its `https://_pubky.<z32>/…` transport URL.
 pub fn resolve_pubky_url(uri: String) -> Result<String, PubkyError> {
@@ -25,7 +27,8 @@ pub async fn fetch_pubky_file_string(uri: String) -> Result<String, PubkyError> 
     })
 }
 
-/// Fetch a public resource from a `pubky://` URI and return its raw bytes.
+/// Fetch a public resource from a `pubky://` URI and return its raw bytes, at
+/// most 100 MiB. A larger body fails with [`PubkyError::FetchFailed`].
 pub async fn fetch_pubky_file(uri: String) -> Result<Vec<u8>, PubkyError> {
     let pubky = get_pubky()?;
 
@@ -37,14 +40,7 @@ pub async fn fetch_pubky_file(uri: String) -> Result<Vec<u8>, PubkyError> {
             reason: e.to_string(),
         })?;
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| PubkyError::FetchFailed {
-            reason: e.to_string(),
-        })?;
-
-    Ok(bytes.to_vec())
+    read_found(response, MAX_PUBKY_APP_FILE_BYTES, "fetch Pubky file").await
 }
 
 /// Fetch a public `pubky://` file, refusing bodies over a byte limit.
@@ -227,6 +223,21 @@ pub(crate) async fn read_response(
         bytes.extend_from_slice(&chunk);
     }
     Ok(Some(bytes))
+}
+
+/// [`read_response`] for the calls that report every failed read, a missing
+/// file included, as [`PubkyError::FetchFailed`].
+pub(super) async fn read_found(
+    response: reqwest13::Response,
+    max_bytes: usize,
+    context: &str,
+) -> Result<Vec<u8>, PubkyError> {
+    let reason = match read_response(response, max_bytes, context).await {
+        Ok(Some(bytes)) => return Ok(bytes),
+        Ok(None) => format!("{context}: not found"),
+        Err(e) => e.to_string(),
+    };
+    Err(PubkyError::FetchFailed { reason })
 }
 
 /// Percent-decode a `pubky://` URI for [`PubkyResource`], which encodes paths itself.
