@@ -119,27 +119,36 @@ impl PreparedSignUp {
     /// Whether a fresh look found no homeserver of `owner`. Waits for a running
     /// look of `owner`, at most that one, and forgets the answer, whoever it
     /// was about.
-    pub(super) async fn take(&self, owner: &PublicKey) -> bool {
-        let owner = owner.z32();
-        let ended = {
-            let mut kept = self.kept();
-            match kept.running.as_ref() {
-                Some(look) if look.owner == owner => Some(look.ended.subscribe()),
-                Some(_) => {
-                    kept.latest += 1;
-                    kept.running = None;
-                    None
-                }
-                None => None,
-            }
-        };
-        if let Some(mut ended) = ended {
+    ///
+    /// Only an answer there is, or a look that runs, at this call counts. One
+    /// made for a later sign-up is left to that, however late this is polled.
+    pub(super) fn take(self: &Arc<Self>, owner: &PublicKey) -> impl Future<Output = bool> {
+        let prepared = self.clone();
+        let (found, running) = self.claim(&owner.z32());
+        async move {
+            let Some((number, mut ended)) = running else {
+                return found;
+            };
             let _ = ended.changed().await;
+            let mut kept = prepared.kept();
+            kept.latest == number && kept.absent.take().is_some_and(|absent| absent.is_fresh())
         }
-        self.kept()
-            .absent
-            .take()
-            .is_some_and(|absent| absent.owner == owner && absent.is_fresh())
+    }
+
+    /// Take the answer, and whether it is a fresh one about `owner`, or the
+    /// number and the end of a running look of `owner`. Ends any other look.
+    fn claim(&self, owner: &str) -> (bool, Option<(u64, watch::Receiver<()>)>) {
+        let mut kept = self.kept();
+        if let Some(look) = &kept.running {
+            if look.owner == owner {
+                return (false, Some((kept.latest, look.ended.subscribe())));
+            }
+            kept.latest += 1;
+            kept.running = None;
+        }
+        let absent = kept.absent.take();
+        let found = absent.is_some_and(|absent| absent.owner == owner && absent.is_fresh());
+        (found, None)
     }
 
     /// Forget the answer and that of a running look, and end the waits for it.

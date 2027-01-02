@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `pubky_grant_sign_up` that the user left while it waited no longer takes what `pubky_prepare_grant_sign_up` found since for the next sign-up.
 - A `pubky_prepare_grant_sign_up`, `pubky_grant_sign_up` or `pubky_revoke_grant_session` that fails for its input, such as a malformed key, also drops what an earlier `pubky_prepare_grant_sign_up` found.
 - `pubky_prepare_grant_sign_up` counts from the call on: a discard, sign-out, wipe or client change that comes before the runtime starts its look no longer leaves an answer behind for the next sign-up.
 - Add `pubky_prepare_grant_sign_up` and `pubky_discard_prepared_grant_sign_up`, so an app can look up a new identity's homeserver record while the user is still on the screen that leads to the sign-up. The first returns whether the identity names no homeserver, by having no record or one without a homeserver; then there is no profile to read either. When it found no record less than a minute before (time asleep included), for the same identity and with no sign-out or wipe in between, `pubky_grant_sign_up` looks into the PKARR caches only, which is much faster. Discarding the look, or cancelling the Kotlin call, leaves no sign-up waiting for it. A homeserver record published in between that the caches don't hold is replaced by the sign-up.

@@ -16,7 +16,7 @@ use zeroize::Zeroizing;
 
 use super::client::{
     auth_relay_url, drop_prepared_sign_up, forget_session, get_pubky, live_session_for_import,
-    remember_session, sign_up_client,
+    remember_session, sign_up_client, SignUpClient,
 };
 use super::errors::{describe, retryable_or_identity, server_status, PubkyError};
 use super::keys::{keypair_from_hex, parse_public_key};
@@ -67,26 +67,46 @@ impl fmt::Debug for PubkyGrantSession {
 /// before the signup looks into the PKARR caches only, when they have no record
 /// of the identity either.
 ///
+/// What was looked up ahead is taken at the call and not at the returned
+/// future's first poll, which may come after the next look ahead.
+///
 /// [`publish_pubky_profile`]: super::publish_pubky_profile
-pub async fn pubky_grant_sign_up(
+pub fn pubky_grant_sign_up(
     secret_key_hex: String,
     homeserver_public_key: String,
     signup_code: Option<String>,
     client_id: String,
     capabilities: String,
-) -> Result<PubkyGrantSession, PubkyError> {
-    let (keypair, homeserver, client_id) = sign_up_inputs(
+) -> impl Future<Output = Result<PubkyGrantSession, PubkyError>> {
+    let prepared = sign_up_inputs(
         &secret_key_hex,
         &homeserver_public_key,
         &client_id,
         &capabilities,
     )
     // A look ahead serves one sign-up, also one that fails here.
-    .inspect_err(|_| drop_prepared_sign_up())?;
-    let client = sign_up_client()?;
+    .inspect_err(|_| drop_prepared_sign_up())
+    .and_then(|inputs| {
+        let client = sign_up_client()?;
+        let looked_ahead = client.prepared_sign_up.take(&inputs.0.public_key());
+        Ok((inputs, client, looked_ahead))
+    });
+    async move {
+        let (inputs, client, looked_ahead) = prepared?;
+        sign_up(inputs, client, looked_ahead, signup_code, capabilities).await
+    }
+}
+
+async fn sign_up(
+    (keypair, homeserver, client_id): (pubky::Keypair, PublicKey, ClientId),
+    client: SignUpClient,
+    looked_ahead: impl Future<Output = bool>,
+    signup_code: Option<String>,
+    capabilities: String,
+) -> Result<PubkyGrantSession, PubkyError> {
     // What an earlier sign-up created says nothing about the account now.
     client.new_accounts.take(&keypair.public_key());
-    let looked_ahead = client.prepared_sign_up.take(&keypair.public_key()).await;
+    let looked_ahead = looked_ahead.await;
     let signer = client.pubky.signer(keypair.clone());
     if !(looked_ahead && caches_hold_no_record(&client.pubky, &keypair.public_key()).await?) {
         ensure_sign_up_keeps_homeserver(&client.pubky, &signer, &homeserver).await?;

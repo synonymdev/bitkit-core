@@ -461,6 +461,34 @@ async fn a_sign_up_does_not_wait_for_a_look_ahead_that_nobody_wants() {
     default_client().await;
 }
 
+/// A sign-up that waits for its look, or that the runtime has not got to, when
+/// the user leaves and the next form looks ahead. It resumes only after that.
+#[tokio::test]
+async fn a_sign_up_leaves_the_answer_to_the_next_form() {
+    let key = || pubky::Keypair::random().public_key();
+    let own = key();
+    for (next, waits) in [
+        (own.clone(), true),
+        (own.clone(), false),
+        (key(), true),
+        (key(), false),
+    ] {
+        let prepared = Arc::new(PreparedSignUp::default());
+        let mut look = Box::pin(prepared.look(&own, std::future::pending::<Result<_, ()>>()));
+        timeout(Duration::ZERO, &mut look).await.unwrap_err();
+        let mut sign_up = Box::pin(prepared.take(&own));
+        if waits {
+            timeout(Duration::ZERO, &mut sign_up).await.unwrap_err();
+        }
+        prepared.discard();
+        let found = std::future::ready(Ok::<_, ()>(true));
+        assert!(prepared.look(&next, found).await.unwrap());
+
+        assert!(!sign_up.await);
+        assert!(prepared.take(&next).await);
+    }
+}
+
 #[tokio::test]
 async fn a_sign_up_goes_on_with_the_client_whose_look_it_takes() {
     let _client = CLIENT_CONFIG.lock().await;
