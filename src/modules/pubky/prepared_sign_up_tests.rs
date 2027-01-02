@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pubky::pkarr::{self, dns::rdata::SVCB, SignedPacket};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use super::client::sign_up_client;
@@ -15,7 +16,8 @@ use super::prepared_sign_up::PreparedSignUp;
 use super::read_limit_tests::default_client;
 use super::PubkyError;
 use crate::{
-    pubky_discard_prepared_grant_sign_up, pubky_prepare_grant_sign_up, pubky_revoke_grant_session,
+    pubky_app_profile_session_capabilities, pubky_discard_prepared_grant_sign_up,
+    pubky_grant_sign_up, pubky_prepare_grant_sign_up, pubky_revoke_grant_session,
     wipe_all_databases,
 };
 
@@ -107,10 +109,22 @@ fn hold_looks(world: &World, held: &Arc<Semaphore>) {
     world.state.lock().unwrap().held_looks = Some(held.clone());
 }
 
-/// Wait until a relay holds a look, and let the later ones pass.
-async fn a_look_hangs(world: &World) {
-    while world.state.lock().unwrap().relayed == 0 {
-        sleep(Duration::from_millis(10)).await;
+/// Wait until a relay holds the look of `looked`, and let the later ones pass.
+/// Fails when that ends first or never asks a relay: the tests that wait for
+/// [`CLIENT_CONFIG`] would hang with this one.
+async fn a_look_hangs(world: &World, looked: &mut JoinHandle<Result<bool, PubkyError>>) {
+    let asked = async {
+        while world.state.lock().unwrap().relayed == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        // First, as a look that asked may have ended by now.
+        biased;
+        asked = timeout(Duration::from_secs(10), asked) => {
+            asked.expect("the look asks no relay")
+        }
+        ended = looked => panic!("the look ended before it asked a relay: {ended:?}"),
     }
     world.state.lock().unwrap().held_looks = None;
 }
@@ -222,6 +236,39 @@ async fn a_failed_look_ahead_does_not_count() {
 }
 
 #[tokio::test]
+async fn a_call_refused_for_its_input_drops_an_earlier_look_ahead() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let plain = plain_sign_up().await;
+    for refused in ["look ahead", "sign-up", "sign-out"] {
+        let world = World::start().await;
+        look_ahead(&world).await;
+        match refused {
+            "look ahead" => {
+                let malformed = pubky_prepare_grant_sign_up("no key".into()).await;
+                malformed.unwrap_err();
+            }
+            "sign-up" => {
+                let sign_up = pubky_grant_sign_up(
+                    hex::encode(world.user.secret()),
+                    "no key".into(),
+                    None,
+                    "bitkit.to".into(),
+                    pubky_app_profile_session_capabilities(),
+                );
+                sign_up.await.unwrap_err();
+            }
+            _ => {
+                let sign_out = pubky_revoke_grant_session("no session".into(), String::new());
+                sign_out.await.unwrap_err();
+            }
+        }
+
+        assert_eq!(signed_up(&world).await, plain, "{refused}");
+    }
+    default_client().await;
+}
+
+#[tokio::test]
 async fn a_sign_up_waits_for_a_look_ahead_that_still_runs() {
     let _client = CLIENT_CONFIG.lock().await;
     let plain = plain_sign_up().await;
@@ -326,6 +373,73 @@ async fn a_client_change_a_sign_out_or_leaving_drops_the_look_ahead() {
     default_client().await;
 }
 
+/// The runtime may start on a look only after the user left. The exported call
+/// makes the future and then hands it to the runtime, so this holds it back.
+#[tokio::test]
+async fn a_look_ahead_that_waits_for_the_runtime_ends_as_one_that_runs() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let plain = plain_sign_up().await;
+    for end in ["client change", "sign-out", "leaving"] {
+        let world = World::start().await;
+        let queued = super::pubky_prepare_grant_sign_up(key(&world));
+        match end {
+            "client change" => world.change_client(),
+            "sign-out" => {
+                pubky_revoke_grant_session("no session".into(), "bitkit.to".into())
+                    .await
+                    .unwrap_err();
+            }
+            _ => pubky_discard_prepared_grant_sign_up().unwrap(),
+        }
+        assert!(queued.await.unwrap());
+        looks(&world);
+
+        assert_eq!(signed_up(&world).await, plain, "{end}");
+    }
+    default_client().await;
+}
+
+/// The runtime may start on a sign-out only after the next sign-up or look
+/// ahead. The exported calls make their futures and then hand them to the
+/// runtime, so this holds them back.
+#[tokio::test]
+async fn a_sign_out_that_waits_for_the_runtime_drops_only_an_earlier_look_ahead() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let sign_out = || super::pubky_revoke_grant_session("no session".into(), "bitkit.to".into());
+
+    let world = World::start().await;
+    look_ahead(&world).await;
+    let queued = sign_out();
+    let sign_up = super::pubky_grant_sign_up(
+        hex::encode(world.user.secret()),
+        world.homeserver.z32(),
+        None,
+        "bitkit.to".into(),
+        pubky_app_profile_session_capabilities(),
+    );
+    queued.await.unwrap_err();
+    // Only the network has this one, so a look into the caches misses it.
+    let moved = record_of(&world.user, &pubky::Keypair::random().public_key().z32());
+    world.state.lock().unwrap().network_looks = Some((200, moved));
+
+    let refused = sign_up.await;
+
+    assert!(
+        matches!(refused, Err(PubkyError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert!(!world.requests().contains(&SIGN_UP.to_string()));
+
+    let plain = plain_sign_up().await;
+    let world = World::start().await;
+    let queued = sign_out();
+    look_ahead(&world).await;
+    queued.await.unwrap_err();
+
+    assert_eq!(signed_up(&world).await, short(&plain));
+    default_client().await;
+}
+
 #[tokio::test]
 async fn the_minute_begins_when_the_look_ahead_answers() {
     let _client = CLIENT_CONFIG.lock().await;
@@ -383,8 +497,8 @@ async fn a_sign_up_does_not_wait_for_a_look_ahead_that_nobody_wants() {
             "another identity" => other.clone(),
             _ => key(&world),
         };
-        let looked = tokio::spawn(pubky_prepare_grant_sign_up(looked_at));
-        a_look_hangs(&world).await;
+        let mut looked = tokio::spawn(pubky_prepare_grant_sign_up(looked_at));
+        a_look_hangs(&world, &mut looked).await;
         match end {
             "left" => pubky_discard_prepared_grant_sign_up().unwrap(),
             "dropped" => looked.abort(),
@@ -401,14 +515,44 @@ async fn a_sign_up_does_not_wait_for_a_look_ahead_that_nobody_wants() {
     default_client().await;
 }
 
+/// A sign-up that waits for its look, or that the runtime has not got to, when
+/// the user leaves and the next form looks ahead. It resumes only after that.
+#[tokio::test]
+async fn a_sign_up_leaves_the_answer_to_the_next_form() {
+    let key = || pubky::Keypair::random().public_key();
+    let own = key();
+    for (next, waits) in [
+        (own.clone(), true),
+        (own.clone(), false),
+        (key(), true),
+        (key(), false),
+    ] {
+        let prepared = Arc::new(PreparedSignUp::default());
+        let mut look = Box::pin(prepared.look(&own, std::future::pending::<Result<_, ()>>()));
+        timeout(Duration::ZERO, &mut look).await.unwrap_err();
+        let mut sign_up = Box::pin(prepared.take(&own));
+        if waits {
+            timeout(Duration::ZERO, &mut sign_up).await.unwrap_err();
+        }
+        prepared.discard();
+        let found = std::future::ready(Ok::<_, ()>(true));
+        assert!(prepared.look(&next, found).await.unwrap());
+
+        assert!(!sign_up.await);
+        assert!(prepared.take(&next).await);
+    }
+}
+
 #[tokio::test]
 async fn a_sign_up_goes_on_with_the_client_whose_look_it_takes() {
     let _client = CLIENT_CONFIG.lock().await;
     let held = Arc::new(Semaphore::new(0));
     let world = World::start().await;
     hold_looks(&world, &held);
+    // So that nothing follows its look into the caches.
+    world.refuse(SIGN_UP);
 
-    let (looked, _, ()) = tokio::join!(
+    let (looked, refused, ()) = tokio::join!(
         pubky_prepare_grant_sign_up(key(&world)),
         async {
             sleep(Duration::from_millis(100)).await;
@@ -425,8 +569,10 @@ async fn a_sign_up_goes_on_with_the_client_whose_look_it_takes() {
     );
 
     assert!(looked.unwrap());
-    // What the sign-in after it makes of the new client is not the look's.
-    assert!(world.requests().contains(&SIGN_UP.to_string()));
+    refused.unwrap_err();
+    assert_eq!(world.requests(), [SIGN_UP]);
+    // The caches of the look's client, not those of the new one.
+    assert_eq!(looks(&world), [CACHE, NETWORK, CACHE]);
     default_client().await;
 }
 
