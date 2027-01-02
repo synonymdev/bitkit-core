@@ -76,6 +76,8 @@ pub(super) struct Script {
     /// The request lines, without the query.
     requests: Vec<String>,
     pub(super) folder: Folder,
+    /// What [`FOLLOWS`] lists.
+    follows: Folder,
     /// Whether the homeserver takes the owner of a folder in the path, as newer
     /// ones do, and not in the `pubky-host` header.
     pub(super) path_addressed: bool,
@@ -95,7 +97,7 @@ impl Script {
     }
 }
 
-/// What [`FOLDER`] lists.
+/// What a folder of the homeserver lists.
 #[derive(Default)]
 pub(super) struct Folder {
     /// The entries in the homeserver's order, folders with their `/`. The
@@ -107,14 +109,14 @@ pub(super) struct Folder {
 }
 
 impl Folder {
-    /// The answer for a request with this query.
-    fn list(&self, user: &pubky::PublicKey, query: &str) -> (u16, Vec<u8>) {
+    /// The answer for a request to list the folder at `path` with this query.
+    fn list(&self, user: &pubky::PublicKey, path: &str, query: &str) -> (u16, Vec<u8>) {
         if self.entries.is_empty() {
             return (404, vec![]);
         }
         let query: HashMap<_, _> = url::form_urlencoded::parse(query.as_bytes()).collect();
         assert!(query.contains_key("shallow"));
-        let folder = format!("pubky://{}/priv/folder/", user.z32());
+        let folder = format!("pubky://{}{path}", user.z32());
         let after = query.get("cursor").filter(|_| !self.ignores_cursor);
         let after = after.map_or("", |cursor| cursor.strip_prefix(&folder).unwrap());
         let limit = query["limit"].parse().unwrap();
@@ -279,10 +281,16 @@ async fn serve(
             if !names_owner {
                 (400, vec![])
             } else if script.is_signed_in(&head) {
-                script.folder.list(&user, &query)
+                script.folder.list(&user, "/priv/folder/", &query)
             } else {
                 (401, vec![])
             }
+        }
+        FOLLOWS => {
+            let script = script.lock().unwrap();
+            script
+                .follows
+                .list(&user, "/pub/pubky.app/follows/", &query)
         }
         _ => (404, vec![]),
     };
@@ -796,6 +804,39 @@ async fn contacts_are_the_keys_in_the_follows_folder() {
             .unwrap(),
         keys
     );
+    default_client().await;
+}
+
+/// A longer list takes several pages, and a homeserver may give fewer entries
+/// than asked before the list ends. Past the limits it is an error, not a list
+/// that is cut short.
+#[tokio::test]
+async fn contacts_are_read_from_every_page_or_refused() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let homeserver = Homeserver::start(&[]).await;
+    for (follows, page, refusal) in [
+        (1_001, None, None),
+        (7, Some(3), None),
+        (10_000, None, None),
+        (10_001, None, Some("more than 10000 entries")),
+        (101, Some(1), Some("listing exceeded 100 pages")),
+    ] {
+        let keys: Vec<_> = (0..follows).map(|key| format!("{key:05}")).collect();
+        homeserver.script.lock().unwrap().follows = Folder {
+            entries: keys.clone(),
+            page,
+            ..Folder::default()
+        };
+        let read = super::fetch_pubky_contacts(homeserver.user.clone()).await;
+        match refusal {
+            None => assert!(read.unwrap() == keys, "{follows} follows"),
+            Some(refusal) => assert!(
+                matches!(&read, Err(PubkyError::FetchFailed { reason }) if reason.contains(refusal)),
+                "{follows} follows: {:?}",
+                read.map(|keys| keys.len())
+            ),
+        }
+    }
     default_client().await;
 }
 
