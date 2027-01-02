@@ -14,10 +14,12 @@ mod store;
 mod transport;
 mod types;
 
+pub(crate) use client::wipe;
 pub use client::{
     advance_swap, commit_route, provider_edges, restore_swaps, route_paykit_payment,
     send_wake_capability,
 };
+pub(crate) use dispatch::check_kept as dispatch_check_kept;
 pub use dispatch::{
     advance as dispatch_advance, check_contract as dispatch_check_contract,
     check_quote as dispatch_check_quote, lockup_sat as dispatch_lockup_sat,
@@ -25,5 +27,5 @@ pub use dispatch::{
     PubkySwapDispatchCost, PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapPayTo,
 };
 pub use errors::PubkySwapError;
-pub(crate) use store::init;
+pub(crate) use store::{check_kept, init, wipe_count};
 pub use types::*;

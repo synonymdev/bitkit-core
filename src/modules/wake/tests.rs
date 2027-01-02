@@ -2307,6 +2307,52 @@ async fn executor_maps_statuses_and_network_failures() {
 }
 
 #[tokio::test]
+async fn executor_stops_reading_an_endless_answer() {
+    use crate::http_body::tests::{endless_server, ends_early};
+
+    let url = endless_server(200).await;
+    let result = ends_early(wake_server_info(url)).await;
+    assert!(
+        matches!(result, Err(WakeError::InvalidResponse { .. })),
+        "{result:?}"
+    );
+
+    // A refusal keeps its status.
+    let url = endless_server(401).await;
+    let result = ends_early(wake_server_info(url)).await;
+    assert_eq!(
+        result,
+        Err(rejected(
+            401,
+            "unknown",
+            "the response carries no wake error body"
+        ))
+    );
+}
+
+/// The gateway lists ended grants too, and a device may have made many.
+#[tokio::test]
+async fn executor_reads_a_long_list_of_grants() {
+    let topics: Vec<_> = (0..16)
+        .map(|i| format!("paykit.{}{i:02}", "a".repeat(55)))
+        .collect();
+    let grant = serde_json::json!({
+        "id": GRANT_ID, "recipient": pk_identity(7), "topics": topics,
+        "per_hour": 6, "per_day": 24, "created_at": 1, "expires_at": 2,
+        "revoked_at": 1, "last_used_at": null, "sent_1h": 0, "sent_24h": 0,
+    });
+    let listed = serde_json::json!({ "grants": vec![grant; 2_000] }).to_string();
+    let (url, _server) = serve_once(200, listed.leak()).await;
+
+    let grants = wake_list_grants(url, DEVICE_SECRET.to_string())
+        .await
+        .unwrap();
+
+    assert_eq!(grants.len(), 2_000);
+    assert_eq!(grants[1_999].topics, topics);
+}
+
+#[tokio::test]
 async fn executor_sends_grants_and_peer_wakes() {
     let recipient = pk_identity(7);
     let (url, server) = serve_once(

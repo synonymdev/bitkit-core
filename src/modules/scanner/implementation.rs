@@ -1,7 +1,7 @@
 use super::errors::DecodingError;
 use super::types::*;
 use super::utils::*;
-use crate::lnurl::{create_async_client, is_lnurl_address};
+use crate::lnurl::{create_async_client, fetch_lnurl_response, is_lnurl_address};
 use async_trait::async_trait;
 use bitcoin::Network;
 use chrono::{DateTime, Utc};
@@ -299,8 +299,7 @@ impl Scanner {
                 let async_client =
                     create_async_client().map_err(|_| DecodingError::InvalidFormat)?;
 
-                let response = async_client
-                    .make_request(&*url)
+                let response = fetch_lnurl_response(&async_client, &url)
                     .await
                     .map_err(|_| DecodingError::InvalidFormat)?;
 
@@ -339,8 +338,7 @@ impl Scanner {
         // Handle other LNURL types
         let async_client = create_async_client().map_err(|_| DecodingError::InvalidFormat)?;
 
-        let response = async_client
-            .make_request(&lnurl.url)
+        let response = fetch_lnurl_response(&async_client, &lnurl.url)
             .await
             .map_err(|_| DecodingError::InvalidFormat)?;
 

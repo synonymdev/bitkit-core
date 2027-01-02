@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -16,7 +17,7 @@ const TIP: u32 = 1_000;
 const TIMEOUT: u32 = TIP + 144;
 const NOW_S: u64 = 1_700_000_100;
 
-fn address(byte: u8) -> String {
+pub(crate) fn address(byte: u8) -> String {
     let key = bitcoin::secp256k1::SecretKey::from_slice(&[byte; 32]).unwrap();
     let key = bitcoin::CompressedPublicKey(key.public_key(&Secp256k1::new()));
     Address::p2wpkh(&key, Network::Regtest).to_string()
@@ -568,14 +569,16 @@ fn the_claim_pays_only_the_payees_verified_output() {
 
 /// The chain a loopback Electrum server shows.
 #[derive(Default)]
-struct Chain {
-    tip: u32,
-    history: Vec<(i32, Transaction)>,
-    sent: Vec<String>,
-    refuse: bool,
+pub(crate) struct Chain {
+    pub(crate) tip: u32,
+    pub(crate) history: Vec<(i32, Transaction)>,
+    pub(crate) sent: Vec<String>,
+    pub(crate) refuse: bool,
+    /// Wipes the wallet once, when an advance asks for the tip: it has loaded its claim then.
+    pub(crate) wipe: bool,
 }
 
-fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
+pub(crate) fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("tcp://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -588,6 +591,9 @@ fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
                     let mut chain = chain.lock().unwrap();
                     let result = match call["method"].as_str().unwrap() {
                         "blockchain.headers.subscribe" => {
+                            if std::mem::take(&mut chain.wipe) {
+                                crate::modules::pubky_swaps::wipe().unwrap();
+                            }
                             json!({ "height": chain.tip, "hex": "00".repeat(80) })
                         }
                         "blockchain.scripthash.get_history" => chain
@@ -670,7 +676,7 @@ impl Wallet {
         payout: u8,
         facts: PubkySwapClaimFacts,
     ) -> Result<PubkySwapDispatchState, PubkySwapError> {
-        advance_blocking(&AdvanceRequest {
+        let request = AdvanceRequest {
             record: swap.record(),
             facts,
             pay_to: Some(pay_to()),
@@ -678,7 +684,8 @@ impl Wallet {
             electrum_url: self.electrum_url.clone(),
             mnemonic: SEED.into(),
             bip39_passphrase: None,
-        })
+        };
+        advance_blocking(&request, store::wipe_count())
     }
 
     /// The txid the next call asks the app to record.
@@ -822,6 +829,165 @@ fn a_claim_goes_out_unrecorded_only_while_the_dispatch_is_unreachable() {
         PubkySwapDispatchState::ClaimBroadcast { .. }
     ));
     assert_eq!(wallet.chain().sent.len(), 1);
+}
+
+/// A wipe during an advance: a claim that may go out still does, one that no record names stays
+/// unsent, and neither is written back.
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_wipe_during_an_advance_keeps_the_claim_going_and_the_store_empty() {
+    let offline = PubkySwapClaimFacts {
+        dispatch_unreachable: true,
+        ..Default::default()
+    };
+    for (named, facts, goes_out) in [
+        (true, held(), true),
+        (false, offline, true),
+        (false, Default::default(), false),
+    ] {
+        let mut swap = Swap::new();
+        let wallet = Wallet::new(&swap);
+        if named {
+            let txid = wallet.commits(&swap, 2);
+            swap.record["observed"] = json!({ "claim_txid": txid });
+        }
+        wallet.chain().wipe = true;
+        let state = wallet.try_advance(&swap, 2, facts);
+        if goes_out {
+            assert!(matches!(
+                state,
+                Ok(PubkySwapDispatchState::ClaimBroadcast { .. })
+            ));
+        } else {
+            refused(state, "the wallet was wiped");
+        }
+        assert_eq!(wallet.chain().sent.len(), usize::from(goes_out));
+        let left = std::fs::read_dir(store::dir().unwrap()).unwrap().count();
+        assert_eq!(left, 0);
+    }
+}
+
+/// Keeps every worker of the shared runtime busy, so a task handed to it waits until what this
+/// returns is dropped.
+fn busy_runtime() -> Vec<std::sync::mpsc::Sender<()>> {
+    let runtime = crate::ffi_guard::runtime().unwrap();
+    let (started, all_started) = std::sync::mpsc::channel();
+    let workers = 0..runtime.metrics().num_workers();
+    let release: Vec<_> = workers
+        .map(|_| {
+            let (release, released) = std::sync::mpsc::channel();
+            let started = started.clone();
+            runtime.spawn(async move {
+                started.send(()).unwrap();
+                let _ = released.recv();
+            });
+            release
+        })
+        .collect();
+    for _ in &release {
+        all_started.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    release
+}
+
+/// A wipe after the app's call and before the runtime gets to it. The call holds all it needs to
+/// sign the claim again, so it used to save it into the emptied store.
+#[tokio::test]
+#[serial_test::serial(pubky_swaps_store)]
+async fn a_call_made_before_a_wipe_and_run_after_it_saves_nothing() {
+    let swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    let call = crate::pubky_swaps_dispatch_advance(
+        swap.record(),
+        Default::default(),
+        Some(pay_to()),
+        address(2),
+        wallet.electrum_url.clone(),
+        SEED.into(),
+        None,
+    );
+    tokio::pin!(call);
+
+    let busy = busy_runtime();
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("the runtime was busy"),
+        _ = std::future::ready(()) => {}
+    }
+    crate::modules::pubky_swaps::wipe().unwrap();
+    drop(busy);
+
+    let state = tokio::time::timeout(Duration::from_secs(30), call).await;
+    refused(state.expect("still running"), "the wallet was wiped");
+    let left = std::fs::read_dir(store::dir().unwrap()).unwrap().count();
+    assert_eq!(left, 0);
+}
+
+/// Tells when the runtime is done with a call.
+struct Done(std::sync::mpsc::Sender<()>);
+
+impl std::task::Wake for Done {
+    fn wake(self: Arc<Self>) {
+        let _ = self.0.send(());
+    }
+}
+
+/// The app may get to a call's result only long after the runtime was done with it. The claim it is
+/// asked to record used to be gone by then, also after a wipe that failed on another file, or a
+/// later call had signed another in its place.
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_claim_deleted_before_the_app_gets_its_id_is_not_handed_out() {
+    use std::future::Future;
+    use std::task::{Context, Poll};
+
+    for (end, why) in [
+        ("none", ""),
+        ("wipe", "the wallet was wiped"),
+        ("failed wipe", "the swap's file was deleted"),
+        ("failed wipe and retry", "the swap's claim was replaced"),
+    ] {
+        let swap = Swap::new();
+        let wallet = Wallet::new(&swap);
+        let mut call = Box::pin(crate::pubky_swaps_dispatch_advance(
+            swap.record(),
+            Default::default(),
+            Some(pay_to()),
+            address(2),
+            wallet.electrum_url.clone(),
+            SEED.into(),
+            None,
+        ));
+        let (done, runtime_done) = std::sync::mpsc::channel();
+        let waker = std::task::Waker::from(Arc::new(Done(done)));
+        let mut context = Context::from_waker(&waker);
+        assert!(call.as_mut().poll(&mut context).is_pending());
+        runtime_done.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        let claim = SavedClaim::path(&swap.keys.payment_hash).unwrap();
+        assert!(claim.exists());
+        match end {
+            "wipe" => crate::modules::pubky_swaps::wipe().unwrap(),
+            "failed wipe" => std::fs::remove_file(&claim).unwrap(),
+            "failed wipe and retry" => {
+                std::fs::remove_file(&claim).unwrap();
+                wallet.commits(&swap, 5);
+            }
+            _ => {}
+        }
+
+        let Poll::Ready(state) = call.as_mut().poll(&mut context) else {
+            panic!("still running");
+        };
+        if end == "none" {
+            assert!(matches!(
+                state,
+                Ok(PubkySwapDispatchState::CommitClaim { .. })
+            ));
+        } else {
+            refused(state, why);
+        }
+    }
 }
 
 #[test]

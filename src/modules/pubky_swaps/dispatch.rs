@@ -35,7 +35,7 @@ use super::client::{
 };
 use super::errors::PubkySwapError;
 use super::keys::{self, SwapKeys};
-use super::store;
+use super::store::{self, WipeCount};
 use crate::ffi_guard::{lock_or_recover, run_blocking};
 
 const LIGHTNING: &str = "btc-lightning-bolt11";
@@ -791,9 +791,8 @@ struct SavedClaim {
 impl SavedClaim {
     /// The payment hash names the file: it is the wallet's own value, never the provider's.
     fn path(payment_hash: &[u8; 32]) -> Result<PathBuf, PubkySwapError> {
-        let dir = store::dir()?.join("dispatch");
-        std::fs::create_dir_all(&dir)?;
-        Ok(dir.join(format!("{}.json", hex::encode(payment_hash))))
+        let name = format!("{}.json", hex::encode(payment_hash));
+        Ok(store::dir()?.join("dispatch").join(name))
     }
 
     fn load(payment_hash: &[u8; 32]) -> Result<Option<Self>, PubkySwapError> {
@@ -804,8 +803,11 @@ impl SavedClaim {
         }
     }
 
-    fn save(&self, payment_hash: &[u8; 32]) -> Result<(), PubkySwapError> {
-        store::write_atomic(&Self::path(payment_hash)?, &serde_json::to_vec(self)?)
+    /// Saves it, unless the wallet was wiped since the advance `started`: then nothing is kept and
+    /// the advance goes on, so a claim that may go out still does.
+    fn save(&self, payment_hash: &[u8; 32], started: WipeCount) -> Result<(), PubkySwapError> {
+        let (path, bytes) = (Self::path(payment_hash)?, serde_json::to_vec(self)?);
+        started.or_wiped(store::write(&path, &bytes, started))
     }
 
     /// Whether `txid` is a claim this device signed and knows it never sent.
@@ -1002,6 +1004,7 @@ fn publish(
     saved: &mut SavedClaim,
     payment_hash: &[u8; 32],
     electrum_url: &str,
+    started: WipeCount,
 ) -> Result<PubkySwapDispatchState, PubkySwapError> {
     let txid = saved.txid.clone();
     let claim: Transaction = deserialize_hex(&saved.tx_hex).map_err(PubkySwapError::storage)?;
@@ -1015,7 +1018,7 @@ fn publish(
     let first_attempt = !saved.published;
     if first_attempt {
         saved.published = true;
-        saved.save(payment_hash)?;
+        saved.save(payment_hash, started)?;
     }
     match sender.transaction_broadcast(&claim) {
         Ok(_) => Ok(PubkySwapDispatchState::ClaimBroadcast { txid }),
@@ -1023,7 +1026,7 @@ fn publish(
             log::warn!("pubky swaps: claim broadcast failed, retrying on the next advance: {e}");
             if first_attempt && is_refusal(&e) {
                 saved.published = false;
-                saved.save(payment_hash)?;
+                saved.save(payment_hash, started)?;
             }
             Ok(PubkySwapDispatchState::ClaimPending { txid })
         }
@@ -1041,7 +1044,10 @@ pub struct AdvanceRequest {
     pub bip39_passphrase: Option<String>,
 }
 
-fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, PubkySwapError> {
+fn advance_blocking(
+    request: &AdvanceRequest,
+    started: WipeCount,
+) -> Result<PubkySwapDispatchState, PubkySwapError> {
     let record = Record::parse(&request.record)?;
     let quote = record.quote()?;
     let network = network_of(&quote)?;
@@ -1110,7 +1116,7 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
                     // Kept before the app writes this claim's txid over the other one's.
                     if standing.other_claim && !saved.other_claim {
                         saved.other_claim = true;
-                        saved.save(&payment_hash)?;
+                        saved.save(&payment_hash, started)?;
                     }
                     saved
                 }
@@ -1127,7 +1133,7 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
                             saved.unsent
                         }),
                     };
-                    claim.save(&payment_hash)?;
+                    claim.save(&payment_hash, started)?;
                     claim
                 }
             }
@@ -1136,22 +1142,49 @@ fn advance_blocking(request: &AdvanceRequest) -> Result<PubkySwapDispatchState, 
     let recorded = record.observed.as_ref().and_then(|o| o.claim_txid.as_ref());
     let committed = request.facts.claim_held && recorded == Some(&claim.txid);
     if !claim.published && !committed && !request.facts.dispatch_unreachable {
+        // No record may name a claim that a wipe kept from being saved. It was never sent.
+        started.check()?;
         return Ok(PubkySwapDispatchState::CommitClaim { txid: claim.txid });
     }
-    publish(&mut claim, &payment_hash, &request.electrum_url)
+    publish(&mut claim, &payment_hash, &request.electrum_url, started)
 }
 
 /// Finds a swap's lockup and claims it: first signs and saves the claim, then sends it once the
 /// record names it.
-pub async fn advance(request: AdvanceRequest) -> Result<PubkySwapDispatchState, PubkySwapError> {
+pub async fn advance(
+    request: AdvanceRequest,
+    started: WipeCount,
+) -> Result<PubkySwapDispatchState, PubkySwapError> {
     run_blocking(
         "swap advance",
-        move || advance_blocking(&request),
+        move || advance_blocking(&request, started),
         PubkySwapError::chain,
     )
     .await
 }
 
+/// Fails when a wipe deleted the claim that `state` asks the app to record, also when a later call
+/// signed another in its place: one the saved claim doesn't know would count as sent once recorded.
+/// The runtime may be done with an advance of `record` long before the app's call gets its result.
+pub(crate) fn check_kept(
+    record: &str,
+    state: &PubkySwapDispatchState,
+    started: WipeCount,
+) -> Result<(), PubkySwapError> {
+    let PubkySwapDispatchState::CommitClaim { txid } = state else {
+        return Ok(());
+    };
+    // The advance checked that it is the wallet's own, in the form its file is named by.
+    let name = format!("{}.json", Record::parse(record)?.commit()?.payment_hash);
+    let bytes = store::read_kept(&store::dir()?.join("dispatch").join(name), started)?;
+    let saved: SavedClaim = serde_json::from_slice(&bytes)?;
+    if saved.txid == *txid || saved.unsent.contains(txid) {
+        Ok(())
+    } else {
+        Err(PubkySwapError::storage("the swap's claim was replaced"))
+    }
+}
+
 #[cfg(test)]
 #[path = "dispatch_tests.rs"]
-mod tests;
+pub(crate) mod tests;
