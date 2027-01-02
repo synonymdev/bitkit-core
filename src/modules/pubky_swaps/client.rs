@@ -1497,6 +1497,22 @@ fn restored_record(
     })
 }
 
+/// The record an advance goes on with, from the one at its call and the one on file now. The two pay
+/// alike unless a wipe and a restore came between, as a restored swap pays the wallet: the claim
+/// then still pays whom it did at the call, unless the restored swap's own claim may be out already.
+fn keep_payee(at_call: SwapRecord, latest: SwapRecord) -> SwapRecord {
+    let pays_alike = latest.destination_address == at_call.destination_address
+        && latest.claim_fee_sat == at_call.claim_fee_sat;
+    if pays_alike || (latest.claim_published && latest.claim_tx_hex.is_some()) {
+        return latest;
+    }
+    SwapRecord {
+        // A claim the restored swap knows of has made the preimage public.
+        claim_listed: at_call.claim_listed || latest.claim_listed || latest.claim_published,
+        ..at_call
+    }
+}
+
 /// The swap is read at the call of this function too, not only at the returned future's turn: it
 /// may wait for the runtime or for another advance of the swap while a wipe deletes the record, and
 /// the claim of a paid swap must still go out.
@@ -1512,10 +1528,11 @@ pub fn advance_swap(
         move || {
             let lock = advancing_lock(&swap_id);
             let _advancing = lock_or_recover(&lock, ADVANCING_LOCK);
-            let record = match store::load(&swap_id) {
+            let record = match (store::load(&swap_id), at_call) {
                 // Only a wipe deletes a record. What another advance did since is on the chain.
-                Err(PubkySwapError::NotFound { .. }) => at_call?,
-                latest => latest?,
+                (Err(PubkySwapError::NotFound { .. }), at_call) => at_call?,
+                (Ok(latest), Ok(at_call)) => keep_payee(at_call, latest),
+                (latest, _) => latest?,
             };
             advance_blocking(record, started, &mnemonic, bip39_passphrase.as_deref())
         },
@@ -1951,6 +1968,60 @@ mod tests {
         ));
         assert_eq!(chain.lock().unwrap().sent.len(), 1);
         assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
+    }
+
+    /// A restore after the wipe puts the swap back with the wallet's own address, and a waiting
+    /// advance used to claim the contact's payment to it. Once the restored swap's claim went out,
+    /// no other may follow.
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn a_restore_before_a_queued_advance_runs_does_not_change_who_is_paid() {
+        for restored_claimed in [false, true] {
+            let (_base, chain, record) = claimable_swap();
+            let mut restored = record.clone();
+            restored.destination_address = super::super::dispatch::tests::address(2);
+            restored.claim_fee_sat += 100;
+            restored.delivered_sat -= 100;
+            let started = store::wipe_count();
+            let lock = advancing_lock(&record.swap_id);
+            let other = lock_or_recover(&lock, ADVANCING_LOCK);
+            let queued = tokio::spawn(advance_swap(
+                record.swap_id.clone(),
+                SEED.into(),
+                None,
+                started,
+            ));
+            wipe().unwrap();
+            store::create(&restored, store::wipe_count()).unwrap();
+            if restored_claimed {
+                advance_blocking(restored.clone(), store::wipe_count(), SEED, None).unwrap();
+            }
+            let on_file = || {
+                std::fs::read(
+                    store::dir()
+                        .unwrap()
+                        .join(format!("{}.json", record.swap_id)),
+                )
+            };
+            let before = on_file().unwrap();
+            drop(other);
+
+            queued.await.unwrap().unwrap();
+
+            let paid = if restored_claimed { &restored } else { &record };
+            let payee = parse_address(&paid.destination_address, paid.network).unwrap();
+            let sent = chain.lock().unwrap().sent.clone();
+            assert_eq!(sent.len(), 1 + usize::from(restored_claimed));
+            for claim in sent {
+                let claim: bitcoin::Transaction =
+                    bitcoin::consensus::encode::deserialize_hex(&claim).unwrap();
+                assert_eq!(claim.output.len(), 1);
+                assert_eq!(claim.output[0].script_pubkey, payee.script_pubkey());
+                assert_eq!(claim.output[0].value.to_sat(), paid.delivered_sat);
+            }
+            // The old wallet's call writes nothing into the restored swap.
+            assert_eq!(on_file().unwrap(), before);
+        }
     }
 
     /// A wipe that can't delete the files leaves the swap's record. A claim sent after it has to be

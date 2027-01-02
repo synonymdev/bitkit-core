@@ -1163,19 +1163,26 @@ pub async fn advance(
     .await
 }
 
-/// Fails when a wipe deleted the claim that `state` asks the app to record. The runtime may be done
-/// with an advance of `record` long before the app's call gets its result.
+/// Fails when a wipe deleted the claim that `state` asks the app to record, also when a later call
+/// signed another in its place: one the saved claim doesn't know would count as sent once recorded.
+/// The runtime may be done with an advance of `record` long before the app's call gets its result.
 pub(crate) fn check_kept(
     record: &str,
     state: &PubkySwapDispatchState,
     started: WipeCount,
 ) -> Result<(), PubkySwapError> {
-    if !matches!(state, PubkySwapDispatchState::CommitClaim { .. }) {
+    let PubkySwapDispatchState::CommitClaim { txid } = state else {
         return Ok(());
-    }
+    };
     // The advance checked that it is the wallet's own, in the form its file is named by.
     let name = format!("{}.json", Record::parse(record)?.commit()?.payment_hash);
-    store::check_file(&store::dir()?.join("dispatch").join(name), started)
+    let bytes = store::read_kept(&store::dir()?.join("dispatch").join(name), started)?;
+    let saved: SavedClaim = serde_json::from_slice(&bytes)?;
+    if saved.txid == *txid || saved.unsent.contains(txid) {
+        Ok(())
+    } else {
+        Err(PubkySwapError::storage("the swap's claim was replaced"))
+    }
 }
 
 #[cfg(test)]
