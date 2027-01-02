@@ -47,11 +47,15 @@ struct Absent {
     wall: SystemTime,
 }
 
-impl Absent {
-    fn is_fresh(&self) -> bool {
-        self.is_fresh_at(Instant::now(), SystemTime::now())
-    }
+/// What a sign-up found at its call.
+enum Claimed {
+    /// The answer there was, when it is about the sign-up's identity.
+    Answer(Option<Absent>),
+    /// The number and the end of a running look of that identity.
+    Running(u64, watch::Receiver<()>),
+}
 
+impl Absent {
     /// Whether both clocks say it came less than [`MAX_AGE`] before `now`.
     fn is_fresh_at(&self, now: Instant, wall_now: SystemTime) -> bool {
         now.saturating_duration_since(self.at) < MAX_AGE
@@ -126,33 +130,50 @@ impl PreparedSignUp {
     ///
     /// Only an answer there is, or a look that runs, at this call counts. One
     /// made for a later sign-up is left to that, however late this is polled.
+    /// Its age counts when this resolves, which may be long after the call.
     pub(super) fn take(self: &Arc<Self>, owner: &PublicKey) -> impl Future<Output = bool> {
+        self.take_by(owner, || (Instant::now(), SystemTime::now()))
+    }
+
+    /// [`Self::take`] by the two clocks that `now` reads.
+    fn take_by(
+        self: &Arc<Self>,
+        owner: &PublicKey,
+        now: impl Fn() -> (Instant, SystemTime),
+    ) -> impl Future<Output = bool> {
         let prepared = self.clone();
-        let (found, running) = self.claim(&owner.z32());
+        let claimed = self.claim(&owner.z32());
         async move {
-            let Some((number, mut ended)) = running else {
-                return found;
+            let absent = match claimed {
+                Claimed::Answer(absent) => absent,
+                Claimed::Running(number, mut ended) => {
+                    let _ = ended.changed().await;
+                    let mut kept = prepared.kept();
+                    if kept.latest == number {
+                        kept.absent.take()
+                    } else {
+                        None
+                    }
+                }
             };
-            let _ = ended.changed().await;
-            let mut kept = prepared.kept();
-            kept.latest == number && kept.absent.take().is_some_and(|absent| absent.is_fresh())
+            let (now, wall_now) = now();
+            absent.is_some_and(|absent| absent.is_fresh_at(now, wall_now))
         }
     }
 
-    /// Take the answer, and whether it is a fresh one about `owner`, or the
-    /// number and the end of a running look of `owner`. Ends any other look.
-    fn claim(&self, owner: &str) -> (bool, Option<(u64, watch::Receiver<()>)>) {
+    /// Take the answer, or find the running look of `owner`. Ends any other
+    /// look.
+    fn claim(&self, owner: &str) -> Claimed {
         let mut kept = self.kept();
         if let Some(look) = &kept.running {
             if look.owner == owner {
-                return (false, Some((kept.latest, look.ended.subscribe())));
+                return Claimed::Running(kept.latest, look.ended.subscribe());
             }
             kept.latest += 1;
             kept.running = None;
         }
         let absent = kept.absent.take();
-        let found = absent.is_some_and(|absent| absent.owner == owner && absent.is_fresh());
-        (found, None)
+        Claimed::Answer(absent.filter(|absent| absent.owner == owner))
     }
 
     /// Forget the answer and that of a running look, and end the waits for it.
@@ -180,6 +201,8 @@ impl PreparedSignUp {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
     /// On fixed clocks, so a slow run can't make the last fresh second old.
@@ -199,6 +222,27 @@ mod tests {
                 fresh,
                 "{age} s and {wall_age} s"
             );
+        }
+    }
+
+    /// The runtime may get to a sign-up only long after its call.
+    #[tokio::test]
+    async fn an_answer_that_gets_old_after_the_call_does_not_count() {
+        let owner = pubky::Keypair::random().public_key();
+        let (at, wall) = (Instant::now(), SystemTime::now());
+        let seconds = Duration::from_secs;
+        for (age, wall_age, counts) in [(59, 59, true), (60, 59, false), (59, 60, false)] {
+            let prepared = Arc::new(PreparedSignUp::default());
+            prepared.kept().absent = Some(Absent {
+                owner: owner.z32(),
+                at,
+                wall,
+            });
+            let clocks = Cell::new((at + seconds(58), wall + seconds(58)));
+            let taken = prepared.take_by(&owner, || clocks.get());
+            clocks.set((at + seconds(age), wall + seconds(wall_age)));
+
+            assert_eq!(taken.await, counts, "{age} s and {wall_age} s");
         }
     }
 }

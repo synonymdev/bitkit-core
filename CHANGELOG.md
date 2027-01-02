@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- A `pubky_grant_sign_up` that starts to run late no longer uses what `pubky_prepare_grant_sign_up` found once that is a minute old.
 - A `pubky_grant_sign_up` that the user left while it waited no longer takes what `pubky_prepare_grant_sign_up` found since for the next sign-up.
 - A `pubky_prepare_grant_sign_up`, `pubky_grant_sign_up` or `pubky_revoke_grant_session` that fails for its input, such as a malformed key, also drops what an earlier `pubky_prepare_grant_sign_up` found.
 - `pubky_prepare_grant_sign_up` counts from the call on: a discard, sign-out, wipe or client change that comes before the runtime starts its look no longer leaves an answer behind for the next sign-up.
