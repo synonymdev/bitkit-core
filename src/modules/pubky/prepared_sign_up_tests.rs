@@ -495,8 +495,10 @@ async fn a_sign_up_goes_on_with_the_client_whose_look_it_takes() {
     let held = Arc::new(Semaphore::new(0));
     let world = World::start().await;
     hold_looks(&world, &held);
+    // So that nothing follows its look into the caches.
+    world.refuse(SIGN_UP);
 
-    let (looked, _, ()) = tokio::join!(
+    let (looked, refused, ()) = tokio::join!(
         pubky_prepare_grant_sign_up(key(&world)),
         async {
             sleep(Duration::from_millis(100)).await;
@@ -513,8 +515,10 @@ async fn a_sign_up_goes_on_with_the_client_whose_look_it_takes() {
     );
 
     assert!(looked.unwrap());
-    // What the sign-in after it makes of the new client is not the look's.
-    assert!(world.requests().contains(&SIGN_UP.to_string()));
+    refused.unwrap_err();
+    assert_eq!(world.requests(), [SIGN_UP]);
+    // The caches of the look's client, not those of the new one.
+    assert_eq!(looks(&world), [CACHE, NETWORK, CACHE]);
     default_client().await;
 }
 
