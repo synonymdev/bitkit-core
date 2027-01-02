@@ -166,6 +166,16 @@ pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), Pubk
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
 }
 
+/// Fails unless the swap an operation saved is still on file.
+pub(crate) fn check_kept(swap_id: &str, started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
+    if dir()?.join(format!("{swap_id}.json")).try_exists()? {
+        Ok(())
+    } else {
+        Err(PubkySwapError::storage("the swap's record was deleted"))
+    }
+}
+
 /// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
 /// stays, since the apps wipe without opening the databases again. Links are deleted, not followed.
 /// What an operation started before this still writes is refused, unless the wipe fails: what it

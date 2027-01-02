@@ -765,7 +765,7 @@ pub async fn commit_route(
         created_at_unix: now_unix(),
     };
     store::create(&record, started)?;
-    lock_or_recover(&QUOTES, QUOTES_LOCK).remove(&quote_id);
+    finish_commit(&quote_id, &record.swap_id, started)?;
 
     Ok(PubkySwapRoutePayment {
         swap_id: record.swap_id,
@@ -777,6 +777,15 @@ pub async fn commit_route(
         timeout_block_height: accept.timeout_block_height,
         provider_takes_wake: takes_wake,
     })
+}
+
+/// Forgets the quote of a saved swap. Fails when a wipe has deleted the swap since, so the app gets
+/// no invoice to pay for a swap it could not claim.
+fn finish_commit(quote_id: &str, swap_id: &str, started: WipeCount) -> Result<(), PubkySwapError> {
+    // A wipe holds this lock to its end, so none is halfway here.
+    let mut quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
+    quotes.remove(quote_id);
+    store::check_kept(swap_id, started)
 }
 
 /// The `SwapWakeCapability` for `swap_id`, refused here when the provider would refuse it. Its
@@ -1796,6 +1805,29 @@ mod tests {
         assert!(quotes_to_add_to(started).is_err());
         assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
         assert!(quotes_to_add_to(store::wipe_count()).is_ok());
+    }
+
+    /// A commit whose swap a wipe deletes before the invoice is handed over, also when that wipe
+    /// failed on another file.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn a_commit_fails_once_its_swap_is_no_longer_on_file() {
+        let base = tempfile::tempdir().unwrap();
+        store::init(base.path().to_str().unwrap()).unwrap();
+        let snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
+        let record = restore(&snapshot).expect("restored");
+        let started = store::wipe_count();
+        let finish = || finish_commit("quote", &record.swap_id, started);
+
+        store::create(&record, started).unwrap();
+        finish().unwrap();
+        let file = format!("{}.json", record.swap_id);
+        std::fs::remove_file(store::dir().unwrap().join(file)).unwrap();
+        assert!(matches!(finish(), Err(PubkySwapError::Storage { .. })));
+
+        store::create(&record, started).unwrap();
+        wipe().unwrap();
+        assert!(matches!(finish(), Err(PubkySwapError::Storage { .. })));
     }
 
     /// A store with one swap, whose lockup is on a loopback chain and ready to be claimed.
