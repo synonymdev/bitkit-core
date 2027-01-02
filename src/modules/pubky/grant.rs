@@ -67,8 +67,10 @@ impl fmt::Debug for PubkyGrantSession {
 /// before the signup looks into the PKARR caches only, when they have no record
 /// of the identity either.
 ///
-/// What was looked up ahead is taken at the call and not at the returned
-/// future's first poll, which may come after the next look ahead.
+/// What was looked up ahead is taken at the call of this function and not at
+/// the returned future's first poll, which may come after the next look ahead.
+/// The exported function calls this one at its own first poll, before it hands
+/// the future to the runtime, so there that first poll is what counts.
 ///
 /// [`publish_pubky_profile`]: super::publish_pubky_profile
 pub fn pubky_grant_sign_up(
@@ -150,9 +152,11 @@ fn sign_up_inputs(
 /// sign-up for another identity before it. None of these keeps a sign-up
 /// waiting for this call.
 ///
-/// The look belongs to the client, and comes before or after those, as of the
-/// call and not of the returned future's first poll: a runtime may get to that
-/// only after the user left.
+/// The look belongs to the client. Whether it comes before or after those goes
+/// by the call of this function and not by the returned future's first poll: a
+/// runtime may get to that only after the user left. The exported function calls
+/// this one at its own first poll. A sign-out and a wipe count from their first
+/// poll too, a discard from its call.
 pub fn pubky_prepare_grant_sign_up(
     public_key: String,
 ) -> impl Future<Output = Result<bool, PubkyError>> {
