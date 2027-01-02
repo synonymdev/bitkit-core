@@ -262,6 +262,7 @@ pub async fn route_paykit_payment(
     network: bitcoin::Network,
     mnemonic: String,
     bip39_passphrase: Option<String>,
+    started: WipeCount,
 ) -> Result<PaykitRoute, PubkySwapError> {
     let service = match service_leg(&request, network)? {
         Ok(leg) => leg,
@@ -283,6 +284,7 @@ pub async fn route_paykit_payment(
                 network,
                 &mnemonic,
                 bip39_passphrase.as_deref(),
+                started,
             )
             .await
             {
@@ -337,6 +339,7 @@ async fn best_swap_route(
     network: bitcoin::Network,
     mnemonic: &str,
     bip39_passphrase: Option<&str>,
+    started: WipeCount,
 ) -> Result<Vec<(PubkySwapRouteQuote, u64)>, PubkySwapError> {
     // The claim is broadcast at one fee and only rebroadcast, never bumped: until it can be, a
     // claim stuck below the market could lose the whole debit, so mainnet takes no swap route.
@@ -344,7 +347,6 @@ async fn best_swap_route(
     if network == bitcoin::Network::Bitcoin {
         return Ok(vec![]);
     }
-    let started = store::wipe_count();
     let amount = request.amount.atomic;
     let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
     let destination = parse_address(&onchain.value, network)?.script_pubkey();
@@ -646,15 +648,14 @@ pub async fn commit_route(
     electrum_url: String,
     mnemonic: String,
     bip39_passphrase: Option<String>,
+    started: WipeCount,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
-    // Both under the lock a wipe holds too, so a quote found is from the wallet counted here.
-    let (cached, started) = {
-        let quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
-        (quotes.get(&quote_id).cloned(), store::wipe_count())
-    };
-    let cached = cached.ok_or_else(|| PubkySwapError::NotFound {
-        error_details: format!("quote {quote_id}"),
-    })?;
+    let cached = lock_or_recover(&QUOTES, QUOTES_LOCK)
+        .get(&quote_id)
+        .cloned()
+        .ok_or_else(|| PubkySwapError::NotFound {
+            error_details: format!("quote {quote_id}"),
+        })?;
     let CachedQuote {
         route,
         quote,
@@ -1175,8 +1176,8 @@ pub async fn restore_swaps(
     network: bitcoin::Network,
     mnemonic: String,
     bip39_passphrase: Option<String>,
+    started: WipeCount,
 ) -> Result<PubkySwapRestoreReport, PubkySwapError> {
-    let started = store::wipe_count();
     let payout_address = payout_address.trim().to_string();
     let payout = parse_address(&payout_address, network)?.script_pubkey();
     let claim_fee_sat = claim_fee(&payout, fee_rate_sat_vb)?;
@@ -1489,8 +1490,8 @@ pub async fn advance_swap(
     swap_id: String,
     mnemonic: String,
     bip39_passphrase: Option<String>,
+    started: WipeCount,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
-    let started = store::wipe_count();
     run_blocking(
         "swap advance",
         move || {
@@ -1836,7 +1837,14 @@ mod tests {
             }));
             record.electrum_url = electrum_server(chain.clone());
             store::create(&record, store::wipe_count()).unwrap();
-            let advance = || advance_swap(record.swap_id.clone(), SEED.into(), None);
+            let advance = || {
+                advance_swap(
+                    record.swap_id.clone(),
+                    SEED.into(),
+                    None,
+                    store::wipe_count(),
+                )
+            };
             if on_file {
                 chain.lock().unwrap().refuse = true;
                 advance().await.unwrap();
@@ -1916,7 +1924,13 @@ mod tests {
         poison(&QUOTES);
         let committed = tokio::time::timeout(
             TEST_WAIT,
-            commit_route("no such quote".into(), String::new(), SEED.into(), None),
+            commit_route(
+                "no such quote".into(),
+                String::new(),
+                SEED.into(),
+                None,
+                store::wipe_count(),
+            ),
         )
         .await
         .expect("commit_route answered in time");
@@ -1998,7 +2012,12 @@ mod tests {
         poison(&lock);
         let advanced = tokio::time::timeout(
             TEST_WAIT,
-            advance_swap(record.swap_id.clone(), SEED.into(), None),
+            advance_swap(
+                record.swap_id.clone(),
+                SEED.into(),
+                None,
+                store::wipe_count(),
+            ),
         )
         .await
         .expect("advance_swap answered in time");
@@ -2011,7 +2030,12 @@ mod tests {
 
         let missing = tokio::time::timeout(
             TEST_WAIT,
-            advance_swap("no such swap".into(), SEED.into(), None),
+            advance_swap(
+                "no such swap".into(),
+                SEED.into(),
+                None,
+                store::wipe_count(),
+            ),
         )
         .await
         .expect("advance_swap answered in time");
@@ -2113,9 +2137,15 @@ mod tests {
     }
 
     async fn route(request: PaykitRouteRequest) -> PaykitRoute {
-        route_paykit_payment(request, bitcoin::Network::Regtest, MNEMONIC.into(), None)
-            .await
-            .unwrap()
+        route_paykit_payment(
+            request,
+            bitcoin::Network::Regtest,
+            MNEMONIC.into(),
+            None,
+            store::wipe_count(),
+        )
+        .await
+        .unwrap()
     }
 
     #[tokio::test]
@@ -2151,8 +2181,14 @@ mod tests {
         let mut request = request(vec![leg.clone()]);
         request.contact_endpoints = vec![mainnet_contact];
         request.providers = vec!["pubky-provider".into()];
-        let route =
-            route_paykit_payment(request, bitcoin::Network::Bitcoin, MNEMONIC.into(), None).await;
+        let route = route_paykit_payment(
+            request,
+            bitcoin::Network::Bitcoin,
+            MNEMONIC.into(),
+            None,
+            store::wipe_count(),
+        )
+        .await;
         assert!(matches!(route, Ok(PaykitRoute::Service { leg: picked }) if picked == leg));
     }
 
@@ -2354,9 +2390,15 @@ mod live_tests {
             mode: None,
             service_legs: vec![],
         };
-        let route = route_paykit_payment(request, bitcoin::Network::Regtest, MNEMONIC.into(), None)
-            .await
-            .unwrap();
+        let route = route_paykit_payment(
+            request,
+            bitcoin::Network::Regtest,
+            MNEMONIC.into(),
+            None,
+            store::wipe_count(),
+        )
+        .await
+        .unwrap();
         let PaykitRoute::Swap { quote } = route else {
             panic!("expected a swap route, got {route:?}");
         };
@@ -2364,14 +2406,25 @@ mod live_tests {
         assert_eq!(quote.lock_sat, 20_000 + quote.claim_fee_sat);
         assert!(quote.debit_sat > quote.lock_sat);
 
-        let payment = commit_route(quote.quote_id.clone(), electrum, MNEMONIC.into(), None)
-            .await
-            .unwrap();
+        let payment = commit_route(
+            quote.quote_id.clone(),
+            electrum,
+            MNEMONIC.into(),
+            None,
+            store::wipe_count(),
+        )
+        .await
+        .unwrap();
         assert_eq!(payment.destination_address, destination);
         assert!(payment.invoice.starts_with("lnbcrt"), "{}", payment.invoice);
-        let status = advance_swap(payment.swap_id.clone(), MNEMONIC.into(), None)
-            .await
-            .unwrap();
+        let status = advance_swap(
+            payment.swap_id.clone(),
+            MNEMONIC.into(),
+            None,
+            store::wipe_count(),
+        )
+        .await
+        .unwrap();
         assert!(matches!(
             status.state,
             PubkySwapRouteState::AwaitingLockup { .. }
@@ -2398,9 +2451,14 @@ mod live_tests {
         let txid = loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             assert!(sh(&mine).wait().unwrap().success());
-            let status = advance_swap(payment.swap_id.clone(), MNEMONIC.into(), None)
-                .await
-                .unwrap();
+            let status = advance_swap(
+                payment.swap_id.clone(),
+                MNEMONIC.into(),
+                None,
+                store::wipe_count(),
+            )
+            .await
+            .unwrap();
             log::info!("{:?}", status.state);
             match status.state {
                 PubkySwapRouteState::Claimed { txid } => break txid,

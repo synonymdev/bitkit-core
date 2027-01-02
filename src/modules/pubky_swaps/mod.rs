@@ -26,5 +26,5 @@ pub use dispatch::{
     PubkySwapDispatchCost, PubkySwapDispatchKeys, PubkySwapDispatchState, PubkySwapPayTo,
 };
 pub use errors::PubkySwapError;
-pub(crate) use store::init;
+pub(crate) use store::{init, wipe_count};
 pub use types::*;

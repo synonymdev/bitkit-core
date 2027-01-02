@@ -1,6 +1,7 @@
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 
@@ -864,6 +865,62 @@ fn a_wipe_during_an_advance_keeps_the_claim_going_and_the_store_empty() {
         let left = std::fs::read_dir(store::dir().unwrap()).unwrap().count();
         assert_eq!(left, 0);
     }
+}
+
+/// Keeps every worker of the shared runtime busy, so a task handed to it waits until what this
+/// returns is dropped.
+fn busy_runtime() -> Vec<std::sync::mpsc::Sender<()>> {
+    let runtime = crate::ffi_guard::runtime().unwrap();
+    let (started, all_started) = std::sync::mpsc::channel();
+    let workers = 0..runtime.metrics().num_workers();
+    let release: Vec<_> = workers
+        .map(|_| {
+            let (release, released) = std::sync::mpsc::channel();
+            let started = started.clone();
+            runtime.spawn(async move {
+                started.send(()).unwrap();
+                let _ = released.recv();
+            });
+            release
+        })
+        .collect();
+    for _ in &release {
+        all_started.recv_timeout(Duration::from_secs(30)).unwrap();
+    }
+    release
+}
+
+/// A wipe after the app's call and before the runtime gets to it. The call holds all it needs to
+/// sign the claim again, so it used to save it into the emptied store.
+#[tokio::test]
+#[serial_test::serial(pubky_swaps_store)]
+async fn a_call_made_before_a_wipe_and_run_after_it_saves_nothing() {
+    let swap = Swap::new();
+    let wallet = Wallet::new(&swap);
+    let call = crate::pubky_swaps_dispatch_advance(
+        swap.record(),
+        Default::default(),
+        Some(pay_to()),
+        address(2),
+        wallet.electrum_url.clone(),
+        SEED.into(),
+        None,
+    );
+    tokio::pin!(call);
+
+    let busy = busy_runtime();
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("the runtime was busy"),
+        _ = std::future::ready(()) => {}
+    }
+    crate::modules::pubky_swaps::wipe().unwrap();
+    drop(busy);
+
+    let state = tokio::time::timeout(Duration::from_secs(30), call).await;
+    refused(state.expect("still running"), "the wallet was wiped");
+    let left = std::fs::read_dir(store::dir().unwrap()).unwrap().count();
+    assert_eq!(left, 0);
 }
 
 #[test]

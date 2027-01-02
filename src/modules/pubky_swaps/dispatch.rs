@@ -1151,8 +1151,10 @@ fn advance_blocking(
 
 /// Finds a swap's lockup and claims it: first signs and saves the claim, then sends it once the
 /// record names it.
-pub async fn advance(request: AdvanceRequest) -> Result<PubkySwapDispatchState, PubkySwapError> {
-    let started = store::wipe_count();
+pub async fn advance(
+    request: AdvanceRequest,
+    started: WipeCount,
+) -> Result<PubkySwapDispatchState, PubkySwapError> {
     run_blocking(
         "swap advance",
         move || advance_blocking(&request, started),

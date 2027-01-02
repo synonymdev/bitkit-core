@@ -3281,10 +3281,17 @@ pub async fn pubky_swaps_route_paykit_payment(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PaykitRoute, PubkySwapError> {
+    let started = pubky_swaps::wipe_count();
     run_on_runtime(
         async move {
-            pubky_swaps::route_paykit_payment(request, network.into(), mnemonic, bip39_passphrase)
-                .await
+            pubky_swaps::route_paykit_payment(
+                request,
+                network.into(),
+                mnemonic,
+                bip39_passphrase,
+                started,
+            )
+            .await
         },
         pubky_swaps_runtime_err,
     )
@@ -3300,9 +3307,11 @@ pub async fn pubky_swaps_commit_route(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
+    let started = pubky_swaps::wipe_count();
     run_on_runtime(
         async move {
-            pubky_swaps::commit_route(quote_id, electrum_url, mnemonic, bip39_passphrase).await
+            pubky_swaps::commit_route(quote_id, electrum_url, mnemonic, bip39_passphrase, started)
+                .await
         },
         pubky_swaps_runtime_err,
     )
@@ -3317,8 +3326,11 @@ pub async fn pubky_swaps_advance(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
+    let started = pubky_swaps::wipe_count();
     run_on_runtime(
-        async move { pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase).await },
+        async move {
+            pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase, started).await
+        },
         pubky_swaps_runtime_err,
     )
     .await
@@ -3376,6 +3388,7 @@ pub async fn pubky_swaps_restore(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRestoreReport, PubkySwapError> {
+    let started = pubky_swaps::wipe_count();
     run_on_runtime(
         async move {
             pubky_swaps::restore_swaps(
@@ -3387,6 +3400,7 @@ pub async fn pubky_swaps_restore(
                 network.into(),
                 mnemonic,
                 bip39_passphrase,
+                started,
             )
             .await
         },
@@ -3481,19 +3495,18 @@ pub async fn pubky_swaps_dispatch_advance(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapDispatchState, PubkySwapError> {
+    let started = pubky_swaps::wipe_count();
+    let request = pubky_swaps::AdvanceRequest {
+        record,
+        facts,
+        pay_to,
+        payout_address,
+        electrum_url,
+        mnemonic,
+        bip39_passphrase,
+    };
     run_on_runtime(
-        async move {
-            pubky_swaps::dispatch_advance(pubky_swaps::AdvanceRequest {
-                record,
-                facts,
-                pay_to,
-                payout_address,
-                electrum_url,
-                mnemonic,
-                bip39_passphrase,
-            })
-            .await
-        },
+        async move { pubky_swaps::dispatch_advance(request, started).await },
         pubky_swaps_runtime_err,
     )
     .await

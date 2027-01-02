@@ -27,9 +27,9 @@ static BASE: RwLock<Option<PathBuf>> = RwLock::new(None);
 static LOCK: Mutex<u64> = Mutex::new(0);
 const LOCK_NAME: &str = "pubky swaps store";
 
-/// The wipes before an operation started. An operation takes it before it reads anything of the
-/// wallet, and every write needs it: after a wipe the store refuses what the operation still has
-/// of the old wallet.
+/// The wipes before an operation started. An exported call takes it before it hands its work to the
+/// runtime, where a wipe may come first, and every write needs it: after a wipe the store refuses
+/// what the operation still has of the old wallet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct WipeCount(u64);
 
