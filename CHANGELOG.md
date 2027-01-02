@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `decode`, `get_lnurl_invoice`, `get_lnurl_invoice_for_pay_data` and `lnurl_auth` stop reading an LNURL server's answer at a size limit: 512 KiB for what the LNURL stands for, 64 KiB for the answer to a callback. A longer answer fails as an invalid one did before.
 - Pubky Swaps: a `pubky_swaps_advance`, `pubky_swaps_dispatch_advance`, `pubky_swaps_commit_route`, `pubky_swaps_restore` or route that is still running when `wipe_all_databases` runs no longer writes the old wallet's swap, saved claim or quote back. Its claim of a swap already paid for still goes out once. A commit, and a Dispatch claim that the swap's record does not name yet, fail with `PubkySwapError::Storage`, so no invoice is returned for a swap whose record is gone.
 - Pubky Swaps stops reading a provider's key authorization or delegation record at 4,096 bytes, the most it accepts, instead of taking a body of any size into memory first.
 - `wipe_all_databases` also deletes the Pubky Swaps records and saved claims under `<base>/pubky_swaps/`, finished or not, and forgets the quotes kept in memory, so a later wallet no longer finds them. The directory stays usable without another `init_db`. An unfinished swap over iroh is then only reachable through `pubky_swaps_restore`, which can recover its money only while the provider still has the swap, since the random index behind its keys is read back from the provider's list. A wipe that fails to delete the files is an error, and the swaps it left go on as before.

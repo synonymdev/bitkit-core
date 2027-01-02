@@ -1,8 +1,10 @@
 #[cfg(test)]
 mod tests {
+    use crate::http_body::tests::{endless_server, ends_early, server};
     use crate::lnurl::implementation::{
-        build_lnurl_pay_callback_url, create_channel_request_url, create_withdraw_callback_url,
-        get_lnurl_invoice_for_pay_data, lnurl_auth, validate_lnurl_pay_invoice,
+        build_lnurl_pay_callback_url, create_async_client, create_channel_request_url,
+        create_withdraw_callback_url, generate_invoice, get_lnurl_invoice_for_pay_data, lnurl_auth,
+        validate_lnurl_pay_invoice,
     };
     use crate::lnurl::{ChannelRequestParams, LnurlAuthParams, LnurlError, WithdrawCallbackParams};
     use crate::{DecodingError, LnurlPayData, Scanner};
@@ -571,5 +573,111 @@ mod tests {
         .await;
 
         assert!(matches!(result, Ok(Err(LnurlError::RequestFailed))));
+    }
+
+    fn pay_params(callback: &str, metadata: &str) -> String {
+        serde_json::json!({
+            "tag": "payRequest",
+            "callback": callback,
+            "minSendable": 1_000,
+            "maxSendable": 20_000_000,
+            "metadata": metadata,
+        })
+        .to_string()
+    }
+
+    /// LUD-06 allows an image of 136,536 characters in the metadata.
+    #[tokio::test]
+    async fn test_decode_takes_a_payee_with_the_largest_image() {
+        let metadata = serde_json::json!([
+            ["text/plain", "test payment"],
+            ["image/png;base64", "A".repeat(136_536)]
+        ])
+        .to_string();
+        let url = server(&pay_params("https://example.com/pay", &metadata)).await;
+
+        let decoded = Scanner::decode(LnUrl { url }.encode()).await;
+
+        assert!(
+            matches!(&decoded, Ok(Scanner::LnurlPay { data }) if data.metadata_str == metadata),
+            "{decoded:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_invoice_and_sign_in_answers_are_read() {
+        let client = create_async_client().unwrap();
+        let invoice = create_test_invoice(Some(TEST_AMOUNT_MSATS), TEST_METADATA, true);
+        let callback =
+            server(&serde_json::json!({ "pr": &invoice, "routes": [] }).to_string()).await;
+        let pay = lnurl::decode_ln_url_response(&pay_params(&callback, TEST_METADATA)).unwrap();
+        assert_eq!(
+            generate_invoice(&client, &pay, TEST_AMOUNT_MSATS / 1_000)
+                .await
+                .unwrap(),
+            invoice
+        );
+        let data = LnurlPayData {
+            callback,
+            ..test_pay_data()
+        };
+        assert_eq!(
+            get_lnurl_invoice_for_pay_data(data, TEST_AMOUNT_MSATS, None)
+                .await
+                .unwrap(),
+            invoice
+        );
+
+        for (answer, accepted) in [
+            (r#"{"status":"OK"}"#, true),
+            (r#"{"status":"ERROR","reason":"no"}"#, false),
+        ] {
+            let result = lnurl_auth(auth_params(server(answer).await)).await;
+            match result {
+                Ok(_) => assert!(accepted),
+                Err(e) => assert!(!accepted && matches!(e, LnurlError::AuthenticationFailed)),
+            }
+        }
+    }
+
+    fn auth_params(server: String) -> LnurlAuthParams {
+        LnurlAuthParams {
+            domain: "example.com".to_string(),
+            k1: "ab".repeat(32),
+            callback: format!("{server}/auth?tag=login"),
+            hashing_key: [7; 32],
+        }
+    }
+
+    /// Each request stops reading an answer that never ends, with the error of a bad answer.
+    #[tokio::test]
+    async fn test_endless_lnurl_answers_are_refused() {
+        let url = endless_server(200).await;
+
+        let decoded = ends_early(Scanner::decode(LnUrl { url: url.clone() }.encode())).await;
+        assert!(matches!(decoded, Err(DecodingError::InvalidFormat)));
+
+        let data = LnurlPayData {
+            callback: url.clone(),
+            ..test_pay_data()
+        };
+        let invoice = ends_early(get_lnurl_invoice_for_pay_data(
+            data,
+            TEST_AMOUNT_MSATS,
+            None,
+        ))
+        .await;
+        assert!(matches!(invoice, Err(LnurlError::InvalidResponse)));
+
+        let client = create_async_client().unwrap();
+        let pay = lnurl::decode_ln_url_response(&pay_params(&url, TEST_METADATA)).unwrap();
+        let invoice = ends_early(generate_invoice(&client, &pay, TEST_AMOUNT_MSATS / 1_000)).await;
+        assert!(matches!(
+            invoice,
+            Err(LnurlError::InvoiceCreationFailed { .. })
+        ));
+
+        let signed_in = ends_early(lnurl_auth(auth_params(url))).await;
+        assert!(matches!(signed_in, Err(LnurlError::RequestFailed)));
     }
 }

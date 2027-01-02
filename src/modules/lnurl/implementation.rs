@@ -1,3 +1,4 @@
+use crate::http_body::{read_body, BodyError};
 use crate::lnurl::{ChannelRequestParams, LnurlAuthParams, LnurlError, WithdrawCallbackParams};
 use crate::modules::scanner::LnurlPayData;
 use bitcoin::bip32::Xpriv;
@@ -5,7 +6,10 @@ use bitcoin::secp256k1::{Message, PublicKey, Secp256k1};
 use lightning_invoice::Bolt11Invoice;
 use lnurl::lightning_address::LightningAddress;
 use lnurl::lnurl::LnUrl;
-use lnurl::{get_derivation_path, AsyncClient, Builder, LnUrlResponse, Response};
+use lnurl::pay::{LnURLPayInvoice, PayResponse};
+use lnurl::{
+    decode_ln_url_response, get_derivation_path, AsyncClient, Builder, LnUrlResponse, Response,
+};
 use serde::Deserialize;
 use std::str::FromStr;
 use std::time::Duration;
@@ -13,6 +17,11 @@ use url::Url;
 
 /// How long an LNURL server may take to answer one request.
 const HTTP_TIMEOUT_SECS: u64 = 30;
+/// The most read of what an LNURL stands for. A payee's metadata may hold an image of up to
+/// 136,536 characters (LUD-06) beside its descriptions.
+const MAX_PARAMS_BYTES: usize = 512 * 1024;
+/// The most read of the answer to a callback: an invoice with its success action, or a status.
+const MAX_CALLBACK_BYTES: usize = 64 * 1024;
 
 #[derive(Deserialize)]
 struct LnurlPayCallbackResponse {
@@ -49,18 +58,15 @@ pub async fn get_lnurl_invoice_for_pay_data(
         .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
         .build()
         .map_err(|_| LnurlError::ClientCreationFailed)?;
-    let response = client
-        .get(callback_url)
-        .send()
+    let response = get(&client, callback_url)
         .await
-        .map_err(|_| LnurlError::RequestFailed)?
-        .error_for_status()
         .map_err(|_| LnurlError::RequestFailed)?;
 
-    let callback_response = response
-        .json::<LnurlPayCallbackResponse>()
+    let body = read_body(response, MAX_CALLBACK_BYTES)
         .await
         .map_err(|_| LnurlError::InvalidResponse)?;
+    let callback_response: LnurlPayCallbackResponse =
+        serde_json::from_slice(&body).map_err(|_| LnurlError::InvalidResponse)?;
     let pr = callback_response.pr.ok_or(LnurlError::InvalidResponse)?;
 
     validate_lnurl_pay_invoice(&pr, amount_msats)?;
@@ -79,18 +85,57 @@ pub(crate) fn create_async_client() -> Result<AsyncClient, LnurlError> {
         .map_err(|_| LnurlError::ClientCreationFailed)
 }
 
+async fn get(
+    client: &reqwest::Client,
+    url: impl reqwest::IntoUrl,
+) -> Result<reqwest::Response, reqwest::Error> {
+    client.get(url).send().await?.error_for_status()
+}
+
+/// What an LNURL stands for, as `AsyncClient::make_request` reads it, which has no size limit.
+pub(crate) async fn fetch_lnurl_response(
+    client: &AsyncClient,
+    url: &str,
+) -> Result<LnUrlResponse, LnurlError> {
+    let response = get(&client.client, url)
+        .await
+        .map_err(|_| LnurlError::RequestFailed)?;
+    let body = read_body(response, MAX_PARAMS_BYTES)
+        .await
+        .map_err(|_| LnurlError::RequestFailed)?;
+    decode_ln_url_response(&String::from_utf8_lossy(&body)).map_err(|_| LnurlError::RequestFailed)
+}
+
 async fn fetch_lnurl_pay_response(
     client: &AsyncClient,
     ln_addr: &LightningAddress,
 ) -> Result<LnUrlResponse, LnurlError> {
-    match client.make_request(&ln_addr.lnurlp_url()).await {
-        Ok(response @ LnUrlResponse::LnUrlPayResponse(_)) => Ok(response),
-        Ok(_) => Err(LnurlError::InvalidResponse),
-        Err(_) => Err(LnurlError::RequestFailed),
+    match fetch_lnurl_response(client, &ln_addr.lnurlp_url()).await? {
+        response @ LnUrlResponse::LnUrlPayResponse(_) => Ok(response),
+        _ => Err(LnurlError::InvalidResponse),
     }
 }
 
-async fn generate_invoice(
+/// The invoice of a payee's callback, as `AsyncClient::get_invoice` reads it, which has no size
+/// limit.
+async fn fetch_invoice(
+    client: &AsyncClient,
+    pay: &PayResponse,
+    amount_msats: u64,
+) -> Result<LnURLPayInvoice, lnurl::Error> {
+    let symbol = if pay.callback.contains('?') { "&" } else { "?" };
+    let url = format!("{}{}amount={}", pay.callback, symbol, amount_msats);
+    let response = get(&client.client, url).await?;
+    let body = read_body(response, MAX_CALLBACK_BYTES)
+        .await
+        .map_err(|e| match e {
+            BodyError::Read(e) => lnurl::Error::Reqwest(e),
+            e @ BodyError::TooLarge(_) => lnurl::Error::Other(e.to_string()),
+        })?;
+    Ok(serde_json::from_slice(&body)?)
+}
+
+pub(crate) async fn generate_invoice(
     client: &AsyncClient,
     pay_response: &LnUrlResponse,
     amount_satoshis: u64,
@@ -104,8 +149,7 @@ async fn generate_invoice(
 
     validate_amount_msats(amount_msats, pay.min_sendable, pay.max_sendable)?;
 
-    let invoice = client
-        .get_invoice(pay, amount_msats, None, None)
+    let invoice = fetch_invoice(client, pay, amount_msats)
         .await
         .map_err(|e| LnurlError::InvoiceCreationFailed {
             error_details: e.to_string(),
@@ -259,10 +303,16 @@ pub async fn lnurl_auth(params: LnurlAuthParams) -> Result<String, LnurlError> {
 
     let client = create_async_client()?;
 
-    let response = client
-        .lnurl_auth(lnurl, signature, public_key)
+    // As `AsyncClient::lnurl_auth` sends it, which reads the answer without a size limit.
+    let url = format!("{}&sig={}&key={}", lnurl.url, signature, public_key);
+    let response = get(&client.client, url)
         .await
         .map_err(|_| LnurlError::RequestFailed)?;
+    let body = read_body(response, MAX_CALLBACK_BYTES)
+        .await
+        .map_err(|_| LnurlError::RequestFailed)?;
+    let response: Response =
+        serde_json::from_slice(&body).map_err(|_| LnurlError::RequestFailed)?;
 
     match response {
         Response::Ok { .. } => Ok("Authentication successful".to_string()),

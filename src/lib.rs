@@ -22,6 +22,7 @@ fn init_android_logger() {
 }
 
 mod ffi_guard;
+mod http_body;
 mod modules;
 
 use once_cell::sync::OnceCell;
