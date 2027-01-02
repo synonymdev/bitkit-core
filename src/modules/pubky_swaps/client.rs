@@ -1500,10 +1500,12 @@ fn restored_record(
 /// The record an advance goes on with, from the one at its call and the one on file now. The two pay
 /// alike unless a wipe and a restore came between, as a restored swap pays the wallet: the claim
 /// then still pays whom it did at the call, unless the restored swap's own claim may be out already.
+/// A provider can list another payment under the same swap id: nothing of the two is joined then.
 fn keep_payee(at_call: SwapRecord, latest: SwapRecord) -> SwapRecord {
     let pays_alike = latest.destination_address == at_call.destination_address
         && latest.claim_fee_sat == at_call.claim_fee_sat;
-    if pays_alike || (latest.claim_published && latest.claim_tx_hex.is_some()) {
+    let same_payment = latest.key_index == at_call.key_index;
+    if !same_payment || pays_alike || (latest.claim_published && latest.claim_tx_hex.is_some()) {
         return latest;
     }
     SwapRecord {
@@ -2022,6 +2024,33 @@ mod tests {
             // The old wallet's call writes nothing into the restored swap.
             assert_eq!(on_file().unwrap(), before);
         }
+    }
+
+    /// A provider that reuses a swap id can have another payment restored under it. Its listed claim
+    /// says nothing of the first payment, whose preimage must stay private past its window.
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn another_payment_restored_under_the_id_does_not_lift_a_queued_advances_window() {
+        let (_base, chain, record) = claimable_swap();
+        chain.lock().unwrap().tip = record.accept.timeout_block_height - 1;
+        let mut restored = record.clone();
+        restored.key_index = hex::encode(keys::new_index());
+        restored.destination_address = super::super::dispatch::tests::address(2);
+        restored.claim_listed = true;
+        let queued = advance_swap(
+            record.swap_id.clone(),
+            SEED.into(),
+            None,
+            store::wipe_count(),
+        );
+        wipe().unwrap();
+        store::create(&restored, store::wipe_count()).unwrap();
+
+        let status = queued.await.unwrap();
+
+        assert!(chain.lock().unwrap().sent.is_empty());
+        let restored_hash = record_payment_hash(&restored, SEED, None).unwrap();
+        assert_eq!(status.payment_hash_hex, restored_hash);
     }
 
     /// A wipe that can't delete the files leaves the swap's record. A claim sent after it has to be
