@@ -7,6 +7,8 @@ mod grant;
 mod grant_request;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+pub(crate) use identity_tests::CLIENT_CONFIG;
 mod keys;
 mod lock;
 mod new_accounts;

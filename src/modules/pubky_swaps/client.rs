@@ -1768,6 +1768,8 @@ mod tests {
         // The app's own file beside Core's.
         let apps_file = base.path().join("app.json");
         std::fs::write(&apps_file, b"{}").unwrap();
+        // The wipe also drops what a sign-up looked up ahead, which other tests count on.
+        let _client = crate::modules::pubky::CLIENT_CONFIG.blocking_lock();
         // One swap nobody works on, and one in the middle of an advance.
         let busy = Uuid::new_v4().to_string();
         drop(advancing_lock(&old.swap_id));
