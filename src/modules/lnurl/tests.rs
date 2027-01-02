@@ -10,7 +10,9 @@ mod tests {
     use crate::{DecodingError, LnurlPayData, Scanner};
     use bitcoin::hashes::{sha256, Hash as _};
     use bitcoin::secp256k1::{Secp256k1, SecretKey};
-    use lightning_invoice::{Currency, InvoiceBuilder, PaymentSecret};
+    use lightning_invoice::{
+        Currency, InvoiceBuilder, PaymentSecret, RouteHint, RouteHintHop, RoutingFees,
+    };
     use lnurl::get_derivation_path;
     use lnurl::lnurl::LnUrl;
     use std::time::Duration;
@@ -20,6 +22,15 @@ mod tests {
     const TEST_AMOUNT_MSATS: u64 = 12_345_000;
 
     fn create_test_invoice(amount_msats: Option<u64>, metadata: &str, hashed: bool) -> String {
+        create_test_invoice_with_hints(amount_msats, metadata, hashed, 0)
+    }
+
+    fn create_test_invoice_with_hints(
+        amount_msats: Option<u64>,
+        metadata: &str,
+        hashed: bool,
+        hints: usize,
+    ) -> String {
         let secp = Secp256k1::new();
         let secret_key = SecretKey::from_slice(&[0xab; 32]).unwrap();
 
@@ -31,6 +42,19 @@ mod tests {
 
         if let Some(amount_msats) = amount_msats {
             builder = builder.amount_milli_satoshis(amount_msats);
+        }
+        for _ in 0..hints {
+            builder = builder.private_route(RouteHint(vec![RouteHintHop {
+                src_node_id: secret_key.public_key(&secp),
+                short_channel_id: 1,
+                fees: RoutingFees {
+                    base_msat: 0,
+                    proportional_millionths: 0,
+                },
+                cltv_expiry_delta: 0,
+                htlc_minimum_msat: None,
+                htlc_maximum_msat: None,
+            }]));
         }
 
         let builder = if hashed {
@@ -586,22 +610,36 @@ mod tests {
         .to_string()
     }
 
-    /// LUD-06 allows an image of 136,536 characters in the metadata.
+    /// `text` with every character as a JSON escape.
+    fn escaped(text: &str) -> String {
+        text.chars()
+            .map(|c| format!("\\u{:04x}", u32::from(c)))
+            .collect()
+    }
+
+    /// LUD-06 allows an image of 136,536 characters in the metadata. A server may escape them, in
+    /// the metadata and again in the answer around it.
     #[tokio::test]
     async fn test_decode_takes_a_payee_with_the_largest_image() {
-        let metadata = serde_json::json!([
-            ["text/plain", "test payment"],
-            ["image/png;base64", "A".repeat(136_536)]
-        ])
-        .to_string();
-        let url = server(&pay_params("https://example.com/pay", &metadata)).await;
+        let image = "A".repeat(136_536);
+        for image in [image.clone(), escaped(&image)] {
+            let metadata =
+                format!(r#"[["text/plain","test payment"],["image/png;base64","{image}"]]"#);
+            let plain = pay_params("https://example.com/pay", &metadata);
+            let all_escaped = pay_params("https://example.com/pay", "M")
+                .replace("\"M\"", &format!("\"{}\"", escaped(&metadata)));
+            for answer in [plain, all_escaped] {
+                let url = server(&answer).await;
 
-        let decoded = Scanner::decode(LnUrl { url }.encode()).await;
+                let decoded = Scanner::decode(LnUrl { url }.encode()).await;
 
-        assert!(
-            matches!(&decoded, Ok(Scanner::LnurlPay { data }) if data.metadata_str == metadata),
-            "{decoded:?}"
-        );
+                assert!(
+                    matches!(&decoded, Ok(Scanner::LnurlPay { data }) if data.metadata_str == metadata),
+                    "an answer of {} bytes",
+                    answer.len()
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -617,6 +655,18 @@ mod tests {
                 .unwrap(),
             invoice
         );
+        // An invoice close to the longest that is read, 7,089 characters, with an encrypted message
+        // of the largest size (LUD-10), all of it escaped.
+        let invoice =
+            create_test_invoice_with_hints(Some(TEST_AMOUNT_MSATS), TEST_METADATA, true, 78);
+        let callback = server(&format!(
+            r#"{{"pr":"{}","routes":[],"successAction":{{"tag":"aes","description":"{}","ciphertext":"{}","iv":"{}"}}}}"#,
+            escaped(&invoice),
+            escaped(&"d".repeat(144)),
+            escaped(&"c".repeat(4_096)),
+            escaped(&"i".repeat(24)),
+        ))
+        .await;
         let data = LnurlPayData {
             callback,
             ..test_pay_data()

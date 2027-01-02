@@ -18,10 +18,12 @@ use url::Url;
 /// How long an LNURL server may take to answer one request.
 const HTTP_TIMEOUT_SECS: u64 = 30;
 /// The most read of what an LNURL stands for. A payee's metadata may hold an image of up to
-/// 136,536 characters (LUD-06) beside its descriptions.
-const MAX_PARAMS_BYTES: usize = 512 * 1024;
-/// The most read of the answer to a callback: an invoice with its success action, or a status.
-const MAX_CALLBACK_BYTES: usize = 64 * 1024;
+/// 136,536 characters (LUD-06) beside its descriptions. It is JSON inside JSON, and either may
+/// write a character as six (`\u0041`), so one can take 36 bytes.
+const MAX_PARAMS_BYTES: usize = 6 * 1024 * 1024;
+/// The most read of the answer to a callback: an invoice with its success action, or a status,
+/// also with every character escaped.
+const MAX_CALLBACK_BYTES: usize = 512 * 1024;
 
 #[derive(Deserialize)]
 struct LnurlPayCallbackResponse {
