@@ -8,6 +8,8 @@ use super::errors::{describe, is_not_found, PubkyError};
 
 /// Hard cap for [`fetch_pubky_file_bounded`].
 pub const MAX_PUBKY_FILE_BYTES: u64 = 5 * 1024 * 1024;
+/// The most [`fetch_pubky_file`] reads: 100 MiB, the largest file pubky.app allows.
+const MAX_PUBKY_APP_FILE_BYTES: usize = pubky_app_specs::VALIDATION_LIMITS.max_blob_size_bytes;
 
 /// Convert a `pubky://` URI to its `https://_pubky.<z32>/…` transport URL.
 pub fn resolve_pubky_url(uri: String) -> Result<String, PubkyError> {
@@ -26,7 +28,7 @@ pub async fn fetch_pubky_file_string(uri: String) -> Result<String, PubkyError> 
 }
 
 /// Fetch a public resource from a `pubky://` URI and return its raw bytes, at
-/// most 5 MiB. A larger body fails with [`PubkyError::FetchFailed`].
+/// most 100 MiB. A larger body fails with [`PubkyError::FetchFailed`].
 pub async fn fetch_pubky_file(uri: String) -> Result<Vec<u8>, PubkyError> {
     let pubky = get_pubky()?;
 
@@ -38,7 +40,7 @@ pub async fn fetch_pubky_file(uri: String) -> Result<Vec<u8>, PubkyError> {
             reason: e.to_string(),
         })?;
 
-    read_found(response, MAX_PUBKY_FILE_BYTES as usize, "fetch Pubky file").await
+    read_found(response, MAX_PUBKY_APP_FILE_BYTES, "fetch Pubky file").await
 }
 
 /// Fetch a public `pubky://` file, refusing bodies over a byte limit.

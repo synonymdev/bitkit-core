@@ -760,7 +760,7 @@ const FOLLOWS: &str = "GET /pub/pubky.app/follows/";
 async fn the_calls_without_a_size_argument_refuse_a_body_that_is_too_long() {
     let _client = CLIENT_CONFIG.lock().await;
     for (line, most) in [
-        (PUBLIC_FILE, 5 * 1024 * 1024),
+        (PUBLIC_FILE, 100 * 1024 * 1024),
         (PROFILE, 256 * 1024),
         (FOLLOWS, 1_000 * 4_096),
     ] {
@@ -782,6 +782,20 @@ async fn the_calls_without_a_size_argument_refuse_a_body_that_is_too_long() {
             "{line}: {result:?}"
         );
     }
+    default_client().await;
+}
+
+/// A blob larger than the bounded read takes, which pubky.app allows.
+#[tokio::test]
+async fn a_large_public_file_is_read_whole() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let blob: &str = "a".repeat(6 * 1024 * 1024).leak();
+    let answers = [(PUBLIC_FILE, Answer::Body(blob)); 2];
+    let homeserver = Homeserver::start(&answers).await;
+    let bytes = super::fetch_pubky_file(homeserver.uri()).await.unwrap();
+    assert!(bytes == blob.as_bytes());
+    let text = super::fetch_pubky_file_string(homeserver.uri()).await;
+    assert!(text.unwrap() == blob);
     default_client().await;
 }
 
