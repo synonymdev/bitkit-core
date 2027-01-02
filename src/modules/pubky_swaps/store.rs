@@ -7,7 +7,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use serde::{Deserialize, Serialize};
 use swap_common::messages::{Quote, SwapAccept};
@@ -21,10 +21,50 @@ use crate::ffi_guard::lock_or_recover;
 /// Read and written through a poisoned lock too: the path is replaced in one assignment, so a
 /// panic elsewhere cannot leave it half-written.
 static BASE: RwLock<Option<PathBuf>> = RwLock::new(None);
-/// One write at a time. It guards no data, and `write_atomic` leaves either the old file or the
-/// new one, so a panic under it leaves nothing to repair and the next writer takes the lock over.
-static LOCK: Mutex<()> = Mutex::new(());
+/// One write at a time, with the number of wipes since the app started. `write_atomic` leaves
+/// either the old file or the new one, so a panic under it leaves nothing to repair and the next
+/// writer takes the lock over.
+static LOCK: Mutex<u64> = Mutex::new(0);
 const LOCK_NAME: &str = "pubky swaps store";
+
+/// The wipes before an operation started. An operation takes it before it reads anything of the
+/// wallet, and every write needs it: after a wipe the store refuses what the operation still has
+/// of the old wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WipeCount(u64);
+
+/// Waits for a wipe that is running, so an operation never starts with files it is deleting.
+pub(crate) fn wipe_count() -> WipeCount {
+    WipeCount(*lock_or_recover(&LOCK, LOCK_NAME))
+}
+
+impl WipeCount {
+    /// Fails when a wipe ran since.
+    pub(super) fn check(self) -> Result<(), PubkySwapError> {
+        self.lock().map(drop)
+    }
+
+    /// The write lock, for a write of the wallet the operation started with.
+    fn lock(self) -> Result<MutexGuard<'static, u64>, PubkySwapError> {
+        let wipes = lock_or_recover(&LOCK, LOCK_NAME);
+        if *wipes == self.0 {
+            Ok(wipes)
+        } else {
+            Err(PubkySwapError::storage("the wallet was wiped"))
+        }
+    }
+
+    /// `saved`, but a write that failed after a wipe counts as done. For the writes around a
+    /// claim's broadcast: there is no record left to keep, and the contact's payment must still
+    /// go out.
+    pub(super) fn or_wiped(self, saved: Result<(), PubkySwapError>) -> Result<(), PubkySwapError> {
+        if saved.is_err() && self.check().is_err() {
+            log::info!("pubky swaps: the wallet was wiped, going on with the claim unsaved");
+            return Ok(());
+        }
+        saved
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwapRecord {
@@ -85,7 +125,16 @@ pub(super) fn dir() -> Result<PathBuf, PubkySwapError> {
         .ok_or_else(|| PubkySwapError::storage("Database not initialized. Call init_db first."))
 }
 
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
+/// Writes a file of the store, whose folder is created if needed.
+pub(super) fn write(path: &Path, bytes: &[u8], started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    write_atomic(path, bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
     let tmp = path.with_extension("tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(bytes)?;
@@ -97,16 +146,16 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapErr
     Ok(())
 }
 
-pub(crate) fn save(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+pub(crate) fn save(record: &SwapRecord, started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
     let path = dir()?.join(format!("{}.json", record.swap_id));
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
 }
 
 /// Saves a new swap, refusing an id already on file: the provider names the id, so an acceptance
 /// that reused an earlier swap's would otherwise replace its contract, key index and saved claim.
-pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
     let path = dir()?.join(format!("{}.json", record.swap_id));
     if path.try_exists()? {
         return Err(PubkySwapError::storage(format!(
@@ -119,8 +168,10 @@ pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
 
 /// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
 /// stays, since the apps wipe without opening the databases again. Links are deleted, not followed.
+/// What an operation started before this still writes is refused.
 pub(super) fn wipe() -> Result<(), PubkySwapError> {
-    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+    let mut wipes = lock_or_recover(&LOCK, LOCK_NAME);
+    *wipes += 1;
     let dir = dir()?;
     match fs::remove_dir_all(&dir) {
         // A wipe that stopped before it put the directory back can be run again.

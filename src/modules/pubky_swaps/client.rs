@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::str::FromStr;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitcoin::{Address, OutPoint, ScriptBuf};
@@ -34,7 +34,7 @@ use super::claim;
 use super::errors::PubkySwapError;
 use super::keys;
 use super::router;
-use super::store::{self, SwapRecord};
+use super::store::{self, SwapRecord, WipeCount};
 use super::transport::{bare_pubky, DirectClient};
 use super::types::*;
 use crate::ffi_guard::{join_error_message, lock_or_recover, run_blocking};
@@ -344,6 +344,7 @@ async fn best_swap_route(
     if network == bitcoin::Network::Bitcoin {
         return Ok(vec![]);
     }
+    let started = store::wipe_count();
     let amount = request.amount.atomic;
     let lightning_spendable_sat = request.spendable("btc", paykit_route::LIGHTNING_RAIL);
     let destination = parse_address(&onchain.value, network)?.script_pubkey();
@@ -438,7 +439,7 @@ async fn best_swap_route(
     // Closing can take a while, and the quotes' margin would run down meanwhile.
     tokio::spawn(client.close());
 
-    let mut quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
+    let mut quotes = quotes_to_add_to(started)?;
     let now = now_unix();
     quotes.retain(|_, cached| !cached.quote.is_expired(now));
     let mut routes = vec![];
@@ -475,6 +476,15 @@ async fn best_swap_route(
         routes.push((route, eta_s));
     }
     Ok(routes)
+}
+
+/// The quotes `commit_route` takes, for the quotes of a route that `started` before any wipe.
+fn quotes_to_add_to(
+    started: WipeCount,
+) -> Result<MutexGuard<'static, HashMap<String, CachedQuote>>, PubkySwapError> {
+    let quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
+    started.check()?;
+    Ok(quotes)
 }
 
 /// Seconds of validity a quote must have left to count, so the wallet can still commit to it:
@@ -637,12 +647,14 @@ pub async fn commit_route(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRoutePayment, PubkySwapError> {
-    let cached = lock_or_recover(&QUOTES, QUOTES_LOCK)
-        .get(&quote_id)
-        .cloned()
-        .ok_or_else(|| PubkySwapError::NotFound {
-            error_details: format!("quote {quote_id}"),
-        })?;
+    // Both under the lock a wipe holds too, so a quote found is from the wallet counted here.
+    let (cached, started) = {
+        let quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
+        (quotes.get(&quote_id).cloned(), store::wipe_count())
+    };
+    let cached = cached.ok_or_else(|| PubkySwapError::NotFound {
+        error_details: format!("quote {quote_id}"),
+    })?;
     let CachedQuote {
         route,
         quote,
@@ -751,7 +763,7 @@ pub async fn commit_route(
         takes_wake,
         created_at_unix: now_unix(),
     };
-    store::create(&record)?;
+    store::create(&record, started)?;
     lock_or_recover(&QUOTES, QUOTES_LOCK).remove(&quote_id);
 
     Ok(PubkySwapRoutePayment {
@@ -868,8 +880,11 @@ fn status_of(
 /// Find the provider's lockup and, once it has its confirmations, claim it straight to the
 /// contact's address. Call again until it reports `Claimed`: until the claim confirms, each call
 /// checks it is still in the mempool and broadcasts it again if it dropped out.
+///
+/// A wallet wipe meanwhile does not stop the claim: it still goes out once, and nothing is saved.
 fn advance_blocking(
     mut record: SwapRecord,
+    started: WipeCount,
     mnemonic: &str,
     passphrase: Option<&str>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
@@ -911,7 +926,7 @@ fn advance_blocking(
                 record.claim_txid = Some(txid);
                 record.claim_published = true;
                 record.claim_seen = true;
-                store::save(&record)?;
+                started.or_wiped(store::save(&record, started))?;
             }
             state
         }
@@ -923,14 +938,26 @@ fn advance_blocking(
                 // The saved claim spends the lockup found now. A lockup the provider replaced
                 // after a reorganization has another outpoint, so the claim is built again.
                 Some(claim) if claim_spends(&claim, outpoint) => {
-                    publish_claim(&mut record, &claim)?
+                    publish_claim(&mut record, &claim, started)?
                 }
-                Some(_) => {
-                    claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?
-                }
+                Some(_) => claim_lockup(
+                    &mut record,
+                    outpoint,
+                    &redeem_script,
+                    &destination,
+                    &keys,
+                    started,
+                )?,
                 // A restored swap whose claim the provider listed holds no claim of its own. Its
                 // preimage may be public, so a claim of our own goes out whatever the window.
-                None => claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?,
+                None => claim_lockup(
+                    &mut record,
+                    outpoint,
+                    &redeem_script,
+                    &destination,
+                    &keys,
+                    started,
+                )?,
             }
             claim_state(&record, confirmations, required)
         }
@@ -938,7 +965,14 @@ fn advance_blocking(
             outpoint,
             confirmations,
         } => {
-            claim_lockup(&mut record, outpoint, &redeem_script, &destination, &keys)?;
+            claim_lockup(
+                &mut record,
+                outpoint,
+                &redeem_script,
+                &destination,
+                &keys,
+                started,
+            )?;
             claim_state(&record, confirmations, required)
         }
     };
@@ -975,6 +1009,7 @@ fn claim_lockup(
     redeem_script: &ScriptBuf,
     destination: &ScriptBuf,
     keys: &keys::SwapKeys,
+    started: WipeCount,
 ) -> Result<(), PubkySwapError> {
     let claim = build_claim_tx(
         outpoint,
@@ -991,15 +1026,19 @@ fn claim_lockup(
     // Saved before the broadcast, so a restart in between finds and sends the same claim.
     record.claim_txid = Some(txid);
     record.claim_tx_hex = Some(claim.clone());
-    store::save(record)?;
-    publish_claim(record, &claim)
+    started.or_wiped(store::save(record, started))?;
+    publish_claim(record, &claim, started)
 }
 
 /// Send a saved claim. It is recorded as published before it goes out: once a broadcast was
 /// attempted its preimage may have left the wallet, even if the reply is lost. Only an explicit
 /// refusal of the first attempt marks it private again, and a failure is only logged, so the app
 /// keeps polling and the next call sends it again.
-fn publish_claim(record: &mut SwapRecord, claim: &str) -> Result<(), PubkySwapError> {
+fn publish_claim(
+    record: &mut SwapRecord,
+    claim: &str,
+    started: WipeCount,
+) -> Result<(), PubkySwapError> {
     let claim = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(claim)
         .map_err(PubkySwapError::storage)?;
     // No automatic resend: a refusal must answer the one attempt this call made, not a retry that
@@ -1016,19 +1055,19 @@ fn publish_claim(record: &mut SwapRecord, claim: &str) -> Result<(), PubkySwapEr
     let first_attempt = !record.claim_published;
     if first_attempt {
         record.claim_published = true;
-        store::save(record)?;
+        started.or_wiped(store::save(record, started))?;
     }
     match sender.transaction_broadcast(&claim) {
         Ok(_) if !record.claim_seen => {
             record.claim_seen = true;
-            store::save(record)
+            started.or_wiped(store::save(record, started))
         }
         Ok(_) => Ok(()),
         Err(e) => {
             log::warn!("pubky swaps: claim broadcast failed, retrying on the next advance: {e}");
             if first_attempt && is_refusal(&e) {
                 record.claim_published = false;
-                store::save(record)?;
+                started.or_wiped(store::save(record, started))?;
             }
             Ok(())
         }
@@ -1063,7 +1102,9 @@ pub(super) fn advancing_lock(swap_id: &str) -> std::sync::Arc<Mutex<()>> {
 /// Deletes the swaps on file and forgets the quotes and swap ids kept in memory, for a wallet wipe.
 /// Unfinished swaps go too: their keys come from the seed, so only a restore of it claims them.
 pub(crate) fn wipe() -> Result<(), PubkySwapError> {
-    lock_or_recover(&QUOTES, QUOTES_LOCK).clear();
+    // Held until the store has counted the wipe, so no quote of the old wallet is added after it.
+    let mut quotes = lock_or_recover(&QUOTES, QUOTES_LOCK);
+    quotes.clear();
     // A lock an advance still holds stays, so a later advance of that swap waits for it.
     lock_or_recover(&ADVANCING, "pubky swaps advance list")
         .retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
@@ -1090,6 +1131,7 @@ async fn next_joined<T: 'static>(tasks: &mut tokio::task::JoinSet<T>, what: &str
 fn promote_listed_claim(
     snapshot: &SwapStatusSnapshot,
     wallet: &Restoring,
+    started: WipeCount,
 ) -> Result<(), PubkySwapError> {
     let hash = snapshot.payment_hash_hex.to_lowercase();
     let settled = wallet
@@ -1110,7 +1152,7 @@ fn promote_listed_claim(
         return Ok(());
     }
     record.claim_listed = true;
-    store::save(&record)
+    store::save(&record, started)
 }
 
 /// Rebuild the records of reverse swaps this wallet started, for a wallet restored from its seed:
@@ -1134,6 +1176,7 @@ pub async fn restore_swaps(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRestoreReport, PubkySwapError> {
+    let started = store::wipe_count();
     let payout_address = payout_address.trim().to_string();
     let payout = parse_address(&payout_address, network)?.script_pubkey();
     let claim_fee_sat = claim_fee(&payout, fee_rate_sat_vb)?;
@@ -1201,7 +1244,7 @@ pub async fn restore_swaps(
             let swap_id = snapshot.accept.swap_id.to_string();
             match store::load(&swap_id) {
                 Ok(_) => {
-                    if let Err(e) = promote_listed_claim(&snapshot, &wallet) {
+                    if let Err(e) = promote_listed_claim(&snapshot, &wallet, started) {
                         log::warn!("pubky swaps: could not update swap {swap_id}: {e}");
                     }
                     report.known.push(swap_id);
@@ -1225,7 +1268,7 @@ pub async fn restore_swaps(
                 continue;
             }
             // One swap that cannot be saved must not cost the user the others.
-            if let Err(e) = store::create(&record) {
+            if let Err(e) = store::create(&record, started) {
                 log::warn!("pubky swaps: could not save restored swap {swap_id}: {e}");
                 continue;
             }
@@ -1447,13 +1490,14 @@ pub async fn advance_swap(
     mnemonic: String,
     bip39_passphrase: Option<String>,
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
+    let started = store::wipe_count();
     run_blocking(
         "swap advance",
         move || {
             let lock = advancing_lock(&swap_id);
             let _advancing = lock_or_recover(&lock, ADVANCING_LOCK);
             let record = store::load(&swap_id)?;
-            advance_blocking(record, &mnemonic, bip39_passphrase.as_deref())
+            advance_blocking(record, started, &mnemonic, bip39_passphrase.as_deref())
         },
         PubkySwapError::chain,
     )
@@ -1678,13 +1722,13 @@ mod tests {
         store::init(dir.to_str().unwrap()).unwrap();
         let snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
         let first = restore(&snapshot).expect("restored");
-        store::create(&first).unwrap();
+        store::create(&first, store::wipe_count()).unwrap();
         // A provider's acceptance names the swap id, so a later one may reuse an earlier swap's.
         let mut second = first.clone();
         second.key_index = hex::encode(keys::new_index());
         second.destination_address = PAYOUT.to_string();
 
-        assert!(store::create(&second).is_err());
+        assert!(store::create(&second, store::wipe_count()).is_err());
         assert_eq!(
             store::load(&first.swap_id).unwrap().key_index,
             first.key_index
@@ -1706,7 +1750,7 @@ mod tests {
             .expect("restored")
         };
         let old = swap();
-        store::create(&old).unwrap();
+        store::create(&old, store::wipe_count()).unwrap();
         let dispatch = store::dir().unwrap().join("dispatch");
         std::fs::create_dir_all(&dispatch).unwrap();
         std::fs::write(dispatch.join("claim.json"), b"{}").unwrap();
@@ -1728,9 +1772,89 @@ mod tests {
         assert!(!lock_or_recover(&ADVANCING, "test").contains_key(&old.swap_id));
         assert!(std::sync::Arc::ptr_eq(&held, &advancing_lock(&busy)));
         let new = swap();
-        store::create(&new).unwrap();
+        store::create(&new, store::wipe_count()).unwrap();
         assert_eq!(store::list().unwrap().len(), 1);
         assert_eq!(store::load(&new.swap_id).unwrap().key_index, new.key_index);
+    }
+
+    /// An operation that outlives a wipe used to write the old wallet's swap back.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn nothing_started_before_a_wipe_is_kept_after_it() {
+        let base = tempfile::tempdir().unwrap();
+        store::init(base.path().to_str().unwrap()).unwrap();
+        let snapshot = listed_swap(SEED, Some(keys::owner_ref(&keys::new_index())));
+        let started = store::wipe_count();
+        store::create(&restore(&snapshot).expect("restored"), started).unwrap();
+        let record = store::load(&snapshot.accept.swap_id.to_string()).unwrap();
+
+        wipe().unwrap();
+
+        assert!(store::save(&record, started).is_err());
+        assert!(store::create(&record, started).is_err());
+        assert!(quotes_to_add_to(started).is_err());
+        assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
+        assert!(quotes_to_add_to(store::wipe_count()).is_ok());
+    }
+
+    /// The lockup is paid for, so the contact still gets the payment: a claim signed now and one
+    /// that was on file both go out when the wallet is wiped in the middle of the advance.
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn a_wipe_during_an_advance_does_not_stop_its_claim() {
+        use super::super::dispatch::tests::{electrum_server, Chain};
+        use bitcoin::{absolute::LockTime, transaction::Version, Amount, TxIn, TxOut};
+
+        for on_file in [false, true] {
+            let base = tempfile::tempdir().unwrap();
+            store::init(base.path().to_str().unwrap()).unwrap();
+            let mut record = restore(&listed_swap(
+                SEED,
+                Some(keys::owner_ref(&keys::new_index())),
+            ))
+            .expect("restored");
+            let keys = record_keys(&record, SEED, None).unwrap();
+            let script = build_htlc_script(
+                &keys.payment_hash,
+                &keys.claim_pubkey,
+                &record.accept.provider_pubkey_hex.parse().unwrap(),
+                record.accept.timeout_block_height,
+            );
+            let lockup = bitcoin::Transaction {
+                version: Version::TWO,
+                lock_time: LockTime::ZERO,
+                input: vec![TxIn::default()],
+                output: vec![TxOut {
+                    value: Amount::from_sat(record.accept.onchain_amount_sat),
+                    script_pubkey: ScriptBuf::new_p2wsh(&script.wscript_hash()),
+                }],
+            };
+            let chain = std::sync::Arc::new(Mutex::new(Chain {
+                tip: 1_000,
+                history: vec![(990, lockup)],
+                ..Default::default()
+            }));
+            record.electrum_url = electrum_server(chain.clone());
+            store::create(&record, store::wipe_count()).unwrap();
+            let advance = || advance_swap(record.swap_id.clone(), SEED.into(), None);
+            if on_file {
+                chain.lock().unwrap().refuse = true;
+                advance().await.unwrap();
+                let saved = store::load(&record.swap_id).unwrap();
+                assert!(saved.claim_tx_hex.is_some() && !saved.claim_published);
+                chain.lock().unwrap().refuse = false;
+            }
+
+            chain.lock().unwrap().wipe = true;
+            let status = advance().await.unwrap();
+
+            assert!(matches!(
+                status.state,
+                PubkySwapRouteState::ClaimBroadcast { .. }
+            ));
+            assert_eq!(chain.lock().unwrap().sent.len(), 1);
+            assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
+        }
     }
 
     #[test]
@@ -1743,7 +1867,7 @@ mod tests {
         // Restored while the payment was in flight.
         let record = restore(&snapshot).expect("restored");
         assert!(!record.claim_listed);
-        store::save(&record).unwrap();
+        store::save(&record, store::wipe_count()).unwrap();
         let wallet = |settled| {
             HashMap::from([(
                 snapshot.payment_hash_hex.clone(),
@@ -1764,10 +1888,10 @@ mod tests {
             paid,
         };
         let pending = wallet(false);
-        promote_listed_claim(&snapshot, &restoring(&pending)).unwrap();
+        promote_listed_claim(&snapshot, &restoring(&pending), store::wipe_count()).unwrap();
         assert!(!store::load(&record.swap_id).unwrap().claim_listed);
         let settled = wallet(true);
-        promote_listed_claim(&snapshot, &restoring(&settled)).unwrap();
+        promote_listed_claim(&snapshot, &restoring(&settled), store::wipe_count()).unwrap();
         assert!(store::load(&record.swap_id).unwrap().claim_listed);
     }
 
@@ -1819,12 +1943,12 @@ mod tests {
         .expect("restored");
 
         store::poison_write_lock();
-        store::create(&record).unwrap();
+        store::create(&record, store::wipe_count()).unwrap();
         assert!(!store::load(&record.swap_id).unwrap().claim_listed);
 
         record.claim_listed = true;
         store::poison_write_lock();
-        store::save(&record).unwrap();
+        store::save(&record, store::wipe_count()).unwrap();
         assert!(store::load(&record.swap_id).unwrap().claim_listed);
     }
 
@@ -1840,7 +1964,7 @@ mod tests {
         let mut record = restore(&snapshot).expect("restored");
         // Nothing listens here, so the advance below fails at the chain whatever runs locally.
         record.electrum_url = REFUSED_ELECTRUM.into();
-        store::save(&record).unwrap();
+        store::save(&record, store::wipe_count()).unwrap();
 
         let lock = advancing_lock(&record.swap_id);
         poison(&lock);
@@ -1865,7 +1989,7 @@ mod tests {
             passphrase: None,
             paid: &paid,
         };
-        promote_listed_claim(&snapshot, &wallet).unwrap();
+        promote_listed_claim(&snapshot, &wallet, store::wipe_count()).unwrap();
         assert!(store::load(&record.swap_id).unwrap().claim_listed);
         assert!(!lock.is_poisoned() && !ADVANCING.is_poisoned());
 

@@ -568,14 +568,16 @@ fn the_claim_pays_only_the_payees_verified_output() {
 
 /// The chain a loopback Electrum server shows.
 #[derive(Default)]
-struct Chain {
-    tip: u32,
-    history: Vec<(i32, Transaction)>,
-    sent: Vec<String>,
-    refuse: bool,
+pub(crate) struct Chain {
+    pub(crate) tip: u32,
+    pub(crate) history: Vec<(i32, Transaction)>,
+    pub(crate) sent: Vec<String>,
+    pub(crate) refuse: bool,
+    /// Wipes the wallet once, when an advance asks for the tip: it has loaded its claim then.
+    pub(crate) wipe: bool,
 }
 
-fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
+pub(crate) fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("tcp://{}", listener.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -588,6 +590,9 @@ fn electrum_server(chain: Arc<Mutex<Chain>>) -> String {
                     let mut chain = chain.lock().unwrap();
                     let result = match call["method"].as_str().unwrap() {
                         "blockchain.headers.subscribe" => {
+                            if std::mem::take(&mut chain.wipe) {
+                                crate::modules::pubky_swaps::wipe().unwrap();
+                            }
                             json!({ "height": chain.tip, "hex": "00".repeat(80) })
                         }
                         "blockchain.scripthash.get_history" => chain
@@ -670,7 +675,7 @@ impl Wallet {
         payout: u8,
         facts: PubkySwapClaimFacts,
     ) -> Result<PubkySwapDispatchState, PubkySwapError> {
-        advance_blocking(&AdvanceRequest {
+        let request = AdvanceRequest {
             record: swap.record(),
             facts,
             pay_to: Some(pay_to()),
@@ -678,7 +683,8 @@ impl Wallet {
             electrum_url: self.electrum_url.clone(),
             mnemonic: SEED.into(),
             bip39_passphrase: None,
-        })
+        };
+        advance_blocking(&request, store::wipe_count())
     }
 
     /// The txid the next call asks the app to record.
@@ -822,6 +828,42 @@ fn a_claim_goes_out_unrecorded_only_while_the_dispatch_is_unreachable() {
         PubkySwapDispatchState::ClaimBroadcast { .. }
     ));
     assert_eq!(wallet.chain().sent.len(), 1);
+}
+
+/// A wipe during an advance: a claim that may go out still does, one that no record names stays
+/// unsent, and neither is written back.
+#[test]
+#[serial_test::serial(pubky_swaps_store)]
+fn a_wipe_during_an_advance_keeps_the_claim_going_and_the_store_empty() {
+    let offline = PubkySwapClaimFacts {
+        dispatch_unreachable: true,
+        ..Default::default()
+    };
+    for (named, facts, goes_out) in [
+        (true, held(), true),
+        (false, offline, true),
+        (false, Default::default(), false),
+    ] {
+        let mut swap = Swap::new();
+        let wallet = Wallet::new(&swap);
+        if named {
+            let txid = wallet.commits(&swap, 2);
+            swap.record["observed"] = json!({ "claim_txid": txid });
+        }
+        wallet.chain().wipe = true;
+        let state = wallet.try_advance(&swap, 2, facts);
+        if goes_out {
+            assert!(matches!(
+                state,
+                Ok(PubkySwapDispatchState::ClaimBroadcast { .. })
+            ));
+        } else {
+            refused(state, "the wallet was wiped");
+        }
+        assert_eq!(wallet.chain().sent.len(), usize::from(goes_out));
+        let left = std::fs::read_dir(store::dir().unwrap()).unwrap().count();
+        assert_eq!(left, 0);
+    }
 }
 
 #[test]
