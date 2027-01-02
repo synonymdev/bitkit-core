@@ -5,6 +5,7 @@
 //! Here they travel over iroh `direct/1`, which §13.1 allows for the same payloads.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::str::FromStr;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1496,23 +1497,30 @@ fn restored_record(
     })
 }
 
-pub async fn advance_swap(
+/// The swap is read at the call of this function too, not only at the returned future's turn: it
+/// may wait for the runtime or for another advance of the swap while a wipe deletes the record, and
+/// the claim of a paid swap must still go out.
+pub fn advance_swap(
     swap_id: String,
     mnemonic: String,
     bip39_passphrase: Option<String>,
     started: WipeCount,
-) -> Result<PubkySwapRouteStatus, PubkySwapError> {
+) -> impl Future<Output = Result<PubkySwapRouteStatus, PubkySwapError>> {
+    let at_call = store::load(&swap_id);
     run_blocking(
         "swap advance",
         move || {
             let lock = advancing_lock(&swap_id);
             let _advancing = lock_or_recover(&lock, ADVANCING_LOCK);
-            let record = store::load(&swap_id)?;
+            let record = match store::load(&swap_id) {
+                // Only a wipe deletes a record. What another advance did since is on the chain.
+                Err(PubkySwapError::NotFound { .. }) => at_call?,
+                latest => latest?,
+            };
             advance_blocking(record, started, &mnemonic, bip39_passphrase.as_deref())
         },
         PubkySwapError::chain,
     )
-    .await
 }
 
 #[cfg(test)]
@@ -1915,6 +1923,34 @@ mod tests {
             assert_eq!(chain.lock().unwrap().sent.len(), 1);
             assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
         }
+    }
+
+    /// An advance that waited, for the runtime or another advance of its swap, used to find no record
+    /// after a wipe and never claimed the lockup.
+    #[tokio::test]
+    #[serial_test::serial(pubky_swaps_store)]
+    async fn a_wipe_before_a_queued_advance_runs_does_not_stop_its_claim() {
+        let (_base, chain, record) = claimable_swap();
+        let started = store::wipe_count();
+        let lock = advancing_lock(&record.swap_id);
+        let other = lock_or_recover(&lock, ADVANCING_LOCK);
+        let queued = tokio::spawn(advance_swap(
+            record.swap_id.clone(),
+            SEED.into(),
+            None,
+            started,
+        ));
+        wipe().unwrap();
+        drop(other);
+
+        let status = queued.await.unwrap().unwrap();
+
+        assert!(matches!(
+            status.state,
+            PubkySwapRouteState::ClaimBroadcast { .. }
+        ));
+        assert_eq!(chain.lock().unwrap().sent.len(), 1);
+        assert_eq!(std::fs::read_dir(store::dir().unwrap()).unwrap().count(), 0);
     }
 
     /// A wipe that can't delete the files leaves the swap's record. A claim sent after it has to be

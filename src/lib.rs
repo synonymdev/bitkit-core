@@ -3331,9 +3331,7 @@ pub async fn pubky_swaps_advance(
 ) -> Result<PubkySwapRouteStatus, PubkySwapError> {
     let started = pubky_swaps::wipe_count();
     run_on_runtime(
-        async move {
-            pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase, started).await
-        },
+        pubky_swaps::advance_swap(swap_id, mnemonic, bip39_passphrase, started),
         pubky_swaps_runtime_err,
     )
     .await
