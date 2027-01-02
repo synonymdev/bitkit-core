@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use pubky::pkarr::{self, dns::rdata::SVCB, SignedPacket};
 use tokio::sync::Semaphore;
+use tokio::task::JoinHandle;
 use tokio::time::{sleep, timeout};
 
 use super::client::sign_up_client;
@@ -108,10 +109,22 @@ fn hold_looks(world: &World, held: &Arc<Semaphore>) {
     world.state.lock().unwrap().held_looks = Some(held.clone());
 }
 
-/// Wait until a relay holds a look, and let the later ones pass.
-async fn a_look_hangs(world: &World) {
-    while world.state.lock().unwrap().relayed == 0 {
-        sleep(Duration::from_millis(10)).await;
+/// Wait until a relay holds the look of `looked`, and let the later ones pass.
+/// Fails when that ends first or never asks a relay: the tests that wait for
+/// [`CLIENT_CONFIG`] would hang with this one.
+async fn a_look_hangs(world: &World, looked: &mut JoinHandle<Result<bool, PubkyError>>) {
+    let asked = async {
+        while world.state.lock().unwrap().relayed == 0 {
+            sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::select! {
+        // First, as a look that asked may have ended by now.
+        biased;
+        asked = timeout(Duration::from_secs(10), asked) => {
+            asked.expect("the look asks no relay")
+        }
+        ended = looked => panic!("the look ended before it asked a relay: {ended:?}"),
     }
     world.state.lock().unwrap().held_looks = None;
 }
@@ -443,8 +456,8 @@ async fn a_sign_up_does_not_wait_for_a_look_ahead_that_nobody_wants() {
             "another identity" => other.clone(),
             _ => key(&world),
         };
-        let looked = tokio::spawn(pubky_prepare_grant_sign_up(looked_at));
-        a_look_hangs(&world).await;
+        let mut looked = tokio::spawn(pubky_prepare_grant_sign_up(looked_at));
+        a_look_hangs(&world, &mut looked).await;
         match end {
             "left" => pubky_discard_prepared_grant_sign_up().unwrap(),
             "dropped" => looked.abort(),
