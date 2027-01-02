@@ -75,6 +75,23 @@ mod tests {
         assert_eq!(fetched.fee_rates.fast, 20);
     }
 
+    /// The node list has no set length and must not keep the fee rates from being read.
+    #[tokio::test]
+    async fn test_fetch_and_store_info_takes_a_long_node_list() {
+        let node = format!(
+            r#"{{"alias":"lsp","pubkey":"{}","connectionStrings":[],"readonly":false}}"#,
+            "02".repeat(33)
+        );
+        let nodes = vec![node; 2_000].join(",");
+        let info = BITKIT_RATES_INFO.replacen('{', &format!(r#"{{"nodes":[{nodes}],"#), 1);
+        let url = serve_once("200 OK", info.leak()).await;
+        let db = BlocktankDB::new(":memory:", Some(&url)).await.unwrap();
+
+        let fetched = db.fetch_and_store_info().await.unwrap();
+
+        assert_eq!(fetched.fee_rates.fast, 12);
+    }
+
     #[tokio::test]
     async fn test_fetch_and_store_info_reports_unavailable_status() {
         let url = serve_once(

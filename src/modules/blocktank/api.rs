@@ -3,9 +3,9 @@ use crate::modules::blocktank::{BlocktankDB, BlocktankError};
 use rust_blocktank_client::IBtInfoOnchain;
 use serde::Deserialize;
 
-/// The most read of an `/info` answer. The fee rates take about 100 bytes, and Blocktank's own
-/// answer a few KB.
-const MAX_INFO_BYTES: usize = 64 * 1024;
+/// The most read of an `/info` answer. The fee rates take about 100 bytes, but Blocktank's own
+/// answer also lists its nodes, as many as it has.
+const MAX_INFO_BYTES: usize = 4 * 1024 * 1024;
 
 /// The part of the fee service's `/info` body Bitkit reads.
 #[derive(Deserialize)]
