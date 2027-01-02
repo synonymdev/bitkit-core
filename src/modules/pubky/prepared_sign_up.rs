@@ -48,10 +48,14 @@ struct Absent {
 }
 
 impl Absent {
-    /// Whether both clocks say it came less than [`MAX_AGE`] ago.
     fn is_fresh(&self) -> bool {
-        self.at.elapsed() < MAX_AGE
-            && SystemTime::now()
+        self.is_fresh_at(Instant::now(), SystemTime::now())
+    }
+
+    /// Whether both clocks say it came less than [`MAX_AGE`] before `now`.
+    fn is_fresh_at(&self, now: Instant, wall_now: SystemTime) -> bool {
+        now.saturating_duration_since(self.at) < MAX_AGE
+            && wall_now
                 .duration_since(self.wall)
                 .is_ok_and(|age| age < MAX_AGE)
     }
@@ -171,5 +175,30 @@ impl PreparedSignUp {
         // No change can leave a half-made answer that counts, so it stays
         // valid after a panic.
         lock_or_recover(&self.kept, "prepared Pubky sign-up")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On fixed clocks, so a slow run can't make the last fresh second old.
+    #[test]
+    fn an_answer_is_fresh_up_to_the_last_second_of_the_minute() {
+        let (at, wall) = (Instant::now(), SystemTime::now());
+        let answer = Absent {
+            owner: String::new(),
+            at,
+            wall,
+        };
+        for (age, wall_age, fresh) in [(59, 59, true), (60, 59, false), (59, 60, false)] {
+            let now = at + Duration::from_secs(age);
+            let wall_now = wall + Duration::from_secs(wall_age);
+            assert_eq!(
+                answer.is_fresh_at(now, wall_now),
+                fresh,
+                "{age} s and {wall_age} s"
+            );
+        }
     }
 }
