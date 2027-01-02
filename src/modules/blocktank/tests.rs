@@ -97,6 +97,29 @@ mod tests {
         assert!(db.get_info().await.unwrap().is_none());
     }
 
+    /// An answer that never ends fails the call, and a refusal keeps the status the apps match.
+    #[tokio::test]
+    async fn test_fetch_and_store_info_refuses_an_endless_answer() {
+        use crate::http_body::tests::{endless_server, ends_early};
+        for (status, expected) in [
+            (200, "Failed to read response: the response exceeds"),
+            (503, "Request failed with status 503 Service Unavailable:"),
+        ] {
+            let url = endless_server(status).await;
+            let db = BlocktankDB::new(":memory:", Some(&url)).await.unwrap();
+
+            let error = ends_early(db.fetch_and_store_info()).await.unwrap_err();
+
+            assert!(
+                matches!(&error, BlocktankError::DataError { error_details }
+                if error_details.starts_with(
+                    &format!("Failed to fetch info from Blocktank: {expected}")
+                )),
+                "{error:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn test_fetch_and_store_info_error_handling() {
         // Initialize with invalid URL to test error handling
