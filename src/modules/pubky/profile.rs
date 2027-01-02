@@ -5,6 +5,8 @@ use super::errors::PubkyError;
 
 const PROFILE_PATH: &str = "/pub/pubky.app/profile.json";
 const FOLLOWS_PATH: &str = "/pub/pubky.app/follows/";
+/// Entries [`fetch_pubky_contacts`] asks for, the most a homeserver gives in one page.
+const CONTACTS_LIMIT: u16 = 1_000;
 
 #[derive(uniffi::Record, Debug, Clone)]
 pub struct PubkyProfileLink {
@@ -85,12 +87,7 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
         }
     })?;
 
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| PubkyError::FetchFailed {
-            reason: e.to_string(),
-        })?;
+    let bytes = read_found(response, MAX_PUBKY_PROFILE_BYTES, "fetch Pubky profile").await?;
 
     let user: PubkyAppUser =
         serde_json::from_slice(&bytes).map_err(|e| PubkyError::ProfileParseFailed {
@@ -100,27 +97,22 @@ pub async fn fetch_pubky_profile(public_key: String) -> Result<PubkyProfile, Pub
     Ok(PubkyProfile::from(user))
 }
 
-/// Fetch the followed public keys for a user. Returns an empty list if the user has no follows.
+/// Fetch the followed public keys for a user, at most 1,000 of them. Returns an empty list if the
+/// user has no follows.
 pub async fn fetch_pubky_contacts(public_key: String) -> Result<Vec<String>, PubkyError> {
     let addr = public_resource(&public_key, FOLLOWS_PATH).map_err(|e| PubkyError::FetchFailed {
         reason: e.to_string(),
     })?;
-    let pubky = get_pubky()?;
-    let storage = pubky.public_storage();
-
-    let list_builder = storage.list(&addr).map_err(|e| PubkyError::FetchFailed {
-        reason: e.to_string(),
-    })?;
-
-    let entries = match list_builder.send().await {
-        Ok(entries) => entries,
-        Err(e) if is_not_found(&e) => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(PubkyError::FetchFailed {
+    let directory: pubky::PubkyResource =
+        addr.parse()
+            .map_err(|e: pubky::Error| PubkyError::FetchFailed {
                 reason: e.to_string(),
-            })
-        }
-    };
+            })?;
+    let entries = list_page(&directory, None, CONTACTS_LIMIT, "fetch Pubky contacts")
+        .await
+        .map_err(|e| PubkyError::FetchFailed {
+            reason: e.to_string(),
+        })?;
 
     let mut contacts = Vec::new();
     for entry in entries {
@@ -149,7 +141,7 @@ use super::grant::{covers, parse_capabilities, session_capabilities};
 use super::keys::parse_public_key;
 use super::lock::{lock_error, missing_scope, with_write_lock, with_write_lock_to_retake};
 use super::profile_json::*;
-use super::resolve::{decode_pubky_uri, list_page, read_response};
+use super::resolve::{decode_pubky_uri, list_page, read_found, read_response};
 
 const MAX_PUBKY_PROFILE_BYTES: usize = 256 * 1024;
 // The flag lists every migrated object path; pubky.app reads it up to 64 MiB.
