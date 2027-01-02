@@ -75,11 +75,14 @@ pub async fn pubky_grant_sign_up(
     client_id: String,
     capabilities: String,
 ) -> Result<PubkyGrantSession, PubkyError> {
-    let keypair = keypair_from_hex(&secret_key_hex)?;
-    let homeserver = parse_public_key(&homeserver_public_key)?;
-    let client_id = parse_client_id(&client_id)?;
-    // Before the signup, which may spend a single-use code.
-    let _ = parse_grant_capabilities(&capabilities)?;
+    let (keypair, homeserver, client_id) = sign_up_inputs(
+        &secret_key_hex,
+        &homeserver_public_key,
+        &client_id,
+        &capabilities,
+    )
+    // A look ahead serves one sign-up, also one that fails here.
+    .inspect_err(|_| drop_prepared_sign_up())?;
     let client = sign_up_client()?;
     // What an earlier sign-up created says nothing about the account now.
     client.new_accounts.take(&keypair.public_key());
@@ -94,6 +97,20 @@ pub async fn pubky_grant_sign_up(
         client.new_accounts.mark(&keypair.public_key());
     }
     Ok(session)
+}
+
+fn sign_up_inputs(
+    secret_key_hex: &str,
+    homeserver_public_key: &str,
+    client_id: &str,
+    capabilities: &str,
+) -> Result<(pubky::Keypair, PublicKey, ClientId), PubkyError> {
+    let keypair = keypair_from_hex(secret_key_hex)?;
+    let homeserver = parse_public_key(homeserver_public_key)?;
+    let client_id = parse_client_id(client_id)?;
+    // Before the signup, which may spend a single-use code.
+    let _ = parse_grant_capabilities(capabilities)?;
+    Ok((keypair, homeserver, client_id))
 }
 
 /// Look up the homeserver record of an identity before the user confirms its
@@ -119,7 +136,7 @@ pub async fn pubky_grant_sign_up(
 pub fn pubky_prepare_grant_sign_up(
     public_key: String,
 ) -> impl Future<Output = Result<bool, PubkyError>> {
-    let look = look_ahead(&public_key);
+    let look = look_ahead(&public_key).inspect_err(|_| drop_prepared_sign_up());
     async move { look?.await }
 }
 
@@ -209,8 +226,8 @@ pub async fn pubky_revoke_grant_session(
     client_id: String,
 ) -> Result<(), PubkyError> {
     let session_secret = Zeroizing::new(session_secret);
-    let client_id = parse_client_id(&client_id)?;
     drop_prepared_sign_up();
+    let client_id = parse_client_id(&client_id)?;
     let pubky = get_pubky()?;
     forget_session(&session_secret).await;
     let mut session = match pubky.restore_session(&session_secret).await {

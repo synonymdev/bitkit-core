@@ -15,7 +15,8 @@ use super::prepared_sign_up::PreparedSignUp;
 use super::read_limit_tests::default_client;
 use super::PubkyError;
 use crate::{
-    pubky_discard_prepared_grant_sign_up, pubky_prepare_grant_sign_up, pubky_revoke_grant_session,
+    pubky_app_profile_session_capabilities, pubky_discard_prepared_grant_sign_up,
+    pubky_grant_sign_up, pubky_prepare_grant_sign_up, pubky_revoke_grant_session,
     wipe_all_databases,
 };
 
@@ -218,6 +219,39 @@ async fn a_failed_look_ahead_does_not_count() {
     looks(&world);
 
     assert_eq!(signed_up(&world).await, plain);
+    default_client().await;
+}
+
+#[tokio::test]
+async fn a_call_refused_for_its_input_drops_an_earlier_look_ahead() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let plain = plain_sign_up().await;
+    for refused in ["look ahead", "sign-up", "sign-out"] {
+        let world = World::start().await;
+        look_ahead(&world).await;
+        match refused {
+            "look ahead" => {
+                let malformed = pubky_prepare_grant_sign_up("no key".into()).await;
+                malformed.unwrap_err();
+            }
+            "sign-up" => {
+                let sign_up = pubky_grant_sign_up(
+                    hex::encode(world.user.secret()),
+                    "no key".into(),
+                    None,
+                    "bitkit.to".into(),
+                    pubky_app_profile_session_capabilities(),
+                );
+                sign_up.await.unwrap_err();
+            }
+            _ => {
+                let sign_out = pubky_revoke_grant_session("no session".into(), String::new());
+                sign_out.await.unwrap_err();
+            }
+        }
+
+        assert_eq!(signed_up(&world).await, plain, "{refused}");
+    }
     default_client().await;
 }
 
