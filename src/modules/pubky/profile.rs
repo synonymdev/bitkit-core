@@ -50,29 +50,22 @@ fn is_not_found(err: &impl std::fmt::Display) -> bool {
 }
 
 /// Read the public file at `path` (`/pub/…`) of `owner` (raw z32 or
-/// `pubky`-prefixed), or `None` when it is not published.
+/// `pubky`-prefixed), or `None` when it is not published. A body over
+/// `max_bytes` fails with [`PubkyError::InvalidInput`] and is not read further.
 pub(crate) async fn fetch_public_file_if_any(
     owner: &str,
     path: &str,
+    max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, PubkyError> {
     let addr = public_resource(owner, path)?;
     let pubky = get_pubky()?;
-    let response = match pubky.public_storage().get(&addr).await {
-        Ok(response) => response,
-        Err(e) if is_not_found(&e) => return Ok(None),
-        Err(e) => {
-            return Err(PubkyError::FetchFailed {
-                reason: e.to_string(),
-            })
-        }
-    };
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| PubkyError::FetchFailed {
+    match pubky.public_storage().get(&addr).await {
+        Ok(response) => read_response(response, max_bytes, "fetch public Pubky file").await,
+        Err(e) if is_not_found(&e) => Ok(None),
+        Err(e) => Err(PubkyError::FetchFailed {
             reason: e.to_string(),
-        })?;
-    Ok(Some(bytes.to_vec()))
+        }),
+    }
 }
 
 /// Fetch and parse a user's `profile.json` by their public key (z32-encoded).

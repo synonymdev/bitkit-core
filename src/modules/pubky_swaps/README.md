@@ -77,6 +77,12 @@ payloads over this carrier.
 - `<base>/pubky_swaps/<swap_id>.json` holds the contract, the index and the signed claim, whose
   witness carries the preimage before the claim is broadcast; it is synced before the invoice
   reaches the app, and the claim before it is broadcast.
+- `wipe_all_databases` deletes these files, `dispatch/` included, whether or not a swap is finished.
+  A call still running then saves nothing more, but an advance still sends its claim once.
+  An unfinished swap over iroh is then only reachable through a restore from the seed (see Restore).
+  That can recover its money only while the provider still has the swap, since the random index
+  behind its keys is read back from the provider's list, so the app should check for one before it
+  wipes. A wipe that fails leaves the swaps it did not delete working as before.
 
 ## Restore
 

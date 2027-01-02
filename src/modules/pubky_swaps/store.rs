@@ -7,7 +7,8 @@
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, RwLock};
 
 use serde::{Deserialize, Serialize};
 use swap_common::messages::{Quote, SwapAccept};
@@ -21,10 +22,52 @@ use crate::ffi_guard::lock_or_recover;
 /// Read and written through a poisoned lock too: the path is replaced in one assignment, so a
 /// panic elsewhere cannot leave it half-written.
 static BASE: RwLock<Option<PathBuf>> = RwLock::new(None);
-/// One write at a time. It guards no data, and `write_atomic` leaves either the old file or the
-/// new one, so a panic under it leaves nothing to repair and the next writer takes the lock over.
+/// One write or wipe at a time. `write_atomic` leaves either the old file or the new one, so a panic
+/// under it leaves nothing to repair and the next writer takes the lock over.
 static LOCK: Mutex<()> = Mutex::new(());
+/// The wipes since the app started, each counted under `LOCK` once it has deleted the files.
+static WIPES: AtomicU64 = AtomicU64::new(0);
 const LOCK_NAME: &str = "pubky swaps store";
+
+/// The wipes before an operation started. An exported call takes it before it hands its work to the
+/// runtime, where a wipe may come first, and every write needs it: after a wipe the store refuses
+/// what the operation still has of the old wallet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WipeCount(u64);
+
+/// Doesn't wait for a wipe that is running: an operation that starts meanwhile is of the old wallet
+/// too, so that wipe has to count against it.
+pub(crate) fn wipe_count() -> WipeCount {
+    WipeCount(WIPES.load(Ordering::SeqCst))
+}
+
+impl WipeCount {
+    /// Fails when a wipe ran since.
+    pub(super) fn check(self) -> Result<(), PubkySwapError> {
+        self.lock().map(drop)
+    }
+
+    /// The write lock, for a write of the wallet the operation started with.
+    fn lock(self) -> Result<MutexGuard<'static, ()>, PubkySwapError> {
+        let guard = lock_or_recover(&LOCK, LOCK_NAME);
+        if wipe_count() == self {
+            Ok(guard)
+        } else {
+            Err(PubkySwapError::storage("the wallet was wiped"))
+        }
+    }
+
+    /// `saved`, but a write that failed after a wipe counts as done. For the writes around a
+    /// claim's broadcast: there is no record left to keep, and the contact's payment must still
+    /// go out.
+    pub(super) fn or_wiped(self, saved: Result<(), PubkySwapError>) -> Result<(), PubkySwapError> {
+        if saved.is_err() && self.check().is_err() {
+            log::info!("pubky swaps: the wallet was wiped, going on with the claim unsaved");
+            return Ok(());
+        }
+        saved
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SwapRecord {
@@ -85,7 +128,16 @@ pub(super) fn dir() -> Result<PathBuf, PubkySwapError> {
         .ok_or_else(|| PubkySwapError::storage("Database not initialized. Call init_db first."))
 }
 
-pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
+/// Writes a file of the store, whose folder is created if needed.
+pub(super) fn write(path: &Path, bytes: &[u8], started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
+    if let Some(folder) = path.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    write_atomic(path, bytes)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapError> {
     let tmp = path.with_extension("tmp");
     let mut file = fs::File::create(&tmp)?;
     file.write_all(bytes)?;
@@ -97,16 +149,16 @@ pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), PubkySwapErr
     Ok(())
 }
 
-pub(crate) fn save(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+pub(crate) fn save(record: &SwapRecord, started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
     let path = dir()?.join(format!("{}.json", record.swap_id));
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
 }
 
 /// Saves a new swap, refusing an id already on file: the provider names the id, so an acceptance
 /// that reused an earlier swap's would otherwise replace its contract, key index and saved claim.
-pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
-    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+pub(crate) fn create(record: &SwapRecord, started: WipeCount) -> Result<(), PubkySwapError> {
+    let _guard = started.lock()?;
     let path = dir()?.join(format!("{}.json", record.swap_id));
     if path.try_exists()? {
         return Err(PubkySwapError::storage(format!(
@@ -115,6 +167,38 @@ pub(crate) fn create(record: &SwapRecord) -> Result<(), PubkySwapError> {
         )));
     }
     write_atomic(&path, &serde_json::to_vec_pretty(record)?)
+}
+
+/// Fails unless the swap an operation saved is still on file.
+pub(crate) fn check_kept(swap_id: &str, started: WipeCount) -> Result<(), PubkySwapError> {
+    read_kept(&dir()?.join(format!("{swap_id}.json")), started).map(drop)
+}
+
+/// The file an operation wrote. Fails unless it is still there.
+pub(super) fn read_kept(path: &Path, started: WipeCount) -> Result<Vec<u8>, PubkySwapError> {
+    let _guard = started.lock()?;
+    fs::read(path).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => PubkySwapError::storage("the swap's file was deleted"),
+        _ => e.into(),
+    })
+}
+
+/// Deletes every swap record and saved claim, with the claims kept in `dispatch/`. The directory
+/// stays, since the apps wipe without opening the databases again. Links are deleted, not followed.
+/// What an operation started before this still writes is refused, unless the wipe fails: what it
+/// left on file is then written as before.
+pub(super) fn wipe() -> Result<(), PubkySwapError> {
+    let _guard = lock_or_recover(&LOCK, LOCK_NAME);
+    let dir = dir()?;
+    match fs::remove_dir_all(&dir) {
+        // A wipe that stopped before it put the directory back can be run again.
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
+        _ => {
+            WIPES.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    fs::create_dir_all(&dir)?;
+    Ok(())
 }
 
 /// Every record on file. A file that cannot be read is skipped with a warning.
@@ -183,6 +267,53 @@ mod tests {
         assert_eq!(dir().unwrap(), moved.join("pubky_swaps"));
         BASE.clear_poison();
         LOCK.clear_poison();
+    }
+
+    /// A call that came while a wipe deleted the files used to wait for it and count as the next
+    /// wallet's, so it could write the old wallet's swap back.
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn a_call_during_a_wipe_is_of_the_old_wallet() {
+        let base = tempfile::tempdir().unwrap();
+        init(base.path().to_str().unwrap()).unwrap();
+        let (arrived, arrival) = std::sync::mpsc::channel();
+
+        // Held as by a wipe that deletes the files.
+        let wiping = lock_or_recover(&LOCK, LOCK_NAME);
+        std::thread::spawn(move || arrived.send(wipe_count()));
+        let started = arrival.recv_timeout(std::time::Duration::from_secs(20));
+        drop(wiping);
+        wipe().unwrap();
+
+        let started = started.expect("the call waits for the wipe");
+        assert!(write(&dir().unwrap().join("old.json"), b"{}", started).is_err());
+        assert_eq!(fs::read_dir(dir().unwrap()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(pubky_swaps_store)]
+    fn a_wipe_deletes_links_and_keeps_what_they_point_to() {
+        use std::os::unix::fs::symlink;
+
+        let base = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let kept = outside.path().join("kept.json");
+        fs::write(&kept, b"{}").unwrap();
+        init(base.path().to_str().unwrap()).unwrap();
+        let swaps = dir().unwrap();
+
+        symlink(outside.path(), swaps.join("dispatch")).unwrap();
+        wipe().unwrap();
+        assert!(kept.exists());
+        assert_eq!(fs::read_dir(&swaps).unwrap().count(), 0);
+
+        // The store's own directory as a link.
+        fs::remove_dir(&swaps).unwrap();
+        symlink(outside.path(), &swaps).unwrap();
+        wipe().unwrap();
+        assert!(kept.exists());
+        assert!(fs::symlink_metadata(&swaps).unwrap().is_dir());
     }
 }
 

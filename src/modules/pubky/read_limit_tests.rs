@@ -58,6 +58,8 @@ pub(super) enum Answer {
     HalfABody,
     /// Send the body a byte at a time, without end.
     Trickle,
+    /// As [`Answer::Trickle`], without announcing a length.
+    Endless,
     Status(u16),
 }
 
@@ -293,13 +295,17 @@ async fn serve(
             (length, drip) = (1_000_000, b"a");
             0
         }
+        Some(Answer::Endless) => {
+            (length, drip) = (1, b"a");
+            0
+        }
         Some(Answer::Status(scripted)) => {
             (status, length, body) = (scripted, 0, vec![]);
             0
         }
     };
     let size = match scripted {
-        Some(Answer::NoLength) => String::new(),
+        Some(Answer::NoLength | Answer::Endless) => String::new(),
         _ => format!("content-length: {length}\r\n"),
     };
     let mut reply = format!("HTTP/1.1 {status} X\r\n{size}connection: close\r\n\r\n").into_bytes();
@@ -699,6 +705,30 @@ async fn the_read_is_dropped_before_the_caller_hears_of_the_limit() {
 
     assert!(matches!(result, Err(PubkyError::Transport { .. })));
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+/// The read of a swap provider's records, which took a body of any size into memory. It is
+/// refused while the homeserver still sends, so it can't have waited for the end.
+#[tokio::test]
+async fn a_public_record_over_its_size_limit_is_not_read_to_its_end() {
+    let _client = CLIENT_CONFIG.lock().await;
+    // With the body's length announced, and without it.
+    for (whole, unending) in [
+        (Answer::Usual, Answer::Trickle),
+        (Answer::NoLength, Answer::Endless),
+    ] {
+        let homeserver = Homeserver::start(&[(PUBLIC_FILE, whole), (PUBLIC_FILE, unending)]).await;
+        let read = || super::fetch_public_file_if_any(&homeserver.user, "/pub/file", CONTENT.len());
+        assert_eq!(read().await.unwrap().unwrap(), CONTENT);
+        let refused = tokio::time::timeout(Duration::from_secs(5), read())
+            .await
+            .expect("still reading");
+        assert!(
+            matches!(refused, Err(PubkyError::InvalidInput { .. })),
+            "{unending:?}: {refused:?}"
+        );
+    }
+    default_client().await;
 }
 
 /// Counts the tasks of the shared runtime, which every other test uses too, so
