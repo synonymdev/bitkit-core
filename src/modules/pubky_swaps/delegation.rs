@@ -140,10 +140,11 @@ pub(crate) fn verify_chain(
 /// authorization or delegation. An error when a published record does not verify.
 pub(crate) async fn resolve(provider: &str) -> Result<Option<String>, PubkySwapError> {
     let fetch = |path: &'static str| async move {
-        fetch_public_file_if_any(provider, path)
+        fetch_public_file_if_any(provider, path, MAX_BYTES)
             .await
             .map_err(|e| match e {
                 PubkyError::KeyError { .. } => invalid("a key is not a pubky"),
+                PubkyError::InvalidInput { .. } => invalid("a record is too large"),
                 e => PubkySwapError::transport(e),
             })
     };

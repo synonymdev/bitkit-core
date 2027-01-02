@@ -701,6 +701,25 @@ async fn the_read_is_dropped_before_the_caller_hears_of_the_limit() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
+/// The read of a swap provider's records, which took a body of any size into memory.
+#[tokio::test]
+async fn a_public_record_over_its_size_limit_is_refused() {
+    let _client = CLIENT_CONFIG.lock().await;
+    // With the body's length announced, and without it.
+    for answer in [Answer::Usual, Answer::NoLength] {
+        let homeserver = Homeserver::start(&[(PUBLIC_FILE, answer), (PUBLIC_FILE, answer)]).await;
+        let read =
+            |max_bytes| super::fetch_public_file_if_any(&homeserver.user, "/pub/file", max_bytes);
+        assert_eq!(read(CONTENT.len()).await.unwrap().unwrap(), CONTENT);
+        let refused = read(CONTENT.len() - 1).await;
+        assert!(
+            matches!(refused, Err(PubkyError::InvalidInput { .. })),
+            "{answer:?}: {refused:?}"
+        );
+    }
+    default_client().await;
+}
+
 /// Counts the tasks of the shared runtime, which every other test uses too, so
 /// run it alone: `cargo test --lib -- --ignored --exact <this test's path>`.
 /// The stand-in's own tasks run on the test's runtime and are not counted.
