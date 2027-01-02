@@ -399,6 +399,47 @@ async fn a_look_ahead_that_waits_for_the_runtime_ends_as_one_that_runs() {
     default_client().await;
 }
 
+/// The runtime may start on a sign-out only after the next sign-up or look
+/// ahead. The exported calls make their futures and then hand them to the
+/// runtime, so this holds them back.
+#[tokio::test]
+async fn a_sign_out_that_waits_for_the_runtime_drops_only_an_earlier_look_ahead() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let sign_out = || super::pubky_revoke_grant_session("no session".into(), "bitkit.to".into());
+
+    let world = World::start().await;
+    look_ahead(&world).await;
+    let queued = sign_out();
+    let sign_up = super::pubky_grant_sign_up(
+        hex::encode(world.user.secret()),
+        world.homeserver.z32(),
+        None,
+        "bitkit.to".into(),
+        pubky_app_profile_session_capabilities(),
+    );
+    queued.await.unwrap_err();
+    // Only the network has this one, so a look into the caches misses it.
+    let moved = record_of(&world.user, &pubky::Keypair::random().public_key().z32());
+    world.state.lock().unwrap().network_looks = Some((200, moved));
+
+    let refused = sign_up.await;
+
+    assert!(
+        matches!(refused, Err(PubkyError::Refused { .. })),
+        "{refused:?}"
+    );
+    assert!(!world.requests().contains(&SIGN_UP.to_string()));
+
+    let plain = plain_sign_up().await;
+    let world = World::start().await;
+    let queued = sign_out();
+    look_ahead(&world).await;
+    queued.await.unwrap_err();
+
+    assert_eq!(signed_up(&world).await, short(&plain));
+    default_client().await;
+}
+
 #[tokio::test]
 async fn the_minute_begins_when_the_look_ahead_answers() {
     let _client = CLIENT_CONFIG.lock().await;

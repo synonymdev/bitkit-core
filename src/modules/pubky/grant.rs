@@ -245,12 +245,22 @@ pub async fn pubky_import_grant_session(
 /// signed out with a proof of the grant, so only on a homeserver that offers
 /// that; elsewhere it fails ([`PubkyError::Identity`]), naming the device
 /// clock. Fails closed when revocation cannot be confirmed.
-pub async fn pubky_revoke_grant_session(
+///
+/// What was looked up ahead of a sign-up is forgotten at the call of this
+/// function and not at the returned future's first poll, which may come after
+/// the next sign-up or look ahead.
+pub fn pubky_revoke_grant_session(
     session_secret: String,
     client_id: String,
-) -> Result<(), PubkyError> {
-    let session_secret = Zeroizing::new(session_secret);
+) -> impl Future<Output = Result<(), PubkyError>> {
     drop_prepared_sign_up();
+    revoke_grant_session(Zeroizing::new(session_secret), client_id)
+}
+
+async fn revoke_grant_session(
+    session_secret: Zeroizing<String>,
+    client_id: String,
+) -> Result<(), PubkyError> {
     let client_id = parse_client_id(&client_id)?;
     let pubky = get_pubky()?;
     forget_session(&session_secret).await;
