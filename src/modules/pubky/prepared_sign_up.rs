@@ -6,7 +6,7 @@
 //! [`MAX_AGE`].
 
 use std::future::Future;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use pubky::PublicKey;
@@ -58,12 +58,12 @@ impl Absent {
 }
 
 /// A look that runs. Its end, however it comes, ends the waits for it.
-struct Running<'a> {
-    prepared: &'a PreparedSignUp,
+struct Running {
+    prepared: Arc<PreparedSignUp>,
     number: u64,
 }
 
-impl Drop for Running<'_> {
+impl Drop for Running {
     fn drop(&mut self) {
         let mut kept = self.prepared.kept();
         if kept.latest == self.number {
@@ -75,27 +75,34 @@ impl Drop for Running<'_> {
 impl PreparedSignUp {
     /// Run `look`, which says whether `owner` names no homeserver, keep a yes
     /// in place of any earlier answer and return what it said.
-    pub(super) async fn look<E>(
-        &self,
+    ///
+    /// The look counts as running from this call on, before anything polls it,
+    /// so that whatever ends it after the call does.
+    pub(super) fn look<E>(
+        self: &Arc<Self>,
         owner: &PublicKey,
         look: impl Future<Output = Result<bool, E>>,
-    ) -> Result<bool, E> {
+    ) -> impl Future<Output = Result<bool, E>> {
         let running = self.begin(owner);
-        let absent = look.await?;
-        let mut kept = self.kept();
-        if absent && kept.latest == running.number {
-            kept.absent = Some(Absent {
-                owner: owner.z32(),
-                at: Instant::now(),
-                wall: SystemTime::now(),
-            });
+        let owner = owner.z32();
+        async move {
+            let absent = look.await?;
+            let mut kept = running.prepared.kept();
+            if absent && kept.latest == running.number {
+                kept.absent = Some(Absent {
+                    owner,
+                    at: Instant::now(),
+                    wall: SystemTime::now(),
+                });
+            }
+            // Freed before `running` drops, which takes it again.
+            drop(kept);
+            drop(running);
+            Ok(absent)
         }
-        // Freed before `running` drops, which takes it again.
-        drop(kept);
-        Ok(absent)
     }
 
-    fn begin(&self, owner: &PublicKey) -> Running<'_> {
+    fn begin(self: &Arc<Self>, owner: &PublicKey) -> Running {
         let mut kept = self.kept();
         kept.latest += 1;
         kept.absent = None;
@@ -104,7 +111,7 @@ impl PreparedSignUp {
             ended: watch::channel(()).0,
         });
         Running {
-            prepared: self,
+            prepared: self.clone(),
             number: kept.latest,
         }
     }

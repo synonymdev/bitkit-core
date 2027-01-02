@@ -326,6 +326,32 @@ async fn a_client_change_a_sign_out_or_leaving_drops_the_look_ahead() {
     default_client().await;
 }
 
+/// The runtime may start on a look only after the user left. The exported call
+/// makes the future and then hands it to the runtime, so this holds it back.
+#[tokio::test]
+async fn a_look_ahead_that_waits_for_the_runtime_ends_as_one_that_runs() {
+    let _client = CLIENT_CONFIG.lock().await;
+    let plain = plain_sign_up().await;
+    for end in ["client change", "sign-out", "leaving"] {
+        let world = World::start().await;
+        let queued = super::pubky_prepare_grant_sign_up(key(&world));
+        match end {
+            "client change" => world.change_client(),
+            "sign-out" => {
+                pubky_revoke_grant_session("no session".into(), "bitkit.to".into())
+                    .await
+                    .unwrap_err();
+            }
+            _ => pubky_discard_prepared_grant_sign_up().unwrap(),
+        }
+        assert!(queued.await.unwrap());
+        looks(&world);
+
+        assert_eq!(signed_up(&world).await, plain, "{end}");
+    }
+    default_client().await;
+}
+
 #[tokio::test]
 async fn the_minute_begins_when_the_look_ahead_answers() {
     let _client = CLIENT_CONFIG.lock().await;

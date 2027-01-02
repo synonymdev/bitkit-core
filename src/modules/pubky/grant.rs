@@ -3,6 +3,7 @@
 //! existing grants and their client IDs keep working.
 
 use std::fmt;
+use std::future::Future;
 use std::str::FromStr;
 
 use pubky::deep_links::{DeepLink, GrantApprovalFormat, SignupGrantDeepLink};
@@ -111,13 +112,25 @@ pub async fn pubky_grant_sign_up(
 /// sign-up as it is, and so does a sign-out, a wipe or a call of this or of the
 /// sign-up for another identity before it. None of these keeps a sign-up
 /// waiting for this call.
-pub async fn pubky_prepare_grant_sign_up(public_key: String) -> Result<bool, PubkyError> {
-    let identity = parse_public_key(&public_key)?;
+///
+/// The look belongs to the client, and comes before or after those, as of the
+/// call and not of the returned future's first poll: a runtime may get to that
+/// only after the user left.
+pub fn pubky_prepare_grant_sign_up(
+    public_key: String,
+) -> impl Future<Output = Result<bool, PubkyError>> {
+    let look = look_ahead(&public_key);
+    async move { look?.await }
+}
+
+fn look_ahead(
+    public_key: &str,
+) -> Result<impl Future<Output = Result<bool, PubkyError>>, PubkyError> {
+    let identity = parse_public_key(public_key)?;
     let client = sign_up_client()?;
-    client
-        .prepared_sign_up
-        .look(&identity, names_no_homeserver(&client.pubky, &identity))
-        .await
+    let (pubky, owner) = (client.pubky, identity.clone());
+    let look = async move { names_no_homeserver(&pubky, &owner).await };
+    Ok(client.prepared_sign_up.look(&identity, look))
 }
 
 /// Forget what [`pubky_prepare_grant_sign_up`] found, when the user leaves
